@@ -221,3 +221,129 @@ def test_check_origin_branch_asks_the_tasks_own_project_repo(monkeypatch):
     monkeypatch.setattr(lane_worker.config, "project_path_for_host", no_path)
     why = lane_worker._check_origin_branch({"branch": "ph/x", "project": "zzz"}, "n")
     assert why and "no path configured" in why
+
+
+def test_project_head_can_delegate_workers_inside_its_own_scope(tmp_path: Path, monkeypatch):
+    brief = tmp_path / "b.md"
+    brief.write_text("# Build helper\nDetails.\n", encoding="utf-8")
+    monkeypatch.setenv("ORG_PH_LANE", "cto")
+    monkeypatch.setenv("ORG_PH_PROJECT", "CtoTools")
+    created = []
+
+    def fake_create(**kw):
+        created.append(kw)
+        return "task-ph000001"
+
+    # Real names: CtoTools resolves to hub project key mooniex-agents!
+    out = lane_worker.cmd_open(
+        role="developer",
+        project="mooniex-agents",
+        kind="code",
+        brief_file=str(brief),
+        touches='["tools/a.py"]',
+        caller_role="project_head",
+        caller_sid="42d94121",
+        list_fn=lambda: [],
+        pick_fn=lambda _t: HostPick("contabo", "contabo"),
+        create_fn=fake_create,
+        delegate_fn=lambda *a, **k: {"ok": True},
+    )
+    assert out["task_id"] == "task-ph000001"
+    assert created[0]["owner_role"] == "project_head"
+    assert created[0]["owner_cto"] == "42d94121"
+    assert created[0]["project"] == "mooniex-agents"
+
+    # Real name ExpertAdvisor -> mooniex-expertadvisor allowed, mooniex-agents refused!
+    monkeypatch.setenv("ORG_PH_PROJECT", "ExpertAdvisor")
+    out_ea = lane_worker.cmd_open(
+        role="developer", project="mooniex-expertadvisor", kind="code", brief_file=str(brief),
+        touches='["ea/x.mq5"]', caller_role="project_head", caller_sid="42d94121",
+        list_fn=lambda: [], pick_fn=lambda _t: HostPick("winbox", "winbox"),
+        create_fn=fake_create, delegate_fn=lambda *a, **k: {"ok": True},
+    )
+    assert out_ea["project"] == "mooniex-expertadvisor"
+    with pytest.raises(lane_worker.Refused, match="outside its scope"):
+        lane_worker.cmd_open(
+            role="developer", project="mooniex-agents", kind="code", brief_file=str(brief),
+            touches='["tools/a.py"]', caller_role="project_head", caller_sid="42d94121",
+            list_fn=lambda: [], pick_fn=lambda _t: HostPick("contabo", "contabo"),
+            create_fn=fake_create, delegate_fn=lambda *a, **k: {"ok": True},
+        )
+
+    # Unmapped PH project name -> refused naming it!
+    monkeypatch.setenv("ORG_PH_PROJECT", "UnmappedProj")
+    with pytest.raises(lane_worker.Refused, match="UnmappedProj"):
+        lane_worker.cmd_open(
+            role="developer", project="mooniex-agents", kind="code", brief_file=str(brief),
+            touches='["tools/a.py"]', caller_role="project_head", caller_sid="42d94121",
+            list_fn=lambda: [], pick_fn=lambda _t: HostPick("contabo", "contabo"),
+            create_fn=fake_create, delegate_fn=lambda *a, **k: {"ok": True},
+        )
+
+    # Reset to CtoTools for remaining checks.
+    monkeypatch.setenv("ORG_PH_PROJECT", "CtoTools")
+
+    # PM (project_manager) MUST NEVER dispatch!
+    with pytest.raises(lane_worker.Refused, match="project_head"):
+        lane_worker.cmd_open(
+            role="developer", project="mooniex-agents", kind="code", brief_file=str(brief),
+            touches='["tools/a.py"]', caller_role="project_manager", caller_sid="aaaaaaaa",
+            list_fn=lambda: [], pick_fn=lambda _t: HostPick("contabo", "contabo"),
+            create_fn=fake_create, delegate_fn=lambda *a, **k: {"ok": True},
+        )
+
+    # Passing scope arg must be rejected (cannot widen scope).
+    with pytest.raises(TypeError):
+        lane_worker.cmd_open(
+            role="developer", project="mooniex-expertadvisor", kind="code", brief_file=str(brief),
+            touches='["tools/a.py"]', caller_role="project_head", caller_sid="42d94121",
+            scope="mooniex-expertadvisor",
+        )
+
+    # Delegating a non-worker (e.g. another PH or executive) -> refused!
+    with pytest.raises(lane_worker.Refused, match="only worker roles"):
+        lane_worker.cmd_open(
+            role="project_head", project="mooniex-agents", kind="code", brief_file=str(brief),
+            touches='["tools/a.py"]', caller_role="project_head", caller_sid="42d94121",
+            list_fn=lambda: [], pick_fn=lambda _t: HostPick("contabo", "contabo"),
+            create_fn=fake_create, delegate_fn=lambda *a, **k: {"ok": True},
+        )
+
+    # Cap pre-check uses delegate's _PH_LIVE_STATUSES and refuses BEFORE create_task (0 new tasks!).
+    created.clear()
+    live_rows = [
+        {"id": f"t-{i}", "owner_role": "project_head", "owner_cto": "42d94121", "status": "in_progress"}
+        for i in range(4)
+    ]
+    with pytest.raises(lane_worker.Refused, match="worker cap: 4/4"):
+        lane_worker.cmd_open(
+            role="developer", project="mooniex-agents", kind="code", brief_file=str(brief),
+            touches='["tools/a.py"]', caller_role="project_head", caller_sid="42d94121",
+            list_fn=lambda: live_rows, pick_fn=lambda _t: HostPick("contabo", "contabo"),
+            create_fn=fake_create, delegate_fn=lambda *a, **k: {"ok": True},
+        )
+    assert len(created) == 0
+
+    # Default (list_fn=None) still calls db.list_tasks for _PH_LIVE_STATUSES before create_task!
+    monkeypatch.setattr(
+        lane_worker.db, "list_tasks",
+        lambda status=None, owner_cto=None, limit=500: (
+            [{"id": f"d-{i}", "owner_role": "project_head", "owner_cto": "42d94121", "status": status} for i in range(4)]
+            if status == "in_progress" else []
+        ),
+    )
+    with pytest.raises(lane_worker.Refused, match="worker cap: 4/4"):
+        lane_worker.cmd_open(
+            role="developer", project="mooniex-agents", kind="code", brief_file=str(brief),
+            touches='["tools/a.py"]', caller_role="project_head", caller_sid="42d94121",
+            pick_fn=lambda _t: HostPick("contabo", "contabo"),
+            create_fn=fake_create, delegate_fn=lambda *a, **k: {"ok": True},
+        )
+    assert len(created) == 0
+
+    # PH cmd_list sees only its own delegated workers (not another PH's).
+    mixed = [
+        {"id": "mine", "owner_role": "project_head", "owner_cto": "42d94121", "status": "in_progress"},
+        {"id": "other", "owner_role": "project_head", "owner_cto": "99999999", "status": "in_progress"},
+    ]
+    assert [r["id"] for r in lane_worker.cmd_list(caller_role="project_head", caller_sid="42d94121", list_fn=lambda: mixed)] == ["mine"]

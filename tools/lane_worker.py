@@ -1,15 +1,17 @@
-"""One command for any C-level to open, list, and close workers of its own lane.
+"""One command for any C-level or scoped Project Head to open, list, and close workers.
 
 Design: docs/design/worker-placement.md (CEO 2026-12-25, Q-20261225-0752-199c,
-order O-20261225-1451-3d6d). Reuses `lib.router.pick_host` (merged PR #1138),
+order O-20261225-1451-3d6d), plus ORG-283133 S5 PR 1 (PH delegation within its
+own ORG_PH_PROJECT scope; PM never dispatches). Reuses `lib.router.pick_host`,
 `lib.db.create_task`, `lib.db.update_status`, `tools.delegate.delegate_task`,
 `tools.worker_reap.close_dev` / `close_remote`, and `scripts/session-kill.sh`.
 
-Caller identity comes strictly from environment variables (`CXO_ROLE`,
-`CXO_SESSION_ID` / `CTO_SESSION_ID`) — never from CLI flags.
+Caller identity and PH scope come strictly from environment variables
+(`CXO_ROLE`, `CXO_SESSION_ID` / `CTO_SESSION_ID`, `ORG_PH_LANE`, `ORG_PH_PROJECT`)
+— never from CLI flags or widening arguments.
 
 Usage:
-    bash scripts/hub/org-python.sh -m tools.lane_worker open --role developer --project CtoTools --kind code --brief-file brief.md --touches '["tools/x.py"]'
+    bash scripts/hub/org-python.sh -m tools.lane_worker open --role developer --project mooniex-agents --kind code --brief-file brief.md --touches '["tools/x.py"]'
     bash scripts/hub/org-python.sh -m tools.lane_worker list
     bash scripts/hub/org-python.sh -m tools.lane_worker close <task-id>
 """
@@ -23,9 +25,12 @@ import subprocess
 import sys
 from pathlib import Path
 
+import yaml
+
 from lib import config, db, roles, router
 
 ROOT = Path(__file__).resolve().parent.parent
+PH_PROJECT_MAP = ROOT / "config" / "ph-project-map.yaml"
 CLOSED_STATUSES = frozenset({"done", "merged", "closed", "cancelled", "failed"})
 KEEP_STATUSES = frozenset({"done", "merged", "review"})
 
@@ -34,17 +39,112 @@ class Refused(RuntimeError):
     """Expected policy/validation refusal; exits non-zero with a clean message."""
 
 
-def _caller_identity(caller_role: str | None = None, caller_sid: str | None = None) -> tuple[str, str | None]:
+def _load_ph_project_map(map_path: Path | None = None) -> dict[str, list[str]]:
+    path = map_path or PH_PROJECT_MAP
+    if not path.is_file():
+        return {}
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    entries = raw.get("projects") if isinstance(raw, dict) else None
+    if not isinstance(entries, dict):
+        return {}
+    out: dict[str, list[str]] = {}
+    for ph_name, keys in entries.items():
+        if isinstance(keys, list):
+            out[str(ph_name).strip().lower()] = [str(k).strip().lower() for k in keys if str(k).strip()]
+    return out
+
+
+def resolve_ph_project_keys(
+    ph_project: str,
+    *,
+    hub_projects: dict | None = None,
+    map_path: Path | None = None,
+) -> tuple[str, ...]:
+    """Resolve a PH's `ORG_PH_PROJECT` name to allowed `config/projects.yaml` keys.
+
+    Matches an exact hub project key first (case-insensitive), else consults
+    `config/ph-project-map.yaml`. Unmapped names raise `Refused` naming the missing project.
+    """
+    name = (ph_project or "").strip()
+    if not name:
+        raise Refused("PH scope is missing ORG_PH_PROJECT")
+    low = name.lower()
+    known = hub_projects if hub_projects is not None else config.projects()
+    for key in known:
+        if str(key).strip().lower() == low:
+            return (str(key).strip().lower(),)
+    mapped = _load_ph_project_map(map_path).get(low)
+    if mapped:
+        return tuple(mapped)
+    raise Refused(
+        f"no project key mapping for PH project {name!r} (add it to config/ph-project-map.yaml)"
+    )
+
+
+def _caller_identity(
+    caller_role: str | None = None,
+    caller_sid: str | None = None,
+) -> tuple[str, str | None]:
     role = (caller_role if caller_role is not None else os.environ.get("CXO_ROLE", "")).strip().lower()
-    allowed = roles.c_level_roles()
-    if role not in allowed:
-        raise Refused(
-            f"lane_worker requires a C-level caller role ({', '.join(allowed)}; got {role or 'none'!r})"
-        )
     sid_raw = caller_sid if caller_sid is not None else (
         os.environ.get("CXO_SESSION_ID") or os.environ.get("CTO_SESSION_ID") or ""
     )
-    return role, sid_raw.strip() or None
+    sid = sid_raw.strip() or None
+    allowed = roles.c_level_roles()
+    if role in allowed:
+        return role, sid
+    # Only `project_head` (NEVER `project_manager`) may delegate workers.
+    if roles.is_project_head(role):
+        if not sid:
+            raise Refused(
+                f"lane_worker requires a C-level or scoped project_head caller (missing session id for {role!r})"
+            )
+        sponsor = (os.environ.get("ORG_PH_LANE") or "").strip().lower()
+        scope = (os.environ.get("ORG_PH_PROJECT") or "").strip()
+        if not sponsor or not scope:
+            raise Refused(
+                f"lane_worker requires a C-level or scoped project_head caller (missing ORG_PH_LANE/ORG_PH_PROJECT)"
+            )
+        if sponsor not in allowed:
+            raise Refused(f"project_head has invalid ORG_PH_LANE {sponsor!r} (expected {', '.join(allowed)})")
+        bad_proj = roles.ph_project_refusal(scope)
+        if bad_proj:
+            raise Refused(f"project_head has invalid ORG_PH_PROJECT: {bad_proj}")
+        return role, sid
+    raise Refused(
+        f"lane_worker requires a C-level or scoped project_head caller ({', '.join(allowed)}, project_head; got {role or 'none'!r})"
+    )
+
+
+def _ph_cap_precheck(ph_sid: str, *, list_fn=None) -> None:
+    """Early cap check using delegate.py's own statuses and cap BEFORE `create_task`.
+
+    This prevents leaving orphan `pending` tasks when already at capacity.
+    The locked `_ph_cap_refusal` inside `tools/delegate.py` remains authoritative.
+    """
+    from tools import delegate as delegate_mod
+
+    live_statuses = delegate_mod._PH_LIVE_STATUSES
+    cap = delegate_mod._ph_max_workers()
+    live_ids: set[str] = set()
+    if list_fn is not None:
+        for t in (list_fn() or []):
+            if (
+                roles.is_project_head(t.get("owner_role"))
+                and (t.get("owner_cto") or "").strip() == ph_sid
+                and (t.get("status") or "").strip().lower() in live_statuses
+            ):
+                live_ids.add(str(t.get("id") or len(live_ids)))
+    else:
+        for status in live_statuses:
+            for t in (db.list_tasks(status=status, owner_cto=ph_sid, limit=500) or []):
+                if roles.is_project_head(t.get("owner_role")):
+                    live_ids.add(str(t.get("id") or len(live_ids)))
+    if len(live_ids) >= cap:
+        raise Refused(
+            f"Project Head worker cap: {len(live_ids)}/{cap} workers live for "
+            f"project_head-{ph_sid} (pre-check before create_task)"
+        )
 
 
 def _derive_title(brief: str, explicit: str | None) -> str:
@@ -83,12 +183,11 @@ def _check_origin_branch(task: dict, host_note: str) -> str | None:
     branch = (task.get("branch") or "").strip()
     if not branch:
         return f"{host_note} and no branch recorded to verify on origin"
-    # Ask the task's own project repo: this process stands in Agents-Core, another project's branch is not there.
     cwd = None
     if task.get("project"):
         try:
             cwd = config.project_path_for_host(task["project"], config.self_host())
-        except Exception as e:  # noqa: BLE001 - unknown project or no checkout here: refuse, never guess
+        except Exception as e:  # noqa: BLE001
             return f"cannot verify branch {branch!r} on origin: {e}"
     try:
         res = subprocess.run(
@@ -200,11 +299,34 @@ def cmd_open(
     dry_run: bool = False,
     caller_role: str | None = None,
     caller_sid: str | None = None,
+    list_fn=None,
     pick_fn=None,
     create_fn=None,
     delegate_fn=None,
+    map_path: Path | None = None,
 ) -> dict:
     lane, sid = _caller_identity(caller_role, caller_sid)
+    if roles.is_project_head(lane):
+        # Scope comes ONLY from launch env (ORG_PH_PROJECT); never widened by an argument.
+        ph_project = (os.environ.get("ORG_PH_PROJECT") or "").strip()
+        allowed_keys = resolve_ph_project_keys(ph_project, map_path=map_path)
+        req_proj = (project or "").strip().lower()
+        if req_proj not in allowed_keys:
+            raise Refused(
+                f"project_head scoped to {ph_project!r} (keys: {', '.join(allowed_keys)}) "
+                f"cannot delegate outside its scope ({project!r})"
+            )
+        try:
+            target_type = roles.role_type(role)
+        except ValueError as e:
+            raise Refused(str(e)) from e
+        if target_type != "worker":
+            raise Refused(
+                f"project_head may delegate only worker roles (got {role!r} of type {target_type!r})"
+            )
+        # Early cap pre-check BEFORE create_task (locked _ph_cap_refusal in delegate.py decides).
+        _ph_cap_precheck(sid or "", list_fn=list_fn)
+
     norm_kind = (kind or "").strip().lower()
     allowed_kinds = _valid_kinds()
     if norm_kind not in allowed_kinds:
@@ -278,8 +400,9 @@ def cmd_close(
     if not task:
         raise Refused(f"task not found: {task_id}")
     owner_lane = (task.get("owner_role") or "").strip().lower()
-    if owner_lane != lane:
-        owner_name = task.get("owner_cto") or "unknown"
+    owner_sid = (task.get("owner_cto") or "").strip()
+    if owner_lane != lane or (roles.is_project_head(lane) and owner_sid != (sid or "")):
+        owner_name = owner_sid or "unknown"
         owner_label = owner_lane.upper() if owner_lane else "UNKNOWN"
         raise Refused(
             f"refused: {task_id} belongs to lane {owner_label} (owner {owner_name}), not {lane.upper()}"
@@ -289,7 +412,6 @@ def cmd_close(
     if why:
         raise Refused(f"refused: cannot close {task_id}: {why}")
 
-    # Stop the running worker surface FIRST, then update status if unfinished.
     stopper = stop_fn or _stop_worker
     stopper(task, lane)
 
@@ -311,12 +433,14 @@ def cmd_list(
     caller_sid: str | None = None,
     list_fn=None,
 ) -> list[dict]:
-    lane, _sid = _caller_identity(caller_role, caller_sid)
+    lane, sid = _caller_identity(caller_role, caller_sid)
     lister = list_fn or db.list_tasks
     rows = lister() or []
+    is_ph = roles.is_project_head(lane)
     return [
         t for t in rows
         if (t.get("owner_role") or "").strip().lower() == lane
+        and (not is_ph or (t.get("owner_cto") or "").strip() == (sid or ""))
         and (t.get("status") or "").strip().lower() not in CLOSED_STATUSES
     ]
 

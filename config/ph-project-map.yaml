@@ -1,0 +1,18 @@
+# Maps ORG_PH_PROJECT names (e.g. CtoTools, CtoDesk, ExpertAdvisor) to allowed
+# hub project keys in config/projects.yaml.
+# Unmapped names are refused by tools/lane_worker.py (no guessing).
+projects:
+  CtoTools:
+    - mooniex-agents
+  CtoDesk:
+    - mooniex-agents
+  ExpertAdvisor:
+    - mooniex-expertadvisor
+  CookieRun:
+    - cookierun-bot
+  ScreenBooking:
+    - mooniex-screenbooking
+  Bedrock:
+    - mooniex-bedrock
+  DungeonRunner:
+    - dungeonrunner

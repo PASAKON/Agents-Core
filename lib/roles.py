@@ -200,3 +200,138 @@ def current_lane_clevel(lane: str, locks_dir=None) -> str | None:
             if sid and re.fullmatch(r"[A-Za-z0-9_-]{1,40}", sid):
                 live.add(sid)
     return next(iter(live)) if len(live) == 1 else None
+
+
+# --- Role lifecycle types (ORG-283133 S5 PR 1, requirement A) -----------------
+# Every role in policies/agents.yaml declares one `type`.
+# `human` is reserved strictly for the `ceo` entry (a person, never a spawned room).
+ROLE_TYPES: tuple[str, ...] = ("executive", "manager", "worker", "service")
+HUMAN_ROLE = "ceo"
+HUMAN_TYPE = "human"
+ALL_ROLE_TYPES: tuple[str, ...] = (*ROLE_TYPES, HUMAN_TYPE)
+
+
+def validate_role_types(roles_map: dict | None) -> None:
+    """Validate every role entry declares a valid `type`, naming any bad role in ValueError."""
+    if not isinstance(roles_map, dict):
+        raise ValueError("policies/agents.yaml: missing or invalid 'roles' mapping")
+    for role_name, entry in roles_map.items():
+        if not isinstance(entry, dict):
+            raise ValueError(f"role {role_name!r} entry must be a mapping")
+        rtype = entry.get("type")
+        if rtype is None or not str(rtype).strip():
+            raise ValueError(
+                f"role {role_name!r} is missing required field 'type' "
+                f"(expected one of {', '.join(ROLE_TYPES)})"
+            )
+        rtype_s = str(rtype).strip().lower()
+        if rtype_s == HUMAN_TYPE:
+            if role_name != HUMAN_ROLE:
+                raise ValueError(
+                    f"role {role_name!r} has invalid type {rtype!r}: "
+                    f"'{HUMAN_TYPE}' is reserved for '{HUMAN_ROLE}' "
+                    f"(expected one of {', '.join(ROLE_TYPES)})"
+                )
+        elif rtype_s not in ROLE_TYPES:
+            raise ValueError(
+                f"role {role_name!r} has unknown type {rtype!r} "
+                f"(expected one of {', '.join(ROLE_TYPES)})"
+            )
+
+
+def role_type(role_name: str) -> str:
+    """Return the validated lifecycle `type` for `role_name` from policies/agents.yaml."""
+    from lib.config import role
+
+    key = (role_name or "").strip().lower()
+    entry = role(key)
+    rtype = str(entry.get("type") or "").strip().lower()
+    if rtype not in ALL_ROLE_TYPES:
+        raise ValueError(
+            f"role {key!r} has missing or unknown type {entry.get('type')!r} "
+            f"(expected one of {', '.join(ROLE_TYPES)})"
+        )
+    return rtype
+
+
+def may_close_room(role_name: str, *, accepted: bool = False) -> tuple[bool, str]:
+    """Single answer to 'may this room close?' by role type (ORG-283133 S5 PR 1).
+
+    - executive / manager: rest when idle (never closed automatically).
+    - worker: closes only after acceptance.
+    - service: plain program, no AI room.
+    - human (ceo): a person, not a room.
+    """
+    rtype = role_type(role_name)
+    if rtype == "executive":
+        return False, "executive_rests_when_idle"
+    if rtype == "manager":
+        return False, "manager_rests_when_idle"
+    if rtype == "worker":
+        return (True, "worker_accepted") if accepted else (False, "worker_not_accepted")
+    if rtype == "service":
+        return False, "service_has_no_ai_room"
+    return False, "human_not_a_room"
+
+
+def safe_close_by_role(
+    role_name: str,
+    ph_sid: str,
+    *,
+    accepted: bool = False,
+    **kwargs,
+) -> dict:
+    """Close a Paseo room only if `may_close_room()` allows it, reusing S3 `close_shadow_ph`."""
+    allowed, reason = may_close_room(role_name, accepted=accepted)
+    if not allowed:
+        return {
+            "closed": False,
+            "verified": False,
+            "refused_by_role_type": True,
+            "role": (role_name or "").strip().lower(),
+            "reason": reason,
+            "ph_sid": ph_sid,
+        }
+    from tools import paseo_ph
+
+    return paseo_ph.close_shadow_ph(ph_sid, **kwargs)
+
+
+def count_sessions_by_type(rows: list[dict] | tuple[dict, ...]) -> dict[str, int]:
+    """Count sessions/tasks separately by role type — workers NEVER merged with Project Heads."""
+    counts = {
+        "workers": 0,
+        "project_heads": 0,
+        "managers": 0,
+        "executives": 0,
+        "services": 0,
+        "human": 0,
+        "unknown": 0,
+    }
+    for row in rows or ():
+        rname = str((row or {}).get("role") or "").strip().lower()
+        if not rname:
+            counts["unknown"] += 1
+            continue
+        if rname == PH_ROLE:
+            counts["project_heads"] += 1
+            counts["managers"] += 1
+            continue
+        try:
+            rtype = role_type(rname)
+        except ValueError:
+            counts["unknown"] += 1
+            continue
+        if rtype == "worker":
+            counts["workers"] += 1
+        elif rtype == "manager":
+            counts["managers"] += 1
+        elif rtype == "executive":
+            counts["executives"] += 1
+        elif rtype == "service":
+            counts["services"] += 1
+        elif rtype == HUMAN_TYPE:
+            counts["human"] += 1
+        else:
+            counts["unknown"] += 1
+    return counts
