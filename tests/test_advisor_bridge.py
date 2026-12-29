@@ -372,3 +372,62 @@ def test_push_outbox_wake_advisor_hook_and_gmail_insert_payload(tmp_path: Path) 
     body_text = parsed_msg.get_content()
     assert "FACTS_20261230_T001-wake.md" in body_text
     assert "new-doc-123" in body_text
+
+
+def test_poll_persists_and_archives_before_coalesced_single_wake(tmp_path: Path, monkeypatch) -> None:
+    from lib import mailbox
+    from tools import agent_transport, mail_wake
+
+    metas = _base_metas()
+    m1 = _owner_meta("w1", name="WAKE_20261230_T010-first.md", mime=ab.GDOC_MIME, modified="2026-12-30T02:00:00Z")
+    m2 = _owner_meta("w2", name="WAKE_20261230_T011-second.md", mime=ab.GDOC_MIME, modified="2026-12-30T02:01:00Z")
+    metas["w1"] = m1
+    metas["w2"] = m2
+    blobs = {
+        "w1": b"---\ntopic: T010\nround: 1\n---\nfirst",
+        "w2": b"---\ntopic: T011\nround: 1\n---\nsecond",
+    }
+    events: list[tuple] = []
+
+    class _TrackingDrive(FakeDrive):
+        def api(self, url: str, *, method: str = "GET", params: dict | None = None,
+                data: bytes | None = None, headers: dict | None = None, timeout: int = 60):
+            res = super().api(url, method=method, params=params, data=data, headers=headers, timeout=timeout)
+            if method == "PATCH" and url.startswith(self.DRIVE_FILES + "/"):
+                events.append(("archive", url.rsplit("/", 1)[-1]))
+            return res
+
+    drv = _TrackingDrive(metas, listings={ab.TO_COS_FOLDER_ID: [m1, m2]}, blobs=blobs)
+    state_path = tmp_path / "state.json"
+    orig_save = ab.save_state
+
+    def _track_save(st: dict, sp: Path = ab.STATE_PATH) -> None:
+        orig_save(st, sp)
+        events.append(("save_state", sorted(st.get("processed_ids", {}).keys())))
+
+    monkeypatch.setattr(ab, "save_state", _track_save)
+    monkeypatch.setattr(agent_transport, "_active_session_id", lambda role: "4da7cfa6" if role == "coo" else None)
+    monkeypatch.setattr(
+        mailbox,
+        "send",
+        lambda role, sid, body, from_role, from_sid, **kw: events.append(("mailbox_send", kw.get("letter_id"))),
+    )
+    monkeypatch.setattr(
+        mail_wake,
+        "wake",
+        lambda target, sender_label: events.append(("mail_wake", target, sender_label)),
+    )
+
+    ok, summary = ab.cmd_poll(drive=drv, inbox_dir=tmp_path / "advisor-inbox", state_path=state_path)
+    assert ok is True and len(summary["ingested"]) == 2
+    assert events == [
+        ("save_state", ["w1"]),
+        ("archive", "w1"),
+        ("save_state", ["w1", "w2"]),
+        ("archive", "w2"),
+        ("mailbox_send", "advisor-w1"),
+        ("mailbox_send", "advisor-w2"),
+        ("mail_wake", "coo-4da7cfa6", "ADVISOR-BRIDGE"),
+    ]
+    saved = json.loads(state_path.read_text(encoding="utf-8"))
+    assert set(saved["processed_ids"].keys()) == {"w1", "w2"}

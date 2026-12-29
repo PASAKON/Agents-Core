@@ -16,6 +16,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -414,6 +415,32 @@ def _inspect_info_and_alive(call_run, target_id: str) -> tuple[bool, dict | None
     return True, None
 
 
+WAKE_DEDUP_TTL_S = 1200.0  # 20m, matching room stall window
+
+
+def _inbox_drain_token(box_dir: Path) -> str:
+    """Read `<box>/.drained` (written by lib.mailbox.drain on every turn start),
+    without following symlinks or blocking on FIFOs."""
+    if not box_dir.is_dir() or box_dir.is_symlink():
+        return "no_box"
+    marker = box_dir / ".drained"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(marker), flags)
+    except OSError:
+        return "0"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return "0"
+        val = os.read(fd, 64).decode("utf-8", "replace").strip()
+        return val or str(st.st_mtime_ns)
+    except OSError:
+        return "0"
+    finally:
+        os.close(fd)
+
+
 def wake_detail(
     sid: str,
     text: str,
@@ -507,23 +534,41 @@ def wake_detail(
             reloaded = True
 
         stuck_since = check_room_stall(info, now=now)
+        now_ts = float(now if now is not None else time.time())
+        cur_drain = _inbox_drain_token(ldir.parent / "inbox" / f"{role}-{sid}")
         if is_wake_nudge:
             if status == "running":
-                prev_updated = None
-                if updated_at and marker_path.is_file():
+                m: dict | None = None
+                if marker_path.is_file() and not marker_path.is_symlink():
                     try:
-                        prev_updated = json.loads(marker_path.read_text(encoding="utf-8")).get("updated_at")
+                        parsed = json.loads(marker_path.read_text(encoding="utf-8"))
+                        if isinstance(parsed, dict):
+                            m = parsed
                     except (OSError, ValueError):
-                        prev_updated = None
-                if updated_at and prev_updated == updated_at:
-                    return {
-                        "woke": True,
-                        "deduped": True,
-                        "stuck_since": stuck_since,
-                        "agent_id": aid,
-                        "reloaded": False,
-                        "error": None,
-                    }
+                        m = None
+                if m is not None:
+                    deduped = False
+                    if "queued_at" in m:
+                        q_at = m.get("queued_at")
+                        if (
+                            isinstance(q_at, (int, float))
+                            and not isinstance(q_at, bool)
+                            and 0 <= (now_ts - float(q_at)) < WAKE_DEDUP_TTL_S
+                            and m.get("drain_token") == cur_drain
+                        ):
+                            deduped = True
+                    elif updated_at and m.get("updated_at") == updated_at:
+                        # Legacy marker written before queued_at + drain_token existed.
+                        deduped = True
+                    if deduped:
+                        return {
+                            "woke": True,
+                            "deduped": True,
+                            "stuck_since": stuck_since,
+                            "agent_id": aid,
+                            "reloaded": False,
+                            "error": None,
+                        }
             else:
                 try:
                     marker_path.unlink(missing_ok=True)
@@ -535,7 +580,13 @@ def wake_detail(
         if is_wake_nudge and status == "running" and woke:
             try:
                 marker_path.parent.mkdir(parents=True, exist_ok=True)
-                marker_path.write_text(json.dumps({"updated_at": updated_at}) + "\n", encoding="utf-8")
+                marker_path.write_text(
+                    json.dumps(
+                        {"queued_at": now_ts, "drain_token": cur_drain, "updated_at": updated_at}
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
             except OSError:
                 pass
 

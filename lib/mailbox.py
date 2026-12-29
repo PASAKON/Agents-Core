@@ -340,6 +340,33 @@ def _note_drained_read_proof(letters: list[dict]) -> None:
         pass
 
 
+def _touch_drained_marker(role: str, session_id: str, root: Path | None = None) -> None:
+    """Update `<box>/.drained` so Paseo wake dedupe detects a turn boundary
+    even when the room stays `status == "running"` across turns.
+
+    Never raises: drain() runs from UserPromptSubmit hooks on every prompt
+    and in read-only test fixtures. Uses atomic no-follow replace so a planted
+    symlink named `.drained` is replaced, never written through.
+    """
+    box = _box(role, session_id, root)
+    if not box.is_dir() or box.is_symlink():
+        return
+    token = f"{time.time_ns()}-{secrets.token_hex(4)}"
+    try:
+        if _DIRFD_OK:
+            bfd = _open_dir(box)
+            if bfd is None:
+                return
+            try:
+                _write_at(bfd, DRAINED_FILE, token, 0o644)
+            finally:
+                os.close(bfd)
+        else:
+            _replace_file(box, DRAINED_FILE, token)
+    except OSError:
+        pass
+
+
 def drain(role: str, session_id: str, *, root: Path | None = None) -> list[dict]:
     """Exactly-once: each letter is read, handed back, and only THEN
     deleted -- never delete-then-read. A letter that fails to parse is left
@@ -353,12 +380,14 @@ def drain(role: str, session_id: str, *, root: Path | None = None) -> list[dict]
     longer in the box, so no later drain returns it."""
     if envelope_on():
         out = _drain_envelope(role, session_id, root)
+        _touch_drained_marker(role, session_id, root)
         _note_drained_read_proof(out)
         return out
     out = []
     for p, letter in _load_letters(role, session_id, root):
         p.unlink(missing_ok=True)
         out.append(letter)
+    _touch_drained_marker(role, session_id, root)
     _note_drained_read_proof(out)
     return out
 
@@ -380,6 +409,7 @@ WAKE_BATCH = 3                # this many waiting letters wake at once
 DEFAULT_DEBOUNCE_S = 600.0    # ORG_WAKE_DEBOUNCE_S when unset or unreadable
 SWEEP_STALE_S = 180.0         # a sweeper heartbeat older than this is dead
 LAST_WAKE_FILE = ".last_wake"  # in the box; not *.json, so no reader sees it
+DRAINED_FILE = ".drained"      # updated on every mailbox.drain() (turn boundary token for Paseo wake dedupe)
 SWEEP_BEAT_FILE = ".wake-sweep"  # in INBOX_ROOT, touched by every sweep
 _ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,96}")
 _READ_CAP = 1 << 20           # a marker or letter read by a root process, at most

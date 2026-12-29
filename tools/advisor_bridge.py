@@ -461,8 +461,8 @@ def build_wake_body(file_id: str, name: str, local_path: Path, text: str) -> str
     )
 
 
-def default_coo_sender(subject: str, body: str, letter_id: str) -> bool:
-    """Send message letter to live COO (COS) session and wake it (mirrors content_intake_wake.py)."""
+def default_coo_sender(subject: str, body: str, letter_id: str, *, do_wake: bool = True) -> bool:
+    """Send message letter to live COO (COS) session and optionally wake it."""
     from lib import mailbox  # noqa: PLC0415
     from tools import agent_transport, mail_wake  # noqa: PLC0415
 
@@ -471,6 +471,19 @@ def default_coo_sender(subject: str, body: str, letter_id: str) -> bool:
         print("advisor_bridge: no live coo session", file=sys.stderr)
         return False
     mailbox.send("coo", sid, body, "system", "advisor-bridge", kind="message", subject=subject, letter_id=letter_id)
+    if do_wake:
+        mail_wake.wake(f"coo-{sid}", "ADVISOR-BRIDGE")
+    return True
+
+
+def default_coo_waker() -> bool:
+    """Wake the live COO (COS) session once after depositing a batch of advisor letters."""
+    from tools import agent_transport, mail_wake  # noqa: PLC0415
+
+    sid = agent_transport._active_session_id("coo")
+    if not sid:
+        print("advisor_bridge: no live coo session", file=sys.stderr)
+        return False
     mail_wake.wake(f"coo-{sid}", "ADVISOR-BRIDGE")
     return True
 
@@ -521,11 +534,11 @@ def cmd_poll(
     inbox_dir: Path = INBOX_DIR,
     state_path: Path = STATE_PATH,
     sender=None,
+    waker=None,
     now_ts: float | None = None,
     dry_run: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
     drv = drive or DriveTransport()
-    wake_sender = sender or default_coo_sender
     ts_now = time.time() if now_ts is None else float(now_ts)
     _assert_not_symlink(inbox_dir, "INBOX_DIR")
     _assert_not_symlink(inbox_dir / "wake", "INBOX_DIR/wake")
@@ -561,6 +574,7 @@ def cmd_poll(
         _ensure_dir_safe(inbox_dir / "wake", "INBOX_DIR/wake")
         _ensure_dir_safe(inbox_dir / "silent", "INBOX_DIR/silent")
 
+    pending_wakes: list[tuple[str, str, Path, str]] = []
     for item in _list_folder(drv, to_cos_id):
         if item.get("mimeType") == GFOLDER_MIME:
             continue
@@ -626,14 +640,12 @@ def cmd_poll(
         local_path = inbox_dir / subdir / local_name
 
         if not dry_run:
+            # Persist locally, record state, and archive on Drive BEFORE waking
+            # so a timeout/crash during wake never re-delivers the same doc.
             _atomic_write_bytes(local_path, text.encode("utf-8"), mode=0o640, sompong_owned=True)
-            if mode == "WAKE":
-                clean_title = re.sub(r"[\r\n]+", " ", name).strip()
-                body = build_wake_body(fid, name, local_path, text)
-                wake_sender(f"[Advisor WAKE] {clean_title[:72]}", body, f"advisor-{fid[:20]}")
-                if topic_key is not None:
-                    topic_wakes.setdefault(topic_key, []).append(ts_now)
             processed[fid] = modified
+            if mode == "WAKE" and topic_key is not None:
+                topic_wakes.setdefault(topic_key, []).append(ts_now)
             save_state(state, state_path)
             drv.api(
                 f"{drv.DRIVE_FILES}/{fid}",
@@ -641,6 +653,8 @@ def cmd_poll(
                 params={"addParents": archive_id, "removeParents": to_cos_id},
                 timeout=30,
             )
+            if mode == "WAKE":
+                pending_wakes.append((fid, name, local_path, text))
 
         rec: dict[str, Any] = {"id": fid, "name": name, "mode": mode, "local_path": str(local_path)}
         if topic_key is not None:
@@ -650,6 +664,20 @@ def cmd_poll(
         if circuit_breaker is not None:
             rec["circuit_breaker"] = circuit_breaker
         summary["ingested"].append(rec)
+
+    if not dry_run and pending_wakes:
+        for fid, name, local_path, text in pending_wakes:
+            clean_title = re.sub(r"[\r\n]+", " ", name).strip()
+            body = build_wake_body(fid, name, local_path, text)
+            if sender is not None:
+                sender(f"[Advisor WAKE] {clean_title[:72]}", body, f"advisor-{fid[:20]}")
+            else:
+                default_coo_sender(f"[Advisor WAKE] {clean_title[:72]}", body, f"advisor-{fid[:20]}", do_wake=False)
+        if sender is not None:
+            if waker is not None:
+                waker()
+        else:
+            (waker or default_coo_waker)()
 
     return bool(summary["ok"]), summary
 
