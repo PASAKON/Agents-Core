@@ -381,23 +381,25 @@ class HubStore:
         owner_cto: str | None = None,
         worker_role: str | None = None,
         project: str = "mooniex-agents",
+        description: str | None = None,
         blocked_by: list[str] | None = None,
         status: str = "blocked",
         provenance: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         deps = list(blocked_by or [])
         eff_status = status if status != "blocked" else ("pending" if not deps else "blocked")
+        eff_desc = title if description is None else description
         prov = provenance or {}
         now = _now_iso()
         role_col = worker_role or owner_role
         with self._tx() as (conn, _is_pg):
             conn.execute(
                 """INSERT INTO tasks
-                   (id, project, role, title, owner_role, owner_cto, status, depends_on, release_state,
+                   (id, project, role, title, description, owner_role, owner_cto, status, depends_on, release_state,
                     ceo_order, intermediary, sponsor_lane, ph_sid, scope, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?)""",
                 (
-                    step_id, project, role_col, title, owner_role, owner_cto, eff_status,
+                    step_id, project, role_col, title, eff_desc, owner_role, owner_cto, eff_status,
                     json.dumps(deps),
                     prov.get("ceo_order"), prov.get("intermediary"),
                     prov.get("sponsor_lane"), prov.get("ph_sid"), prov.get("scope"),
@@ -861,6 +863,7 @@ class SqliteHubStore(HubStore):
                 project             TEXT,
                 role                TEXT,
                 title               TEXT NOT NULL,
+                description         TEXT NOT NULL,
                 owner_role          TEXT NOT NULL,
                 owner_cto           TEXT,
                 session_id          TEXT,
