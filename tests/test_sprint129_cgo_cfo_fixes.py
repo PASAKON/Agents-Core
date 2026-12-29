@@ -180,6 +180,14 @@ def test_fal_lipsync_bills_whole_seconds_ceil(tmp_path: Path, monkeypatch: pytes
     assert rc_ok == 0
     assert "3 s billed" in capsys.readouterr().out
 
+    # IEEE-754 frame-summed 6.0 s MP3 must stay 6 s billed, not bump to 7 s.
+    drifted = 0.0
+    for _ in range(250):
+        drifted += 1152 / 48000
+    assert fal_lipsync._billed_seconds(drifted) == 6
+    assert fal_lipsync._billed_seconds(6.000000000000002) == 6
+    assert fal_lipsync._billed_seconds(6.01) == 7
+
 
 # ---------------------------------------------------------------------------
 # 2c. CFO spend_ledger: settle-orphan CLI verb without deleting rows

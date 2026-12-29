@@ -232,6 +232,11 @@ def audio_seconds(path: Path) -> float:
     return sec
 
 
+def _billed_seconds(seconds: float) -> int:
+    # Avoid IEEE-754 drift (e.g. 250 MP3 frames * 0.024 s = 6.000000000000002) bumping 6.0 s to 7 s.
+    return max(1, math.ceil(round(seconds, 6)))
+
+
 def load_job(job_path: Path) -> dict:
     try:
         job = json.loads(job_path.read_text(encoding="utf-8"))
@@ -261,7 +266,7 @@ def load_job(job_path: Path) -> dict:
         seen.add(name)
         audio_path = _media_file(c.get("audio_file"), f"call {i} audio_file", AUDIO_TYPES, MAX_AUDIO)
         seconds = audio_seconds(audio_path)
-        billed_seconds = math.ceil(seconds)
+        billed_seconds = _billed_seconds(seconds)
         body: dict = {} if model in (V2_PRO, V3) else {"model": model}  # these two endpoints take no model field
         if "sync_mode" in c:
             sm = c["sync_mode"]
@@ -483,7 +488,7 @@ def main(argv: list[str] | None = None) -> int:
                 skipped += 1
                 print(f"skip {name}: {have[0].name} exists", flush=True)
                 continue
-            billed_sec = int(c.get("billed_seconds", math.ceil(c["seconds"])))
+            billed_sec = int(c.get("billed_seconds", _billed_seconds(c["seconds"])))
             cost = billed_sec * price
             if spent + cost > a.max_usd + 1e-12:
                 print(f"STOP before {name}: ${spent + cost:.4f} would pass the cap ${a.max_usd:g}", flush=True)
