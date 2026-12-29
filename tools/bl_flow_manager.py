@@ -1232,6 +1232,7 @@ def upload_to_tiktok_draft(account: str, vpath: Path, tiktok_caption: str) -> tu
         '--file', str(vpath),
         '--caption', tiktok_caption,
         '--draft',
+        '--called-by-flow-manager',
         '--chunk-size', '67108864',
     ]
     proc = subprocess.run(cmd, cwd=str(AGENTS_CORE), text=True, capture_output=True)

@@ -59,12 +59,12 @@ def _letter(body: str) -> str:
     })
 
 
-def _run_hook(wt: Path, env_extra: dict) -> subprocess.CompletedProcess:
+def _run_hook(wt: Path, env_extra: dict, payload: str = "{}") -> subprocess.CompletedProcess:
     env = {k: v for k, v in os.environ.items() if k not in _ENV_STRIP}
     env.update(env_extra)
     return subprocess.run(
         [sys.executable, str(wt / "scripts" / "hook-inbox.py")],
-        cwd=str(wt), input="{}", capture_output=True, text=True,
+        cwd=str(wt), input=payload, capture_output=True, text=True,
         env=env, timeout=15,
     )
 
@@ -211,3 +211,71 @@ def test_a_missing_module_costs_the_prompt_nothing(tmp_path: Path):
     result = _run_hook(wt, {"CXO_ROLE": "cmo", "CXO_SESSION_ID": "c1f1dd67",
                             "ORG_ROOT": str(tmp_path / "hub")})
     assert result.returncode == 0 and result.stdout == "" and result.stderr == ""
+
+
+def test_subagent_explicit_markers_never_drain_parent_mailbox(tmp_path: Path):
+    wt = _make_fake_worktree(tmp_path)
+    hub = tmp_path / "hub"
+    box = hub / "state" / "inbox" / "project_head-19240a71"
+    box.mkdir(parents=True)
+    letter = box / "20261229T161000000000Z-cto-c93d9ff5.json"
+    letter.write_text(_letter("parent order"), encoding="utf-8")
+
+    env = {"ORG_ROOT": str(hub), "CXO_ROLE": "project_head", "CXO_SESSION_ID": "19240a71"}
+    for payload in (
+        {"conversationId": "sub-1", "parentConversationId": "parent-1"},
+        {"conversationId": "sub-2", "isSubagent": True},
+        {"agent_id": "sub-3"},
+    ):
+        res = _run_hook(wt, env, payload=json.dumps(payload))
+        assert res.returncode == 0
+        assert "parent order" not in res.stdout
+        assert letter.exists()
+
+    res_env = _run_hook(wt, {**env, "AGY_SUBAGENT": "1"})
+    assert res_env.returncode == 0 and letter.exists()
+
+
+def test_agy_different_conversation_id_never_drains_parent_mailbox(tmp_path: Path):
+    wt = _make_fake_worktree(tmp_path)
+    hub = tmp_path / "hub"
+    box = hub / "state" / "inbox" / "project_head-19240a71"
+    box.mkdir(parents=True)
+    env = {"ORG_ROOT": str(hub), "CXO_ROLE": "project_head", "CXO_SESSION_ID": "19240a71"}
+
+    # Parent binds conversationId on its first invocation (empty inbox).
+    r_bind = _run_hook(wt, env, payload=json.dumps({"conversationId": "9ea899fe-parent"}))
+    assert r_bind.returncode == 0
+    assert json.loads(r_bind.stdout) == {}
+
+    # Letter arrives for the parent PH.
+    letter = box / "20261229T161052000000Z-cto-c93d9ff5.json"
+    letter.write_text(_letter("CTO order for parent only"), encoding="utf-8")
+
+    # Invoked subagent inherits parent CXO_ROLE/CXO_SESSION_ID with a different conversationId.
+    r_sub = _run_hook(wt, env, payload=json.dumps({"conversationId": "62457367-subagent"}))
+    assert r_sub.returncode == 0
+    assert json.loads(r_sub.stdout) == {}
+    assert letter.exists(), "subagent must not drain parent mailbox"
+
+    # Parent receives the letter cleanly on its own next invocation.
+    r_parent = _run_hook(wt, env, payload=json.dumps({"conversationId": "9ea899fe-parent"}))
+    assert r_parent.returncode == 0
+    assert "CTO order for parent only" in json.loads(r_parent.stdout)["injectSteps"][0]["ephemeralMessage"]
+    assert not letter.exists()
+
+    # Model switch / restart: same .paseo id, old owner_pid gone (or changed starttime) -> re-binds & drains.
+    owner_file = hub / "state" / "locks" / "project_head-19240a71.agy_conv"
+    owner_file.write_text(
+        json.dumps({"conversation_id": "old-conv-before-switch", "owner_pid": 999999, "owner_start": "1"}),
+        encoding="utf-8",
+    )
+    letter2 = box / "20261229T171000000000Z-cto-c93d9ff5.json"
+    letter2.write_text(_letter("after model switch"), encoding="utf-8")
+    r_rebind = _run_hook(wt, env, payload=json.dumps({"conversationId": "new-conv-after-switch"}))
+    assert r_rebind.returncode == 0
+    assert "after model switch" in json.loads(r_rebind.stdout)["injectSteps"][0]["ephemeralMessage"]
+    assert not letter2.exists()
+    rebound = json.loads(owner_file.read_text(encoding="utf-8"))
+    assert rebound["conversation_id"] == "new-conv-after-switch"
+    assert rebound["owner_pid"] != 999999

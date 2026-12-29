@@ -531,6 +531,7 @@ def test_post_draft_uses_inbox_endpoint_and_handles_failed_status(
         "--account", "black_liquidity",
         "--file", str(mp4_path),
         "--draft",
+        "--called-by-flow-manager",
     ])
     assert rc == 1
     assert init_urls == [tp.INBOX_VIDEO_INIT_URL]

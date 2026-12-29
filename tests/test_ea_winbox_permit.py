@@ -398,6 +398,32 @@ def test_ea_backtest_ps1_static_safety_checks():
     # Never kill unrelated processes
     assert "Stop-Process" not in ps
     assert "taskkill" not in ps.lower()
+
+
+def test_ea_backtest_ps1_parallel_live_mt5_guards():
+    ps = (REPO / "scripts" / "windows" / "ea-backtest.ps1").read_text(encoding="utf-8")
+    # Strict single-executable allowlist for live mt5-xm-micro terminal64.exe only (Q-20261229-1658-ecac)
+    assert re.search(
+        r"\$LiveXmMicroTerminal\s*=\s*'C:\\Users\\passg\\mt5-xm-micro\\terminal64\.exe'", ps
+    )
+    assert "Win32_Process" in ps and "ExecutablePath" in ps
+    assert "$p.ProcessName -ieq 'terminal64'" in ps
+    assert "$normP.Equals($normLive, [System.StringComparison]::OrdinalIgnoreCase)" in ps
+    # Still refuses foreign processes and duplicate mt5-bt runs
+    assert "is outside $Mt5Root" in ps
+    assert "is already active in $Mt5Root" in ps
+    # Live-MT5 & CEO-gaming protections: ShutdownTerminal=1, no UseRemote/UseCloud, free RAM >= 2.0 GB
+    assert "shutdownterminal" in ps and "ShutdownTerminal=1" in ps
+    assert "useremote" in ps and "usecloud" in ps
+    assert "Win32_OperatingSystem" in ps and "FreePhysicalMemory" in ps
+    assert re.search(r"\$MinFreeRamGb\s*=\s*2\.0\b", ps)
+    assert ps.count("Assert-FreeRamForRun") >= 3  # definition + compile + backtest
+    # BelowNormal priority + 2-core affinity mask (0x3) wrapped in try/catch
+    assert "[System.Diagnostics.ProcessPriorityClass]::BelowNormal" in ps
+    assert "ProcessorAffinity = [IntPtr]3" in ps
+    assert "Set-LowImpactPriority -Proc $startedProc -LimitAffinity $false" in ps
+    assert "Set-LowImpactPriority -Proc $startedProc -LimitAffinity $true" in ps
+    assert "Stop-Process" not in ps and "taskkill" not in ps.lower()
     # Only kills $startedProc that this script started on timeout
     assert "$startedProc.Kill()" in ps
 

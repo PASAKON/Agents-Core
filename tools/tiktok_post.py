@@ -81,6 +81,7 @@ import re
 import secrets
 import shutil
 import stat
+import subprocess
 import sys
 import time
 import urllib.error
@@ -111,6 +112,36 @@ DEFAULT_SCOPES = "user.info.basic,video.upload,video.publish"
 DEFAULT_REDIRECT_URI = "https://terminal.mooniex.com/tiktok/callback"
 DEFAULT_PRIVACY_LEVEL = "SELF_ONLY"
 DEFAULT_MEDIA_BASE_URL = "https://terminal.mooniex.com/tiktok-media"
+DEFAULT_TIMING_POST = "ลงทันที / ตามสล็อต"
+
+CHECK_POST_TEXT_SH = ROOT / "scripts" / "check-post-text.sh"
+ASK_RUN_PY = ROOT / "tools" / "ask_run.py"
+ORG_PYTHON_SH = ROOT / "scripts" / "hub" / "org-python.sh"
+
+BRAND_HASHTAGS: dict[str, str] = {
+    "black_liquidity": "#blackliquidity",
+    "mypasakon": "#mypasakon",
+}
+CHANNEL_LABELS: dict[str, str] = {
+    "black_liquidity": "Black Liquidity",
+    "mypasakon": "MYPASAKON",
+    "trader_uncut": "Trader Uncut",
+    "ilag": "ILAG",
+    "khaohom": "KhaoHom",
+}
+DEFAULT_PROJECTS: dict[str, str] = {
+    "black_liquidity": "BlackLiquidity",
+    "mypasakon": "MYPASAKON",
+    "trader_uncut": "TraderUncut",
+    "ilag": "ILAG",
+    "khaohom": "KhaoHom",
+}
+
+DRAFT_GATE_EXIT_CODE = 2
+HASHTAG_RE = re.compile(r"#[A-Za-z0-9_\u0E00-\u0E7F]+")
+GLUED_HASHTAG_RE = re.compile(r"#[A-Za-z0-9_\u0E00-\u0E7F]+#[A-Za-z0-9_\u0E00-\u0E7F]+")
+INTERNAL_TAG_RE = re.compile(r"\b(?:EXP|K)-(?:\d{4,8}-\d+|\d+)\b")
+RUN_CARD_ID_RE = re.compile(r"\b(Q-\d{8}-\d{4}-[0-9a-f]{4})\b")
 
 MAX_PHOTO_IMAGES = 35
 ALLOWED_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
@@ -167,6 +198,10 @@ class TikTokAPIError(TikTokError):
 
 class TikTokUrlOwnershipError(TikTokAPIError):
     """TikTok rejected PULL_FROM_URL because the URL prefix is not verified."""
+
+
+class TikTokDraftGateError(TikTokError):
+    """Pre-upload Single-Door Code Gate refusal for `--draft` (exit 2)."""
 
 
 @dataclass(frozen=True)
@@ -718,6 +753,194 @@ def refresh_tokens(
     return record
 
 
+def _is_auth_expired_error(exc: TikTokAPIError) -> bool:
+    return (
+        exc.status_code == 401
+        or str(exc.error_code or "").strip().lower() == "access_token_invalid"
+    )
+
+
+def _refresh_once(
+    account: str,
+    *,
+    state_dir: Path | None,
+    http_fn: HttpFunc | None,
+    current_refresh_token: str,
+) -> tuple[str, str]:
+    if not current_refresh_token:
+        raise TikTokAPIError(
+            f"TikTok token expired for '{account}' and no refresh_token is available"
+        )
+    record = refresh_tokens(account, state_dir=state_dir, http_fn=http_fn)
+    new_access = str(record.get("access_token") or "").strip()
+    new_refresh = str(record.get("refresh_token") or "").strip()
+    if not new_access:
+        raise TikTokConfigError(
+            f"Refreshed token record for '{account}' has no access_token"
+        )
+    return new_access, new_refresh
+
+
+def _format_ep_label(ep: str) -> str:
+    clean = (ep or "").strip()
+    if not clean:
+        return ""
+    m = re.fullmatch(r"EP\.?(\d+)", clean, flags=re.IGNORECASE)
+    return f"EP.{int(m.group(1))}" if m else clean
+
+
+def validate_draft_cover(cover_path: Path | None) -> Path:
+    """Refuse `--draft` before upload unless `--cover` is an existing non-empty image file."""
+    if cover_path is None:
+        raise TikTokDraftGateError(
+            "Draft gate refused: --cover <image> is required for `post --draft` "
+            "(TikTok inbox draft omits captions; CEO needs the Stage 3 /run copy_post card)."
+        )
+    path = Path(cover_path)
+    if not path.exists() or not path.is_file():
+        raise TikTokDraftGateError(f"Draft gate refused: cover file not found: {path}")
+    if path.suffix.lower() not in ALLOWED_IMAGE_SUFFIXES:
+        raise TikTokDraftGateError(
+            f"Draft gate refused: cover must be an image ({', '.join(sorted(ALLOWED_IMAGE_SUFFIXES))}), got {path.name}"
+        )
+    if path.stat().st_size <= 0:
+        raise TikTokDraftGateError(f"Draft gate refused: cover file is empty: {path}")
+    return path
+
+
+def _default_check_post_text(text: str) -> tuple[bool, str]:
+    if not CHECK_POST_TEXT_SH.is_file():
+        return False, f"canonical checker missing: {CHECK_POST_TEXT_SH}"
+    proc = subprocess.run(
+        ["bash", str(CHECK_POST_TEXT_SH), "--mode", "social", "-"],
+        input=text,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        return False, detail[:400] or f"check-post-text.sh exited {proc.returncode}"
+    return True, "ok"
+
+
+def validate_draft_description(
+    account: str,
+    description: str,
+    *,
+    check_post_text_fn: Callable[[str], tuple[bool, str]] | None = None,
+) -> list[str]:
+    """Enforce 4-hashtag brand-first cap, no glued/internal tags, and HumanVoice social check."""
+    text = (description or "").strip()
+    if not text:
+        raise TikTokDraftGateError(
+            "Draft gate refused: non-empty description is required "
+            "(--description-file or --description) before uploading a TikTok draft."
+        )
+    if GLUED_HASHTAG_RE.search(text):
+        raise TikTokDraftGateError(
+            "Draft gate refused: glued hashtags detected (separate every #tag with a space)."
+        )
+    tags = HASHTAG_RE.findall(text)
+    if len(tags) < 1 or len(tags) > 4:
+        raise TikTokDraftGateError(
+            f"Draft gate refused: TikTok AI description requires 1..4 hashtags "
+            f"(Slot #5 reserved for CEO), got {len(tags)}: {tags}"
+        )
+    expected_first = BRAND_HASHTAGS.get((account or "").strip().lower())
+    if expected_first and tags[0].lower() != expected_first.lower():
+        raise TikTokDraftGateError(
+            f"Draft gate refused: first hashtag for '{account}' must be {expected_first} "
+            f"(got {tags[0]})."
+        )
+    internal_hit = INTERNAL_TAG_RE.search(text)
+    if internal_hit:
+        raise TikTokDraftGateError(
+            f"Draft gate refused: internal tag {internal_hit.group(0)!r} must not appear in public description."
+        )
+    checker = check_post_text_fn or _default_check_post_text
+    ok, msg = checker(text)
+    if not ok:
+        raise TikTokDraftGateError(
+            f"Draft gate refused by check-post-text.sh --mode social: {msg}"
+        )
+    return tags
+
+
+def emit_copy_post_card(
+    *,
+    account: str,
+    cover_path: Path,
+    title: str,
+    description: str,
+    publish_id: str,
+    ep: str = "",
+    timing_post: str = DEFAULT_TIMING_POST,
+    run_cmd_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> str:
+    """Create quiet Stage 3 `/run` `copy_post` card matching `bl_flow_manager.raise_stage3_copy_post_card`."""
+    acc = (account or DEFAULT_ACCOUNT).strip().lower()
+    ch_name = CHANNEL_LABELS.get(acc, acc)
+    ep_disp = _format_ep_label(ep) or "DRAFT"
+    project = DEFAULT_PROJECTS.get(acc, re.sub(r"[^A-Za-z0-9_-]+", "", acc) or "MoonieXPoster")
+    clean_title = (title or "").strip()
+    clean_desc = (description or "").strip()
+    if clean_title and not clean_desc.startswith(clean_title):
+        caption_text = f"{clean_title}\n\n{clean_desc}".strip()
+    else:
+        caption_text = clean_desc or clean_title
+    card_title = (clean_title or ep_disp)[:120]
+
+    fields: dict[str, str] = {
+        "title": card_title,
+        "channel": ch_name,
+        "episode": ep_disp,
+        "timing_post": (timing_post or DEFAULT_TIMING_POST).strip(),
+        "caption_text": caption_text,
+    }
+    if publish_id:
+        fields["publish_id"] = publish_id
+
+    cxo_role = (os.environ.get("CXO_ROLE") or "cmo").strip().lower()
+    cxo_sid = (os.environ.get("CXO_SESSION_ID") or "").strip()
+    req_role = cxo_role if cxo_role in ("cmo", "project_head", "cto", "cgo", "cfo", "coo") else "cmo"
+    req_session = f"{req_role}-{cxo_sid}" if cxo_sid else f"{req_role}-tiktok-post"
+
+    env = os.environ.copy()
+    env["AGY_NO_WATCH"] = "1"
+    env.setdefault("RUN_INBOX_URL", "https://terminal.mooniex.com:8443")
+
+    cmd = [
+        "bash", str(ORG_PYTHON_SH), str(ASK_RUN_PY), "ask",
+        "--host", "contabo",
+        "--session", req_session,
+        "--role", req_role,
+        "--project", project,
+        "--lane", "cmo",
+        "--template", "copy_post",
+        "--fields", json.dumps(fields, ensure_ascii=False),
+        "--quiet",
+        "--what", f"โพสต์ [{ch_name}] {ep_disp} ({fields['timing_post']})"[:40],
+        "--does", "บันทึกรูปปก + คัดลอกข้อความโพสต์ TikTok แล้วกดยืนยัน"[:70],
+        "--impact", "ยืนยันโพสต์แล้วปิดการ์ดแบบเงียบ ไม่ปลุก CMO"[:70],
+        "--question", f"พร้อมโพสต์ [{ch_name}] {ep_disp} ({fields['timing_post']})"[:88],
+        "--why", card_title[:85],
+        "--expires-h", "168",
+        "--media", str(cover_path),
+    ]
+    runner = run_cmd_fn or subprocess.run
+    proc = runner(cmd, cwd=str(ROOT), env=env, text=True, capture_output=True)
+    if proc.returncode != 0:
+        raise TikTokError(
+            f"ask_run copy_post failed ({proc.returncode}): "
+            f"{(proc.stderr or '').strip()} {(proc.stdout or '').strip()}"
+        )
+    m = RUN_CARD_ID_RE.search(proc.stdout or "")
+    if not m:
+        raise TikTokError(f"No Q-id in ask_run copy_post output: {(proc.stdout or '').strip()}")
+    return m.group(1)
+
+
 def query_creator_info(
     account: str = DEFAULT_ACCOUNT,
     *,
@@ -726,11 +949,7 @@ def query_creator_info(
 ) -> dict[str, Any]:
     """Call `POST /v2/post/publish/creator_info/query/` and return `data`.
 
-    Official response `data` fields:
-    - `creator_nickname`
-    - `privacy_level_options`
-    - `max_video_post_duration_sec`
-    - `creator_username`, `creator_avatar_url`, `comment_disabled`, `duet_disabled`, `stitch_disabled`
+    Auto-refreshes once via `refresh_tokens()` if TikTok returns HTTP 401 or `access_token_invalid`.
     """
     if http_fn is None:
         http_fn = _http_request
@@ -740,18 +959,28 @@ def query_creator_info(
     if not access_token:
         raise TikTokConfigError(f"Stored token file for '{account}' has no access_token")
 
-    headers = {
-        "Authorization": f"Bearer {access_token}",
-        "Content-Type": "application/json; charset=UTF-8",
-    }
-    status, _, raw = http_fn("POST", CREATOR_INFO_URL, headers, b"{}")
-    payload = _parse_json_response(
-        status, raw, "creator_info/query", extra_secrets=(access_token, refresh_token)
-    )
-    data = _check_v2_api_error(
-        status, payload, "creator_info/query", extra_secrets=(access_token, refresh_token)
-    )
-    return data
+    def _call(tok: str, rtok: str) -> dict[str, Any]:
+        headers = {
+            "Authorization": f"Bearer {tok}",
+            "Content-Type": "application/json; charset=UTF-8",
+        }
+        status, _, raw = http_fn("POST", CREATOR_INFO_URL, headers, b"{}")
+        payload = _parse_json_response(
+            status, raw, "creator_info/query", extra_secrets=(tok, rtok)
+        )
+        return _check_v2_api_error(
+            status, payload, "creator_info/query", extra_secrets=(tok, rtok)
+        )
+
+    try:
+        return _call(access_token, refresh_token)
+    except TikTokAPIError as exc:
+        if not (_is_auth_expired_error(exc) and refresh_token):
+            raise
+        new_access, new_refresh = _refresh_once(
+            account, state_dir=state_dir, http_fn=http_fn, current_refresh_token=refresh_token
+        )
+        return _call(new_access, new_refresh)
 
 
 def _record_draft_event(
@@ -1010,19 +1239,30 @@ def post_video(
     init_body_dict = build_init_payload(
         plan, caption=caption, draft=draft, privacy_level=privacy_level
     )
-    init_headers = {
-        "Authorization": f"Bearer {access_token}",
-        "Content-Type": "application/json; charset=UTF-8",
-    }
     init_body = json.dumps(init_body_dict, ensure_ascii=False).encode("utf-8")
 
-    status_code, _, raw = http_fn("POST", init_url, init_headers, init_body)
-    init_payload = _parse_json_response(
-        status_code, raw, "video/init", extra_secrets=(access_token, refresh_token)
-    )
-    init_data = _check_v2_api_error(
-        status_code, init_payload, "video/init", extra_secrets=(access_token, refresh_token)
-    )
+    def _init_call(tok: str, rtok: str) -> dict[str, Any]:
+        init_headers = {
+            "Authorization": f"Bearer {tok}",
+            "Content-Type": "application/json; charset=UTF-8",
+        }
+        status_code, _, raw = http_fn("POST", init_url, init_headers, init_body)
+        init_payload = _parse_json_response(
+            status_code, raw, "video/init", extra_secrets=(tok, rtok)
+        )
+        return _check_v2_api_error(
+            status_code, init_payload, "video/init", extra_secrets=(tok, rtok)
+        )
+
+    try:
+        init_data = _init_call(access_token, refresh_token)
+    except TikTokAPIError as exc:
+        if not (_is_auth_expired_error(exc) and refresh_token):
+            raise
+        access_token, refresh_token = _refresh_once(
+            account, state_dir=state_dir, http_fn=http_fn, current_refresh_token=refresh_token
+        )
+        init_data = _init_call(access_token, refresh_token)
 
     publish_id = str(init_data.get("publish_id") or "").strip()
     upload_url = str(init_data.get("upload_url") or "").strip()
@@ -1054,16 +1294,33 @@ def post_video(
                     status_code=put_status,
                 )
 
-    final_data = poll_publish_status(
-        publish_id,
-        access_token,
-        draft=draft,
-        poll_interval_s=poll_interval_s,
-        timeout_s=poll_timeout_s,
-        http_fn=http_fn,
-        sleep_fn=sleep_fn,
-        clock_fn=clock_fn,
-    )
+    try:
+        final_data = poll_publish_status(
+            publish_id,
+            access_token,
+            draft=draft,
+            poll_interval_s=poll_interval_s,
+            timeout_s=poll_timeout_s,
+            http_fn=http_fn,
+            sleep_fn=sleep_fn,
+            clock_fn=clock_fn,
+        )
+    except TikTokAPIError as exc:
+        if not (_is_auth_expired_error(exc) and refresh_token):
+            raise
+        access_token, refresh_token = _refresh_once(
+            account, state_dir=state_dir, http_fn=http_fn, current_refresh_token=refresh_token
+        )
+        final_data = poll_publish_status(
+            publish_id,
+            access_token,
+            draft=draft,
+            poll_interval_s=poll_interval_s,
+            timeout_s=poll_timeout_s,
+            http_fn=http_fn,
+            sleep_fn=sleep_fn,
+            clock_fn=clock_fn,
+        )
     return publish_id, final_data
 
 
@@ -1300,20 +1557,23 @@ def post_photo(
             draft=draft,
             privacy_level=privacy_level,
         )
-        init_headers = {
-            "Authorization": f"Bearer {access_token}",
-            "Content-Type": "application/json; charset=UTF-8",
-        }
         init_body = json.dumps(init_body_dict, ensure_ascii=False).encode("utf-8")
 
-        status_code, _, raw = http_fn("POST", CONTENT_INIT_URL, init_headers, init_body)
-        init_payload = _parse_json_response(
-            status_code, raw, "content/init", extra_secrets=(access_token, refresh_token)
-        )
-        try:
-            init_data = _check_v2_api_error(
-                status_code, init_payload, "content/init", extra_secrets=(access_token, refresh_token)
+        def _photo_init(tok: str, rtok: str) -> dict[str, Any]:
+            init_headers = {
+                "Authorization": f"Bearer {tok}",
+                "Content-Type": "application/json; charset=UTF-8",
+            }
+            status_code, _, raw = http_fn("POST", CONTENT_INIT_URL, init_headers, init_body)
+            init_payload = _parse_json_response(
+                status_code, raw, "content/init", extra_secrets=(tok, rtok)
             )
+            return _check_v2_api_error(
+                status_code, init_payload, "content/init", extra_secrets=(tok, rtok)
+            )
+
+        try:
+            init_data = _photo_init(access_token, refresh_token)
         except TikTokAPIError as exc:
             if _is_url_ownership_error(exc.error_code, str(exc)):
                 raise TikTokUrlOwnershipError(
@@ -1327,22 +1587,44 @@ def post_photo(
                     error_code=exc.error_code,
                     log_id=exc.log_id,
                 ) from exc
-            raise
+            if not (_is_auth_expired_error(exc) and refresh_token):
+                raise
+            access_token, refresh_token = _refresh_once(
+                account, state_dir=state_dir, http_fn=http_fn, current_refresh_token=refresh_token
+            )
+            init_data = _photo_init(access_token, refresh_token)
 
         publish_id = str(init_data.get("publish_id") or "").strip()
         if not publish_id:
             raise TikTokAPIError("content/init response missing 'publish_id'")
 
-        final_data = poll_publish_status(
-            publish_id,
-            access_token,
-            draft=draft,
-            poll_interval_s=poll_interval_s,
-            timeout_s=poll_timeout_s,
-            http_fn=http_fn,
-            sleep_fn=sleep_fn,
-            clock_fn=clock_fn,
-        )
+        try:
+            final_data = poll_publish_status(
+                publish_id,
+                access_token,
+                draft=draft,
+                poll_interval_s=poll_interval_s,
+                timeout_s=poll_timeout_s,
+                http_fn=http_fn,
+                sleep_fn=sleep_fn,
+                clock_fn=clock_fn,
+            )
+        except TikTokAPIError as exc:
+            if not (_is_auth_expired_error(exc) and refresh_token):
+                raise
+            access_token, refresh_token = _refresh_once(
+                account, state_dir=state_dir, http_fn=http_fn, current_refresh_token=refresh_token
+            )
+            final_data = poll_publish_status(
+                publish_id,
+                access_token,
+                draft=draft,
+                poll_interval_s=poll_interval_s,
+                timeout_s=poll_timeout_s,
+                http_fn=http_fn,
+                sleep_fn=sleep_fn,
+                clock_fn=clock_fn,
+            )
         if str(final_data.get("status") or "").strip() == "FAILED":
             fail_reason = str(final_data.get("fail_reason") or "").strip()
             if _is_url_ownership_error(fail_reason, fail_reason):
@@ -1424,11 +1706,35 @@ def cmd_creator_info(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_post_description(args: argparse.Namespace) -> str:
+    desc = getattr(args, "description", None)
+    desc_file = getattr(args, "description_file", None)
+    if desc is not None and desc_file is not None:
+        raise TikTokDraftGateError("Specify either --description or --description-file, not both")
+    if desc_file is not None:
+        try:
+            return _read_description(None, desc_file)
+        except (FileNotFoundError, ValueError) as exc:
+            raise TikTokDraftGateError(str(exc)) from exc
+    if desc is not None:
+        return desc.strip()
+    return (getattr(args, "caption", "") or "").strip()
+
+
 def cmd_post(args: argparse.Namespace) -> int:
+    use_draft_gate = bool(args.draft and not getattr(args, "called_by_flow_manager", False))
+    cover_path: Path | None = None
+    description = ""
+    if use_draft_gate:
+        cover_path = validate_draft_cover(getattr(args, "cover", None))
+        description = _resolve_post_description(args)
+        validate_draft_description(args.account, description)
+
+    effective_caption = args.caption or description
     publish_id, final_data = post_video(
         account=args.account,
         file_path=args.file,
-        caption=args.caption,
+        caption=effective_caption,
         draft=args.draft,
         chunk_size=args.chunk_size,
         poll_interval_s=args.poll_interval,
@@ -1439,11 +1745,45 @@ def cmd_post(args: argparse.Namespace) -> int:
     print(f"publish_id: {publish_id}")
     print(f"status: {final_status}")
     terminal_ok = {"PUBLISH_COMPLETE", "SEND_TO_USER_INBOX"} if args.draft else {"PUBLISH_COMPLETE"}
-    return 0 if final_status in terminal_ok else 1
+    if final_status not in terminal_ok:
+        return 1
+    if use_draft_gate and cover_path is not None:
+        card_id = emit_copy_post_card(
+            account=args.account,
+            cover_path=cover_path,
+            title=getattr(args, "title", "") or "",
+            description=description,
+            publish_id=publish_id,
+            ep=getattr(args, "ep", "") or "",
+            timing_post=getattr(args, "timing_post", DEFAULT_TIMING_POST) or DEFAULT_TIMING_POST,
+        )
+        print(f"copy_post_card_id: {card_id}")
+    return 0
 
 
 def cmd_post_photo(args: argparse.Namespace) -> int:
-    description = _read_description(args.description, args.description_file)
+    use_draft_gate = bool(args.draft and not getattr(args, "called_by_flow_manager", False))
+    try:
+        description = _read_description(args.description, args.description_file)
+    except (FileNotFoundError, ValueError) as exc:
+        if use_draft_gate:
+            raise TikTokDraftGateError(str(exc)) from exc
+        raise
+    cover_path: Path | None = None
+    if use_draft_gate:
+        validated_images = validate_image_paths(args.images)
+        if (
+            not isinstance(args.cover_index, int)
+            or isinstance(args.cover_index, bool)
+            or args.cover_index < 0
+            or args.cover_index >= len(validated_images)
+        ):
+            raise ValueError(
+                f"cover_index ({args.cover_index}) must be between 0 and {len(validated_images) - 1}"
+            )
+        cover_path = validated_images[args.cover_index]
+        validate_draft_description(args.account, description)
+
     publish_id, final_data, n_images = post_photo(
         account=args.account,
         images=args.images,
@@ -1460,17 +1800,24 @@ def cmd_post_photo(args: argparse.Namespace) -> int:
         media_dir=args.media_dir,
     )
     final_status = str(final_data.get("status") or "")
-    print(
-        json.dumps(
-            {
-                "publish_id": publish_id,
-                "status": final_status,
-                "n_images": n_images,
-            },
-            ensure_ascii=False,
-        )
-    )
     terminal_ok = {"PUBLISH_COMPLETE", "SEND_TO_USER_INBOX"} if args.draft else {"PUBLISH_COMPLETE"}
+    out_obj: dict[str, Any] = {
+        "publish_id": publish_id,
+        "status": final_status,
+        "n_images": n_images,
+    }
+    if final_status in terminal_ok and use_draft_gate and cover_path is not None:
+        card_id = emit_copy_post_card(
+            account=args.account,
+            cover_path=cover_path,
+            title=args.title or "",
+            description=description,
+            publish_id=publish_id,
+            ep=getattr(args, "ep", "") or "",
+            timing_post=getattr(args, "timing_post", DEFAULT_TIMING_POST) or DEFAULT_TIMING_POST,
+        )
+        out_obj["copy_post_card_id"] = card_id
+    print(json.dumps(out_obj, ensure_ascii=False))
     return 0 if final_status in terminal_ok else 1
 
 
@@ -1524,6 +1871,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_post.add_argument("--account", default=DEFAULT_ACCOUNT)
     p_post.add_argument("--file", type=Path, required=True)
     p_post.add_argument("--caption", default="")
+    p_post.add_argument("--cover", type=Path, default=None)
+    p_post.add_argument("--description", default=None)
+    p_post.add_argument("--description-file", type=Path, default=None)
+    p_post.add_argument("--title", default="")
+    p_post.add_argument("--ep", default="")
+    p_post.add_argument("--timing-post", default=DEFAULT_TIMING_POST)
+    p_post.add_argument("--called-by-flow-manager", action="store_true")
     p_post.add_argument("--draft", action="store_true")
     p_post.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE)
     p_post.add_argument("--poll-interval", type=float, default=DEFAULT_STATUS_POLL_S)
@@ -1541,6 +1895,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_photo.add_argument("--title", default="")
     p_photo.add_argument("--description", default=None)
     p_photo.add_argument("--description-file", type=Path, default=None)
+    p_photo.add_argument("--ep", default="")
+    p_photo.add_argument("--timing-post", default=DEFAULT_TIMING_POST)
+    p_photo.add_argument("--called-by-flow-manager", action="store_true")
     p_photo.add_argument("--cover-index", type=int, default=0)
     p_photo.add_argument("--base-url", default=DEFAULT_MEDIA_BASE_URL)
     p_photo.add_argument("--privacy-level", default=DEFAULT_PRIVACY_LEVEL)
@@ -1558,6 +1915,9 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return int(args.func(args))
+    except TikTokDraftGateError as exc:
+        print(_redact(f"ERROR: {exc}"), file=sys.stderr)
+        return DRAFT_GATE_EXIT_CODE
     except TikTokUrlOwnershipError as exc:
         print(_redact(f"ERROR: {exc}"), file=sys.stderr)
         return URL_OWNERSHIP_EXIT_CODE
