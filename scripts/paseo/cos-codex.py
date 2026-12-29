@@ -416,7 +416,7 @@ class CosCodexFilter:
         ]
         cos_agy.cos_family_gate.record_cos_turn(
             f"coo-codex-{os.environ.get('CXO_SESSION_ID') or 'live'}",
-            list(cos_agy._strings(fresh)),
+            cos_agy.cos_family_gate.prompt_block_texts(fresh),
             request_fn=lambda m, p, b=None: (
                 self.cos_filter.inbox.client.json(m, p, b, timeout=8)
                 if b is not None

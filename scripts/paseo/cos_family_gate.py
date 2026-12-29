@@ -176,6 +176,60 @@ def read_turn_cache(*, cache_path: Path | None = None, environ: dict[str, str] |
         return None
 
 
+def _iter_strings(value: Any):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            if isinstance(k, str):
+                yield k
+            yield from _iter_strings(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from _iter_strings(v)
+
+
+def _has_channel_tag(value: Any) -> bool:
+    return any("<channel" in s.lower() for s in _iter_strings(value))
+
+
+def prompt_block_texts(items: Any) -> list[str]:
+    """Return only `text` strings from ACP/Codex prompt blocks.
+
+    Fail closed: if any non-`text` field (or key, or non-text block) contains
+    `<channel` (case-insensitive), prepend a non-leading sentinel so
+    `extract_event_ids()` marks the turn `unreadable` (`family=True`).
+    """
+    if isinstance(items, str):
+        return [items]
+    if not isinstance(items, list):
+        return ["hidden <channel"] if _has_channel_tag(items) else []
+    texts: list[str] = []
+    hidden_channel = False
+    for item in items:
+        if isinstance(item, str):
+            texts.append(item)
+            continue
+        if isinstance(item, dict):
+            item_type = item.get("type")
+            has_text = isinstance(item.get("text"), str) and item_type in (None, "text", "input_text")
+            for k, v in item.items():
+                if isinstance(k, str) and "<channel" in k.lower():
+                    hidden_channel = True
+                if k == "text" and has_text:
+                    continue
+                if _has_channel_tag(v):
+                    hidden_channel = True
+            if has_text:
+                texts.append(item["text"])
+            continue
+        if _has_channel_tag(item):
+            hidden_channel = True
+    if hidden_channel:
+        return ["hidden <channel", *texts]
+    return texts
+
+
 def record_cos_turn(
     session_id: str,
     fresh_texts: list[str],

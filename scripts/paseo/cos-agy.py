@@ -158,7 +158,7 @@ class Filter:
             if msg.get("method") == "session/prompt":
                 fresh = [p for p in params.get("prompt") or [] if not (
                     isinstance(p, dict) and str(p.get("text", "")).startswith(HISTORY))]
-                fresh_texts = list(_strings(fresh))
+                fresh_texts = cos_family_gate.prompt_block_texts(fresh)
                 cos_family_gate.record_cos_turn(
                     f"coo-agy-{os.environ.get('CXO_SESSION_ID') or 'live'}",
                     fresh_texts,
