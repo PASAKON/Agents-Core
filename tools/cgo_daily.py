@@ -617,6 +617,24 @@ def build_daily_digest(
         rebate_leads_summary = {"available": False, "path": str(rl_path), "reason": f"missing {rl_name}"}
         missing_data.append({"source": "rebate_leads", "field": rl_name, "reason": f"missing {rl_name}"})
 
+    # [e] Knowledge #124 experiments due / 14d unstarted TTL / EVERGREEN_WATCH shield / >3d non-video overdue
+    store_dir = _resolve_path(root, str(cfg.get("intel_store_dir") or "state/cgo/store"))
+    exp_result: dict[str, Any] = {
+        "exp_due": [],
+        "overdue_non_video": [],
+        "auto_archived": [],
+        "evergreen_shielded": [],
+        "active_video_arms": [],
+    }
+    if (store_dir / "experiments.jsonl").is_file():
+        from tools import cgo_experiments
+
+        exp_result = cgo_experiments.reconcile_experiments(
+            store_dir,
+            date_th=date_str,
+            persist=True,
+        )
+
     digest: dict[str, Any] = {
         "schema_version": "cgo-daily-digest.v1",
         "date": date_str,
@@ -631,6 +649,10 @@ def build_daily_digest(
         "d3_due": d3_due,
         "d7_due": d7_due,
         "d30_due": d30_due,
+        "exp_due": exp_result["exp_due"],
+        "exp_overdue_non_video": exp_result["overdue_non_video"],
+        "exp_auto_archived": exp_result["auto_archived"],
+        "exp_evergreen_shielded": exp_result["evergreen_shielded"],
         "top_retention_drops": top_drops,
         "rebate_leads": rebate_leads_summary,
         "missing_data": missing_data,
@@ -818,6 +840,16 @@ def _refresh_daily_intel(
 
     try:
         doc = cgo_intel_store.export_latest_yaml(store_dir, out_path=latest_path, date_str=date_str)
+        # Inject active video experiment arms into latest.yaml when experiments.jsonl exists (#124 PR 3).
+        if (store_dir / "experiments.jsonl").is_file():
+            from tools import cgo_experiments
+
+            arms = cgo_experiments.reconcile_experiments(store_dir, date_th=date_str, persist=False)["active_video_arms"]
+            if arms:
+                doc["active_experiments"] = arms
+                tmp_yaml = latest_path.with_suffix(latest_path.suffix + ".tmp")
+                tmp_yaml.write_text(yaml.safe_dump(dict(doc), allow_unicode=True, sort_keys=False), encoding="utf-8")
+                os.replace(tmp_yaml, latest_path)
         step_statuses["intel_export_latest"] = {
             "status": "ok",
             "exit_code": 0,
@@ -1064,6 +1096,10 @@ def evaluate_wake_decision(digest: Mapping[str, Any] | None) -> tuple[bool, list
         reasons.append(f"d7_due={len(digest['d7_due'])}")
     if digest.get("d30_due"):
         reasons.append(f"d30_due={len(digest['d30_due'])}")
+    if digest.get("exp_due"):
+        reasons.append(f"exp_due={len(digest['exp_due'])}")
+    if digest.get("exp_overdue_non_video"):
+        reasons.append(f"exp_overdue_non_video={len(digest['exp_overdue_non_video'])}")
     return (len(reasons) > 0), reasons
 
 
