@@ -65,7 +65,23 @@ channels:
           status: ACTIVE
           category: price_action_funnel
           notes: "Clean price-action + Linktree funnel"
-      yt_shorts: []
+        - handle: dannlongdo
+          status: ACTIVE
+          category: modular_pacing_finance
+          notes: "Primary @dannlongdo 3-5s modular pacing reference (O-20261229-2349-a017)"
+        - handle: dannlongdo.creator
+          status: ACTIVE
+          category: modular_pacing_finance
+          notes: "Secondary @dannlongdo.creator handle"
+        - handle: rhea_trader_thailand
+          status: ACTIVE
+          category: thai_trading_education
+          notes: "Thai trading creator benchmark"
+      yt_shorts:
+        - handle: Dann.LongDo
+          status: ACTIVE
+          category: modular_pacing_finance
+          notes: "Dann LongDo YouTube Shorts mirror for O-20261229-2349-a017 (>=10-clip breakdown)"
       yt_long: []
 
   jadetally:

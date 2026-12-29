@@ -991,21 +991,76 @@ def _exness_approval_rebate(
     return round(total, 2) if saw_valid_row else None
 
 
+def _collect_partner_summary(
+    broker: str,
+    month: str,
+    eff_env: Mapping[str, str],
+    do_http: Callable[..., tuple[int, Any]],
+) -> dict[str, Any] | None:
+    """Query Tier-1a local internal partner summary (`127.0.0.1:3011`) for `broker`."""
+    sompong_key = (
+        eff_env.get("SOMPONG_INTERNAL_KEY")
+        or eff_env.get("SOMPONG_INTERNAL_BEARER")
+        or ""
+    ).strip()
+    if not sompong_key:
+        return None
+    period_from, period_to = month_bounds(month)
+    today_cap = min(date.today().isoformat(), period_to)
+    partner_base = (eff_env.get("LUNAR_PARTNER_API_URL") or _DEFAULT_PARTNER_API_URL).strip().rstrip("/")
+    qs = urlencode({"broker": broker, "from": period_from, "to": period_to})
+    try:
+        status, payload = do_http(
+            "GET",
+            f"{partner_base}/internal/sompong/partner/summary?{qs}",
+            headers={"Authorization": f"Bearer {sompong_key}"},
+            timeout_s=15.0,
+        )
+    except OSError:
+        return None
+    if status != 200 or not isinstance(payload, dict):
+        return None
+    comm = _to_finite_float(payload.get("commission"))
+    if comm is None:
+        return None
+    gross = round(comm, 2)
+    rebate = _to_finite_float(payload.get("paid_rebate"))
+    rebate_rounded = round(rebate, 2) if rebate is not None else None
+    res: dict[str, Any] = {
+        "gross_commission_usd": gross,
+        "rebate_paid_usd": rebate_rounded,
+        "net_after_rebate_usd": round(gross - rebate_rounded, 2) if rebate_rounded is not None else None,
+        "data_as_of": today_cap,
+        "period_from": period_from,
+        "period_to": period_to,
+        "source": f"{broker}_partner_api",
+    }
+    if rebate_rounded is None:
+        res["reasons"] = {
+            "rebate_paid_usd": f"rebate_not_in_{broker}_api",
+            "net_after_rebate_usd": "missing_component",
+        }
+    return res
+
+
 def collect_exness_api(
     month: str,
     *,
     env: Mapping[str, str] | None = None,
     http_json: Callable[..., tuple[int, Any]] | None = None,
 ) -> dict[str, Any] | None:
-    """Collect monthly Exness totals via Partner REST API. Returns None if creds are missing."""
+    """Collect monthly Exness totals via Tier-1a internal summary or direct Partner REST API."""
     eff_env = _load_partner_env(env=env)
+    do_http = http_json or _http_json
+    summary_res = _collect_partner_summary("exness", month, eff_env, do_http)
+    if summary_res is not None:
+        return summary_res
     email = eff_env.get("EXNESS_PARTNER_EMAIL", "")
     password = eff_env.get("EXNESS_PARTNER_PASSWORD", "")
     if not email or not password:
         return None
 
     period_from, period_to = month_bounds(month)
-    do_http = http_json or _http_json
     try:
         auth_status, auth_payload = do_http(
             "POST",
@@ -1109,44 +1164,9 @@ def collect_xm_api(
     do_http = http_json or _http_json
     today_cap = min(date.today().isoformat(), period_to)
 
-    sompong_key = (
-        eff_env.get("SOMPONG_INTERNAL_KEY")
-        or eff_env.get("SOMPONG_INTERNAL_BEARER")
-        or ""
-    ).strip()
-    partner_base = (eff_env.get("LUNAR_PARTNER_API_URL") or _DEFAULT_PARTNER_API_URL).strip().rstrip("/")
-    if sompong_key:
-        qs = urlencode({"broker": "xm", "from": period_from, "to": period_to})
-        try:
-            status, payload = do_http(
-                "GET",
-                f"{partner_base}/internal/sompong/partner/summary?{qs}",
-                headers={"Authorization": f"Bearer {sompong_key}"},
-                timeout_s=15.0,
-            )
-            if status == 200 and isinstance(payload, dict):
-                comm = _to_finite_float(payload.get("commission"))
-                if comm is not None:
-                    gross = round(comm, 2)
-                    paid_raw = payload.get("paid_rebate")
-                    rebate = _to_finite_float(paid_raw)
-                    res: dict[str, Any] = {
-                        "gross_commission_usd": gross,
-                        "rebate_paid_usd": round(rebate, 2) if rebate is not None else None,
-                        "net_after_rebate_usd": round(gross - round(rebate, 2), 2) if rebate is not None else None,
-                        "data_as_of": today_cap,
-                        "period_from": period_from,
-                        "period_to": period_to,
-                        "source": "xm_partner_api",
-                    }
-                    if rebate is None:
-                        res["reasons"] = {
-                            "rebate_paid_usd": "rebate_not_in_xm_api",
-                            "net_after_rebate_usd": "missing_component",
-                        }
-                    return res
-        except OSError:
-            pass
+    summary_res = _collect_partner_summary("xm", month, eff_env, do_http)
+    if summary_res is not None:
+        return summary_res
 
     xm_token = eff_env.get("XM_API_TOKEN", "").strip()
     if xm_token:
@@ -1364,6 +1384,28 @@ def collect_month(
     for broker in selected:
         if broker not in broker_cfgs:
             raise ValueError("invalid_broker")
+    if api_only and len(selected) > 1:
+        period_from, period_to = month_bounds(month)
+        out: dict[str, dict[str, Any]] = {}
+        login_failures = 0
+        for broker in selected:
+            try:
+                out[broker] = collect_broker(
+                    broker,
+                    broker_cfgs.get(broker) or {},
+                    month,
+                    host_name=host_name,
+                    lock_factory=lock_factory,
+                    browser_fetcher=browser_fetcher,
+                    api_fetcher=api_fetcher,
+                    api_only=True,
+                )
+            except LoginNeeded:
+                login_failures += 1
+                out[broker] = _empty_result("login_needed", period_from=period_from, period_to=period_to)
+        if login_failures == len(selected):
+            raise LoginNeeded("login_needed")
+        return out
     return {
         broker: collect_broker(
             broker,
