@@ -69,15 +69,21 @@ def _is_pg_conn(conn: Any) -> bool:
     return "db_pg" in mod or "psycopg" in mod or "psycopg" in raw_mod
 
 
+def _is_sha_token(tok: str) -> bool:
+    """True for a 7-40 hex git SHA; all-digit tokens count ONLY at 40 chars (Review 2 #6)."""
+    if not _HEX_SHA_RE.fullmatch(tok):
+        return False
+    if tok.isdigit():
+        return len(tok) == 40
+    return any(ch.isdigit() for ch in tok)
+
+
 def _has_checkable_text_proof(text: str) -> bool:
     s = (text or "").strip()
     if not s or s.lower() in _PLACEHOLDER_VALS:
         return False
-    # Checkable git SHA (must contain only hex in a 7-40 char token, AND have at least one digit
-    # so plain English words like "deadbeef"? Wait: allow real hex SHAs, exclude pure-alpha words!).
     for m in _HEX_SHA_RE.finditer(s):
-        tok = m.group(0)
-        if any(ch.isdigit() for ch in tok):
+        if _is_sha_token(m.group(0)):
             return True
     if _PR_REF_RE.search(s):
         return True
@@ -123,12 +129,11 @@ def validate_completion_evidence(evidence: Any) -> str:
         )
     if isinstance(evidence, dict):
         ok = False
-        # Hex hashes / SHA
+        # Hex hashes / SHA (all-digit tokens count ONLY at 40 chars).
         for k in ("sha", "commit", "head_sha"):
             v = evidence.get(k)
             if isinstance(v, str) and v.strip().lower() not in _PLACEHOLDER_VALS:
-                tok = v.strip()
-                if _HEX_SHA_RE.fullmatch(tok) and any(ch.isdigit() for ch in tok):
+                if _is_sha_token(v.strip()):
                     ok = True
         for k in ("md5", "sha256"):
             v = evidence.get(k)
@@ -455,10 +460,7 @@ class HubStore:
             conn.execute(
                 """INSERT INTO step_transitions
                    (step_id, transition_kind, actor_role, actor_sid, target_step_id, evidence_json, created_at)
-                   VALUES (?, 'report', ?, ?, '', ?, ?)
-                   ON CONFLICT (step_id, transition_kind, target_step_id) DO UPDATE
-                     SET evidence_json = excluded.evidence_json, actor_role = excluded.actor_role,
-                         actor_sid = excluded.actor_sid, created_at = excluded.created_at""",
+                   VALUES (?, 'report', ?, ?, '', ?, ?)""",
                 (step_id, role, sid, ev_json, now),
             )
             return self._select_step(conn, step_id, for_update=False, is_pg=is_pg)  # type: ignore[return-value]
@@ -471,9 +473,13 @@ class HubStore:
         actor_sid: str,
         evidence: Any = None,
     ) -> dict[str, Any]:
-        """Owner accepts a `pending_accept` step with checkable evidence; opens downstream ONCE."""
+        """Owner accepts a `pending_accept` step with checkable evidence; opens downstream ONCE.
+
+        Uses one global advisory lock (`s5_accept`) on Postgres so two concurrent accepts
+        of upstream steps A and B cannot both miss the other and leave C blocked forever.
+        """
         now = _now_iso()
-        with self._tx() as (conn, is_pg):
+        with self._tx(advisory_key="s5_accept") as (conn, is_pg):
             step = self._select_step(conn, step_id, for_update=True, is_pg=is_pg)
             if not step:
                 raise HandoverRefused(f"step not found: {step_id}")
@@ -508,7 +514,8 @@ class HubStore:
                 """INSERT INTO step_transitions
                    (step_id, transition_kind, actor_role, actor_sid, target_step_id, evidence_json, created_at)
                    VALUES (?, 'accept', ?, ?, '', ?, ?)
-                   ON CONFLICT (step_id, transition_kind, target_step_id) DO NOTHING""",
+                   ON CONFLICT (step_id, transition_kind, target_step_id)
+                     WHERE transition_kind IN ('accept', 'open_downstream') DO NOTHING""",
                 (step_id, actor_role, actor_sid, ev_json, now),
             )
 
@@ -525,7 +532,8 @@ class HubStore:
                     """INSERT INTO step_transitions
                        (step_id, transition_kind, actor_role, actor_sid, target_step_id, evidence_json, created_at)
                        VALUES (?, 'open_downstream', ?, ?, ?, NULL, ?)
-                       ON CONFLICT (step_id, transition_kind, target_step_id) DO NOTHING""",
+                       ON CONFLICT (step_id, transition_kind, target_step_id)
+                         WHERE transition_kind IN ('accept', 'open_downstream') DO NOTHING""",
                     (step_id, actor_role, actor_sid, cand["id"], now),
                 )
                 if cur.rowcount == 1 and cand["status"] == "blocked":
@@ -569,10 +577,7 @@ class HubStore:
             conn.execute(
                 """INSERT INTO step_transitions
                    (step_id, transition_kind, actor_role, actor_sid, target_step_id, evidence_json, created_at)
-                   VALUES (?, 'return', ?, ?, '', ?, ?)
-                   ON CONFLICT (step_id, transition_kind, target_step_id) DO UPDATE
-                     SET evidence_json = excluded.evidence_json, actor_role = excluded.actor_role,
-                         actor_sid = excluded.actor_sid, created_at = excluded.created_at""",
+                   VALUES (?, 'return', ?, ?, '', ?, ?)""",
                 (step_id, actor_role, actor_sid, old_ev, now),
             )
             conn.execute(
@@ -611,16 +616,32 @@ class HubStore:
         sql = "SELECT id, depends_on, release_state FROM tasks WHERE " + " AND ".join(clauses) + " ORDER BY id"
         with self._conn_factory() as conn:
             rows = conn.execute(sql, params).fetchall()
-        accepted_ids = {r["id"] for r in rows if r["release_state"] == "accepted"}
+            # Review 2 #4: look up parent dependencies WITHOUT the filter so a filtered
+            # view (e.g. ids=['c']) still sees an accepted parent outside the filter.
+            all_deps: set[str] = set()
+            row_deps: list[tuple[Any, list[str]]] = []
+            for r in rows:
+                deps = json.loads(r["depends_on"] or "[]")
+                row_deps.append((r, deps))
+                all_deps.update(deps)
+            accepted_ids = {r["id"] for r in rows if r["release_state"] == "accepted"}
+            missing_deps = [d for d in sorted(all_deps) if d not in accepted_ids]
+            if missing_deps:
+                ph = ",".join("?" for _ in missing_deps)
+                for dr in conn.execute(
+                    f"SELECT id, release_state FROM tasks WHERE id IN ({ph})",
+                    missing_deps,
+                ).fetchall():
+                    if dr["release_state"] == "accepted":
+                        accepted_ids.add(dr["id"])
         ready_to_run: list[str] = []
         awaiting_accept: list[str] = []
         blocked: list[str] = []
         returned: list[str] = []
-        for r in rows:
+        for r, deps in row_deps:
             rs = r["release_state"]
             if rs == "accepted":
                 continue
-            deps = json.loads(r["depends_on"] or "[]")
             if rs == "pending_accept":
                 awaiting_accept.append(r["id"])
             elif rs == "returned":
@@ -660,12 +681,23 @@ class HubStore:
         if not hkey or not tid:
             raise HandoverRefused("host and task_id are required")
         now = _now_iso()
-        with self._tx(advisory_key=f"s5_admit:{hkey}") as (conn, _is_pg):
+        # One global advisory key (`s5_admit`) so the same task requested on two hosts
+        # at the same time cannot be admitted twice.
+        with self._tx(advisory_key="s5_admit") as (conn, _is_pg):
             existing = conn.execute(
                 "SELECT state, host FROM host_reservations WHERE task_id = ?",
                 (tid,),
             ).fetchone()
             if existing and existing["state"] == "reserved":
+                if existing["host"] != hkey:
+                    return {
+                        "admitted": False,
+                        "already_reserved": True,
+                        "queued": False,
+                        "reason": "already_reserved_on_other_host",
+                        "host": existing["host"],
+                        "task_id": tid,
+                    }
                 return {"admitted": True, "already_reserved": True, "queued": False, "host": existing["host"], "task_id": tid}
             active_count = int(
                 conn.execute(
@@ -674,6 +706,7 @@ class HubStore:
                 ).fetchone()[0]
             )
             if active_count >= max_slots:
+                # Review 2 #5: preserve original `reserved_at` while already queued (FIFO!).
                 conn.execute(
                     """INSERT INTO host_reservations
                        (task_id, host, owner_role, owner_sid, overlap_reason, pid, state, reserved_at, released_at)
@@ -681,7 +714,10 @@ class HubStore:
                        ON CONFLICT (task_id) DO UPDATE SET
                          host = excluded.host, state = 'queued', owner_role = excluded.owner_role,
                          owner_sid = excluded.owner_sid, overlap_reason = excluded.overlap_reason,
-                         reserved_at = excluded.reserved_at, released_at = NULL""",
+                         reserved_at = CASE WHEN host_reservations.state = 'queued'
+                                            THEN host_reservations.reserved_at
+                                            ELSE excluded.reserved_at END,
+                         released_at = NULL""",
                     (tid, hkey, owner_role, owner_sid, overlap_reason, pid, now),
                 )
                 return {
@@ -731,29 +767,39 @@ class HubStore:
         self,
         *,
         host: str | None = None,
+        this_host: str | None = None,
         task_status_fn: Callable[[str], str | None] | None = None,
         pid_alive_fn: Callable[[int], bool] | None = None,
     ) -> list[str]:
-        """Release reservations whose task ended OR whose worker pid is confirmed dead (Point 11).
+        """Release reservations whose task ended OR whose LOCAL worker pid is confirmed dead.
 
-        Reuses `lib.capacity._pid_alive_safe` by default. Unknown state (no status and no pid,
-        or error probing) KEEPS the reservation.
+        Review 2 #1: checks PID liveness ONLY when the reservation's host equals this host
+        (for every other host, uses task status alone; unknown keeps the reservation).
         """
         alive_fn = pid_alive_fn or capacity._pid_alive_safe
+        if this_host is not None:
+            local_host = this_host.strip().lower()
+        else:
+            try:
+                from lib import config
+                local_host = str(config.self_host()).strip().lower()
+            except Exception:
+                local_host = ""  # unknown local host -> never probe PIDs blindly
         now = _now_iso()
         freed: list[str] = []
-        with self._tx(advisory_key=f"s5_admit:{host.strip().lower()}" if host else None) as (conn, _is_pg):
+        with self._tx(advisory_key="s5_admit") as (conn, _is_pg):
             if host:
                 rows = conn.execute(
-                    "SELECT task_id, pid FROM host_reservations WHERE host = ? AND state = 'reserved'",
+                    "SELECT task_id, host, pid FROM host_reservations WHERE host = ? AND state = 'reserved'",
                     (host.strip().lower(),),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT task_id, pid FROM host_reservations WHERE state = 'reserved'"
+                    "SELECT task_id, host, pid FROM host_reservations WHERE state = 'reserved'"
                 ).fetchall()
             for r in rows:
                 tid = r["task_id"]
+                row_host = (r["host"] or "").strip().lower()
                 dead = False
                 if task_status_fn is not None:
                     st = task_status_fn(tid)
@@ -763,7 +809,8 @@ class HubStore:
                     trow = conn.execute("SELECT status FROM tasks WHERE id = ?", (tid,)).fetchone()
                     if trow and (trow["status"] or "").strip().lower() in TERMINAL_TASK_STATUSES:
                         dead = True
-                if not dead and r["pid"] is not None:
+                # Only probe PID when this row belongs to THIS host!
+                if not dead and r["pid"] is not None and local_host and row_host == local_host:
                     try:
                         if int(r["pid"]) > 0 and alive_fn(int(r["pid"])) is False:
                             dead = True
@@ -841,9 +888,11 @@ class SqliteHubStore(HubStore):
                 actor_sid       TEXT,
                 target_step_id  TEXT NOT NULL DEFAULT '',
                 evidence_json   TEXT,
-                created_at      TEXT NOT NULL,
-                UNIQUE (step_id, transition_kind, target_step_id)
+                created_at      TEXT NOT NULL
             );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_step_transitions_once
+                ON step_transitions (step_id, transition_kind, target_step_id)
+                WHERE transition_kind IN ('accept', 'open_downstream');
             CREATE TABLE IF NOT EXISTS host_reservations (
                 task_id         TEXT PRIMARY KEY,
                 host            TEXT NOT NULL,

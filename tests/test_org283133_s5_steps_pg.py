@@ -81,3 +81,34 @@ def test_pg_two_connections_admit_race_and_double_accept(monkeypatch) -> None:
     assert s1.accept_step("PG-A", actor_role="cto", actor_sid="c1")["opened_steps"] == ["PG-B"]
     assert s2.accept_step("PG-A", actor_role="cto", actor_sid="c1")["already_accepted"] is True
     assert db_mod.unmet_dependencies(["PG-A"]) == []
+
+
+def test_pg_concurrent_upstream_accepts_open_downstream_once(monkeypatch) -> None:
+    """Review 2 #2: two connections accepting A and B at the same moment MUST open C strictly once."""
+    _reset_pg(monkeypatch)
+    s1 = sh.HubStore(lambda: db_pg.connect(ORG_TEST_DB_URL, timeout=10))
+    s2 = sh.HubStore(lambda: db_pg.connect(ORG_TEST_DB_URL, timeout=10))
+
+    s1.add_step("UP-A", title="A", owner_role="cto", owner_cto="c1")
+    s1.add_step("UP-B", title="B", owner_role="cto", owner_cto="c1")
+    s1.add_step("DOWN-C", title="C", owner_role="cto", owner_cto="c1", blocked_by=["UP-A", "UP-B"])
+    s1.submit_step_report("UP-A", checkpoint="pr", evidence="PR #101", actor_role="developer", actor_sid="w1")
+    s1.submit_step_report("UP-B", checkpoint="pr", evidence="PR #102", actor_role="developer", actor_sid="w2")
+
+    barrier = threading.Barrier(2)
+    outs: list[dict] = []
+    lk = threading.Lock()
+
+    def _acc(store: sh.HubStore, sid: str) -> None:
+        barrier.wait()
+        r = store.accept_step(sid, actor_role="cto", actor_sid="c1")
+        with lk:
+            outs.append(r)
+
+    t1 = threading.Thread(target=_acc, args=(s1, "UP-A"))
+    t2 = threading.Thread(target=_acc, args=(s2, "UP-B"))
+    t1.start(); t2.start(); t1.join(); t2.join()
+
+    assert s1.get_step("DOWN-C")["status"] == "pending"
+    all_opened = [x for r in outs for x in r["opened_steps"]]
+    assert all_opened == ["DOWN-C"]

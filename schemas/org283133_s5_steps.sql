@@ -27,10 +27,10 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS sponsor_lane TEXT;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS ph_sid TEXT;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS scope TEXT;
 
--- Idempotent transition ledger:
--- IMPORTANT (Point 2): `target_step_id` MUST be NOT NULL DEFAULT '' so Postgres
--- UNIQUE enforces uniqueness (Postgres treats NULLs as distinct!).
--- `evidence_json` preserves old evidence when a step is returned.
+-- Transition ledger (Review 2 #3):
+--   - `report` and `return` append every attempt (full evidence history preserved).
+--   - Partial unique index guards `accept` and `open_downstream` so duplicate accepts
+--     and duplicate downstream opens are blocked on Postgres (with NOT NULL DEFAULT '').
 CREATE TABLE IF NOT EXISTS step_transitions (
     id              BIGSERIAL PRIMARY KEY,
     step_id         TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -39,9 +39,12 @@ CREATE TABLE IF NOT EXISTS step_transitions (
     actor_sid       TEXT,
     target_step_id  TEXT NOT NULL DEFAULT '',
     evidence_json   TEXT,
-    created_at      TEXT NOT NULL,
-    UNIQUE (step_id, transition_kind, target_step_id)
+    created_at      TEXT NOT NULL
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_step_transitions_once
+    ON step_transitions (step_id, transition_kind, target_step_id)
+    WHERE transition_kind IN ('accept', 'open_downstream');
 
 -- Atomic host capacity reservations + persisted wait queue (Point 10 & 11).
 -- state: 'reserved' (holds a slot), 'queued' (waiting after host_full), 'released'.

@@ -20,7 +20,8 @@ def test_migration_sql_has_nullable_release_state_and_notnull_target_step_id() -
     assert "release_state TEXT NOT NULL DEFAULT" not in sql
     assert "target_step_id  TEXT NOT NULL DEFAULT ''" in sql
     assert "evidence_json   TEXT" in sql
-    assert "UNIQUE (step_id, transition_kind, target_step_id)" in sql
+    assert "CREATE UNIQUE INDEX IF NOT EXISTS idx_step_transitions_once" in sql
+    assert "WHERE transition_kind IN ('accept', 'open_downstream')" in sql
     assert "CREATE TABLE IF NOT EXISTS host_reservations" in sql
 
 
@@ -175,10 +176,56 @@ def test_resume_filter_persisted_queue_and_dead_reservation_reap(tmp_path: Path)
     queued = s.list_queued("contabo")
     assert len(queued) == 1
 
-    # Reap dead reservation using pid_alive_fn -> frees slot cleanly!
-    freed = s.reap_dead_reservations(host="contabo", pid_alive_fn=lambda _p: False)
+    # Reap dead reservation using pid_alive_fn on THIS host -> frees slot cleanly!
+    freed = s.reap_dead_reservations(host="contabo", this_host="contabo", pid_alive_fn=lambda _p: False)
     assert len(freed) == 1
     # Unknown pid/status keeps reservation!
     s.admit_atomic(host="contabo", task_id="r3", max_slots=1, owner_role="cto", owner_sid="c1", pid=None)
-    assert s.reap_dead_reservations(host="contabo", task_status_fn=lambda _t: None) == []
+    assert s.reap_dead_reservations(host="contabo", this_host="contabo", task_status_fn=lambda _t: None) == []
+    s.close()
+
+
+def test_review2_points_1_3_4_5_6_and_cross_host_admit() -> None:
+    import time
+    ev1, ev2 = "PR #1", "PR #2"
+    s = sh.SqliteHubStore(":memory:")
+
+    # Point 6: dates and phone numbers are NOT git SHAs; 40-digit token IS accepted.
+    for fake in ("finished 20261229", "call 0812345678", {"sha": "20261229"}):
+        with pytest.raises(sh.HandoverRefused):
+            sh.validate_completion_evidence(fake)
+    assert sh.validate_completion_evidence({"sha": "1" * 40})
+
+    # Point 3: ledger keeps FULL evidence history across multiple reports and returns!
+    s.add_step("h", title="h", owner_role="cto", owner_cto="c1")
+    s.submit_step_report("h", checkpoint="c1", evidence=ev1, actor_role="developer", actor_sid="w1")
+    s.return_step("h", actor_role="cto", actor_sid="c1", reason="r1")
+    s.submit_step_report("h", checkpoint="c2", evidence=ev2, actor_role="developer", actor_sid="w1")
+    s.return_step("h", actor_role="cto", actor_sid="c1", reason="r2")
+    rets = [r[0] for r in s._conn.execute("SELECT evidence_json FROM step_transitions WHERE step_id='h' AND transition_kind='return' ORDER BY id").fetchall()]
+    assert len(rets) == 2 and "PR #1" in rets[0] and "PR #2" in rets[1]
+
+    # Point 4: filtered resume_from_hub sees accepted parent outside the filter!
+    s.add_step("p", title="p", owner_role="cto", owner_cto="c1")
+    s.add_step("c", title="c", owner_role="cto", owner_cto="c1", blocked_by=["p"])
+    s.submit_step_report("p", checkpoint="cp", evidence="PR #3", actor_role="developer", actor_sid="w1")
+    s.accept_step("p", actor_role="cto", actor_sid="c1")
+    assert s.resume_from_hub(ids=["c"])["ready_to_run"] == ["c"]
+
+    # Point 1: reaping from contabo MUST NOT touch a winbox row based on PID!
+    s.admit_atomic(host="winbox", task_id="wb1", max_slots=3, owner_role="cto", pid=4194000)
+    assert s.reap_dead_reservations(host="winbox", this_host="contabo", pid_alive_fn=lambda _p: False) == []
+
+    # Bonus: same task_id cannot be admitted on two hosts at once!
+    dup = s.admit_atomic(host="mac", task_id="wb1", max_slots=3, owner_role="cto")
+    assert dup["admitted"] is False and dup["reason"] == "already_reserved_on_other_host"
+
+    # Point 5: retrying a queued task preserves FIFO order (original reserved_at kept)!
+    s.admit_atomic(host="mac", task_id="r", max_slots=1, owner_role="cto")
+    s.admit_atomic(host="mac", task_id="q1", max_slots=1, owner_role="cto")
+    time.sleep(1.1)
+    s.admit_atomic(host="mac", task_id="q2", max_slots=1, owner_role="cto")
+    time.sleep(1.1)
+    s.admit_atomic(host="mac", task_id="q1", max_slots=1, owner_role="cto")
+    assert [r["task_id"] for r in s.list_queued("mac")] == ["q1", "q2"]
     s.close()
