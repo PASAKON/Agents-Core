@@ -92,7 +92,7 @@ fi
 
 if [[ ${#TESTS[@]} -gt 0 ]]; then
   echo "running: $PY -m pytest -p no:cacheprovider -p no:warnings ${TESTS[*]}"
-  "$PY" -m pytest -p no:cacheprovider -p no:warnings "${TESTS[@]}"
+  env -u PYTEST_SHARD "$PY" -m pytest -p no:cacheprovider -p no:warnings "${TESTS[@]}"
 else
   echo "skip: no affected test files inferred (pass paths explicitly or rely on 8-shard CI #1339)"
 fi

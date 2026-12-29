@@ -1154,23 +1154,6 @@ def _require_charter(owner_cto: str, owner_role: str | None,
         )
 
 
-def valid_task_roles() -> tuple[str, ...]:
-    """Return sorted registered role keys from policies/agents.yaml."""
-    from lib import config
-
-    roles_map = config.agents().get("roles") or {}
-    return tuple(sorted(str(k) for k in roles_map))
-
-
-def validate_task_role(role: str) -> None:
-    """Fail closed on unregistered/typo role names in create_task (AUDIT-283133-IMPL)."""
-    valid = valid_task_roles()
-    if role not in valid:
-        raise ValueError(
-            f"unknown role {role!r} — must be one of: {', '.join(valid)}"
-        )
-
-
 def create_task(
     project: str,
     role: str,
@@ -1222,6 +1205,23 @@ def create_task(
         log_event(conn, tid, "system", "task_created",
                   {"role": role, "title": title, "touches": touches or []})
     return tid
+
+
+def valid_task_roles() -> tuple[str, ...]:
+    """Return sorted registered role keys from policies/agents.yaml."""
+    from lib import config
+
+    roles_map = config.agents().get("roles") or {}
+    return tuple(sorted(str(k) for k in roles_map))
+
+
+def validate_task_role(role: str) -> None:
+    """Fail closed on unregistered/typo role names in create_task (AUDIT-283133-IMPL)."""
+    valid = valid_task_roles()
+    if role not in valid:
+        raise ValueError(
+            f"unknown role {role!r} — must be one of: {', '.join(valid)}"
+        )
 
 
 def claim_task(task_id: str, agent: str) -> bool:
