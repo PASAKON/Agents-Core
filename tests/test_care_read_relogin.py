@@ -256,15 +256,91 @@ def test_browser_sender_defers_logged_out_only_on_line_login_page(tmp_path):
     assert err_login == "oa_logged_out_awaiting_relay"
     assert len(alerts_login) == 1
 
-    # Non-login pages that inspect_oa_dom classifies as logout -> NOT deferred_logged_out
-    for name, url in (
-        ("blank", "about:blank"),
-        ("error", "https://chat.line.biz/error?detail=session"),
-        ("other_account", "https://chat.line.biz/Uother?next=/login"),
+    # Non-login pages that inspect_oa_dom classifies as logout -> NOT deferred_logged_out, 1 alert per event
+    for name, url, expected_loc in (
+        ("blank", "about:blank", "about:blank"),
+        ("error", "https://chat.line.biz/error?detail=session", "chat.line.biz/error"),
+        ("other_account", "https://chat.line.biz/Uother?next=/login", "chat.line.biz/Uother"),
     ):
         out, err, alerts = _run_case(name, "<html><body>Session expired</body></html>", url)
         assert out == "deferred_wrong_channel"
         assert err == "oa_wrong_channel_not_login_page"
-        assert alerts == []
+        assert len(alerts) == 1
+        assert expected_loc in alerts[0]
+        assert "no login was asked for" in alerts[0]
+        assert "?" not in alerts[0]
+
+
+def test_wrong_page_alert_fires_once_per_event_and_clears_after_usable_page(tmp_path):
+    import sqlite3
+    from lib.care.browser_sender import (
+        BrowserSender,
+        BrowserSenderConfig,
+        FixtureBrowserDriver,
+        LOGOUT_ALERT_FLAG,
+        SENDER_ENABLED_FLAG,
+        WRONG_PAGE_ALERT_FLAG,
+    )
+    from lib.care.outbox import Outbox, make_idempotency_key
+
+    conn = sqlite3.connect(tmp_path / "wrong_page_alert.db")
+    try:
+        ob = Outbox(conn)
+        ob.init_schema()
+        ob.set_flag(SENDER_ENABLED_FLAG, "true")
+
+        def _enqueue(tag):
+            rid, _ = ob.enqueue(
+                idempotency_key=make_idempotency_key("@587kfqpt", "U1", "Synth", tag),
+                recipient_id="U1",
+                recipient_display_name="Synth",
+                message_kind="care_reply",
+                payload=[{"type": "text", "text": "hello"}],
+                reply_token=None,
+                channel_basic_id="@587kfqpt",
+            )
+            return rid
+
+        alerts = []
+        err_html = "<html><body>Session expired</body></html>"
+        err_url = "https://chat.line.biz/error?token=secret"
+        ok_html = (
+            '<div data-oa-header="true" data-display-name="MoonieX Officials" '
+            'data-basic-id="@587kfqpt" data-account-name="@mooniex"></div>'
+            '<div data-chat-header="true" data-recipient-id="U1" data-recipient-display-name="Synth"></div>'
+            '<textarea class="chat-composer-input"></textarea><button class="chat-send-btn">Send</button>'
+        )
+
+        # Two rows on an error page => exactly 1 alert, 0 login requests (not deferred_logged_out).
+        bs_err = BrowserSender(
+            ob,
+            FixtureBrowserDriver(err_html, url=err_url),
+            cfg=BrowserSenderConfig(enabled=True),
+            alert_coo=alerts.append,
+            winbox_only=True,
+        )
+        assert bs_err.process(_enqueue("r1")) == "deferred_wrong_channel"
+        assert bs_err.process(_enqueue("r2")) == "deferred_wrong_channel"
+        assert len(alerts) == 1
+        assert "chat.line.biz/error" in alerts[0]
+        assert "secret" not in alerts[0]
+        assert ob.get_flag(WRONG_PAGE_ALERT_FLAG) == "1"
+        assert ob.get_flag(LOGOUT_ALERT_FLAG) is None
+
+        # A usable page clears WRONG_PAGE_ALERT_FLAG, so a later error page sends a 2nd alert.
+        bs_ok = BrowserSender(
+            ob,
+            FixtureBrowserDriver(ok_html, url="https://chat.line.biz/Uchannel/chat/U1"),
+            cfg=BrowserSenderConfig(enabled=True),
+            alert_coo=alerts.append,
+            winbox_only=True,
+        )
+        assert bs_ok.process(_enqueue("r3")) == "sent_browser"
+        assert ob.get_flag(WRONG_PAGE_ALERT_FLAG) is None
+
+        assert bs_err.process(_enqueue("r4")) == "deferred_wrong_channel"
+        assert len(alerts) == 2
+    finally:
+        conn.close()
 
 

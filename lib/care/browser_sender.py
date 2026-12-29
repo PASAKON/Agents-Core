@@ -36,6 +36,7 @@ SENDER_ENABLED_FLAG = "care_sender_enabled"
 KILL_REASON_FLAG = "care_sender_kill_reason"
 KILL_ALERT_FLAG = "care_sender_kill_alerted"
 LOGOUT_ALERT_FLAG = "care_logout_alerted"
+WRONG_PAGE_ALERT_FLAG = "care_wrong_page_alerted"
 RELAY_URL = "https://terminal.mooniex.com/relay"
 
 KILL_TRIGGERS = ("captcha", "warning", "logout", "ui_selector_missing")
@@ -1622,6 +1623,11 @@ class BrowserSender:
                 loc = _url_host_path(page_url) or "unknown"
                 sys.stderr.write(f"[care] oa_wrong_channel_not_login_page at {loc}\n")
                 self.outbox.mark_deferred(row_id, "oa_wrong_channel_not_login_page")
+                if self.outbox.set_flag_once(WRONG_PAGE_ALERT_FLAG, "1"):
+                    self.alert_cos(
+                        f"care browser sender deferred customer replies on winbox:9285: page is {loc} "
+                        "(not a LINE login page; no login was asked for)"
+                    )
         return "deferred_logged_out" if on_login_page else "deferred_wrong_channel"
 
     def _trip_kill_switch(self, trigger: str) -> None:
@@ -1723,8 +1729,9 @@ class BrowserSender:
             self._fallback_when_off(row, f"kill_switch_{pre_insp.page_state}")
             return f"kill_switch_{pre_insp.page_state}"
 
-        if not self.dry_run:  # the page is usable again, so a later logout is a new event
+        if not self.dry_run:  # the page is usable again, so a later logout or wrong page is a new event
             self.outbox.clear_flag(LOGOUT_ALERT_FLAG)
+            self.outbox.clear_flag(WRONG_PAGE_ALERT_FLAG)
 
         # 5. Human-like jittered pause before selecting/opening thread.
         self.pacer.pause_pre_open()

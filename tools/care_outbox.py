@@ -33,6 +33,7 @@ from lib.care.browser_sender import (  # noqa: E402
     KILL_REASON_FLAG,
     KILL_TRIGGERS,
     LOGOUT_ALERT_FLAG,
+    WRONG_PAGE_ALERT_FLAG,
     RELAY_URL,
     SENDER_ENABLED_FLAG,
     BrowserSender,
@@ -388,6 +389,7 @@ def sender_housekeeping(
             outbox.set_flags({SENDER_ENABLED_FLAG: "true", KILL_REASON_FLAG: f"auto_reenabled:{reason}"})
             outbox.clear_flag(KILL_ALERT_FLAG)
             outbox.clear_flag(LOGOUT_ALERT_FLAG)
+            outbox.clear_flag(WRONG_PAGE_ALERT_FLAG)
             result["unlocked"] = True
 
     for rid in outbox.pending():
