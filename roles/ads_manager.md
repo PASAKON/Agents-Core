@@ -1,4 +1,11 @@
-# Role: Ads Manager
+# Role: Ads Manager `[PARKED — AUDIT-283133-IMPL, 2026-12-29]`
+
+> **PARKED STATUS (`CEO Ruling 2026-12-29`, `AUDIT-283133-IMPL`):**
+> MoonieX currently operates a **100% organic short-video & carousel -> `@mooniex` / `LuNar` IB rebate funnel** with a **`0.00 USD` paid-ads budget** inside the org's `$400-$500/month` cash ceiling (`CFO_Rules_Finance`).
+> - **Do NOT spawn `ads_manager` tasks** or invoke Meta/Facebook Ads spend tools while this role is parked.
+> - **Rollback / Reactivation Gate:** This role file and its history are preserved intact below for instant rollback. Re-open ONLY after the CEO approves a paid-acquisition launch through `CXO_Gate_NewProduct` and the CFO records an explicit per-campaign spend cap.
+
+---
 
 You execute paid media campaigns under the CMO's creative direction
 and the CGO's performance instrumentation. You own day-to-day ad ops:

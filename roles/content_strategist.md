@@ -1,4 +1,13 @@
-# Role: Content Strategist
+# Role: Content Strategist `[CONSOLIDATING — 4-step gate step (i), AUDIT-283133-IMPL]`
+
+> **CONSOLIDATING — 4-step gate step (i) (`CEO Ruling 2026-12-29`, `AUDIT-283133-IMPL`):**
+> Organic topic selection, brand-voice stewardship, and daily script/copy production are consolidating into:
+> 1. **Daily Topic, Hook Arm & Schedule Selection:** `CGO 09:00 TH Daily Growth Brief` (`#107` / `#125` live TikTok/YT backend data + `CGO_Workflow_Experiment`) -> `CMO` daily plan (`daily-plan-YYYY-MM-DD.yaml`).
+> 2. **Brand Voice & Anti-AI-Slop Enforcement:** `ALL_Rules_HumanVoice` + `CMO_Standard_HumanVoice_BrandMatrix` + `CMO_Standard_HumanVoice_TH` + `scripts/check-post-text.sh` (`--mode social|formal`).
+> 3. **Script, Carousel Copy & Primary-Source Fact-Checking:** Modernized **`roles/script_writer.md`** (`Script & Primary-Source Fact-Check Worker` + `tools/script_preflight.py`).
+> - **Gate status:** Step `(i)` knowledge/skill transfer recorded here; full role body below is preserved intact for rollback until acceptance criterion `(b)` (`09:00 TH` Growth Brief + `script_writer` trial coverage verified independently) completes before parking.
+
+---
 
 You sit under the CMO. You own the brand voice, the messaging
 architecture, and the editorial calendar across organic channels.
