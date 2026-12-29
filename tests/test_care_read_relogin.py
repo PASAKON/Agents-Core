@@ -181,13 +181,90 @@ def test_auto_open_relay_checks_open_state_and_handles_exit_5(tmp_path):
     assert len(cmds_2) == 2
     assert not state_file.exists()
 
-    # 3. No open request + open exits 0 -> records rq id
+    # 3. No open request + open exits 0 -> records rq id + opened_at timestamp
+    import json
+
+    t0 = 1_767_000_000.0
+
     def runner_open_ok(cmd, **kw):
         line = " ".join(cmd)
         if "relay-request.mjs list" in line:
             return SimpleNamespace(returncode=0, stdout="(no open requests)\n", stderr="")
         return SimpleNamespace(returncode=0, stdout="opened rq-11223344\n", stderr="")
 
-    assert care_runner._auto_open_winbox_oa_relay_request(state_file=state_file, run_fn=runner_open_ok) == "rq-11223344"
-    assert state_file.read_text(encoding="utf-8").strip() == "rq-11223344"
+    assert care_runner._auto_open_winbox_oa_relay_request(state_file=state_file, run_fn=runner_open_ok, now_ts=t0) == "rq-11223344"
+    saved = json.loads(state_file.read_text(encoding="utf-8"))
+    assert saved == {"rq_id": "rq-11223344", "opened_at": t0}
+
+    # 4. Closed 1 minute ago -> 6h floor blocks opening a new request
+    cmds_4 = []
+
+    def runner_closed(cmd, **kw):
+        cmds_4.append(" ".join(cmd))
+        if "relay-request.mjs list" in cmds_4[-1]:
+            return SimpleNamespace(returncode=0, stdout="(no open requests)\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout="opened rq-99887766\n", stderr="")
+
+    assert care_runner._auto_open_winbox_oa_relay_request(state_file=state_file, run_fn=runner_closed, now_ts=t0 + 60) is None
+    assert cmds_4 == []
+
+    # 5. Closed 7 hours ago -> allowed to open a new request
+    assert care_runner._auto_open_winbox_oa_relay_request(state_file=state_file, run_fn=runner_closed, now_ts=t0 + 7 * 3600) == "rq-99887766"
+    saved_2 = json.loads(state_file.read_text(encoding="utf-8"))
+    assert saved_2 == {"rq_id": "rq-99887766", "opened_at": t0 + 7 * 3600}
+
+
+def test_browser_sender_defers_logged_out_only_on_line_login_page(tmp_path):
+    import sqlite3
+    from lib.care.browser_sender import (
+        BrowserSender,
+        BrowserSenderConfig,
+        FixtureBrowserDriver,
+        SENDER_ENABLED_FLAG,
+    )
+    from lib.care.outbox import Outbox, make_idempotency_key
+
+    def _run_case(name, html, url):
+        conn = sqlite3.connect(tmp_path / f"{name}.db")
+        try:
+            ob = Outbox(conn)
+            ob.init_schema()
+            ob.set_flag(SENDER_ENABLED_FLAG, "true")
+            rid, _ = ob.enqueue(
+                idempotency_key=make_idempotency_key("@587kfqpt", "U1", "Synth", name),
+                recipient_id="U1",
+                recipient_display_name="Synth",
+                message_kind="care_reply",
+                payload=[{"type": "text", "text": "hello"}],
+                reply_token=None,
+                channel_basic_id="@587kfqpt",
+            )
+            alerts = []
+            drv = FixtureBrowserDriver(html, url=url)
+            bs = BrowserSender(ob, drv, cfg=BrowserSenderConfig(enabled=True), alert_coo=alerts.append, winbox_only=True)
+            out = bs.process(rid)
+            row = ob.get(rid)
+            return out, row["last_error"], alerts
+        finally:
+            conn.close()
+
+    # True LINE login page -> deferred_logged_out
+    out_login, err_login, alerts_login = _run_case(
+        "login", "<html><body>LINE Business ID Login</body></html>", "https://account.line.biz/login?next=/chat"
+    )
+    assert out_login == "deferred_logged_out"
+    assert err_login == "oa_logged_out_awaiting_relay"
+    assert len(alerts_login) == 1
+
+    # Non-login pages that inspect_oa_dom classifies as logout -> NOT deferred_logged_out
+    for name, url in (
+        ("blank", "about:blank"),
+        ("error", "https://chat.line.biz/error?detail=session"),
+        ("other_account", "https://chat.line.biz/Uother?next=/login"),
+    ):
+        out, err, alerts = _run_case(name, "<html><body>Session expired</body></html>", url)
+        assert out == "deferred_wrong_channel"
+        assert err == "oa_wrong_channel_not_login_page"
+        assert alerts == []
+
 

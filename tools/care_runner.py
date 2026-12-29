@@ -719,7 +719,42 @@ def _stage_customer_media(
 
 
 RELAY_EXIT_NOT_NEEDED = 5
+RELAY_MIN_INTERVAL_SECONDS = 6 * 3600
 _RELAY_RQ_RE = re.compile(r"\b(rq-[0-9a-f]{6,12})\b")
+
+
+def _read_relay_state(state_file: Path) -> tuple[str, float | None]:
+    """Read `(rq_id, opened_at)` from JSON state file (also accepts legacy plain `rq-...` text)."""
+    try:
+        if not state_file.is_file():
+            return "", None
+        raw = state_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return "", None
+    if not raw:
+        return "", None
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict):
+            rq = str(obj.get("rq_id") or "").strip()
+            ts_raw = obj.get("opened_at")
+            ts_val = float(ts_raw) if isinstance(ts_raw, (int, float)) and not isinstance(ts_raw, bool) else None
+            return (rq if _RELAY_RQ_RE.fullmatch(rq) else ""), ts_val
+    except ValueError:
+        pass
+    m = _RELAY_RQ_RE.search(raw)
+    return (m.group(1) if m else ""), None
+
+
+def _write_relay_state(state_file: Path, rq_id: str, opened_at: float) -> None:
+    try:
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        state_file.write_text(
+            json.dumps({"rq_id": rq_id, "opened_at": float(opened_at)}) + "\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
 
 
 def _find_open_oa_relay_request(output: str, *, remembered_rq: str = "") -> str | None:
@@ -742,25 +777,23 @@ def _auto_open_winbox_oa_relay_request(
     *,
     state_file: Path | None = None,
     run_fn: Callable[..., Any] | None = None,
+    now_ts: float | None = None,
 ) -> str | None:
     """Open at most one `relay-login` request on `winbox:9285` when `chat.line.biz` is signed out.
 
-    Checks `relay-request.mjs list` instead of a 2-hour cooldown timer so an already-open
-    request never triggers a second one. Treats exit code 5 from `open` ("no login showing")
-    as `"not_needed"`, not an error.
+    Enforces BOTH:
+    1. A 6-hour floor since the last opened request (even if the user closed or dismissed it).
+    2. An active state check via `relay-request.mjs list` so an open request never duplicates.
+    Treats exit code 5 from `open` ("no login showing") as `"not_needed"`, not an error.
     """
     import subprocess
 
     eff_state_file = state_file if state_file is not None else (WORK_CARE_ROOT / "state" / "relay_9285_request.txt")
+    eff_now = float(now_ts) if now_ts is not None else time.time()
     runner = run_fn or subprocess.run
-    remembered_rq = ""
-    try:
-        if eff_state_file.is_file():
-            m_rem = _RELAY_RQ_RE.search(eff_state_file.read_text(encoding="utf-8"))
-            if m_rem:
-                remembered_rq = m_rem.group(1)
-    except OSError:
-        remembered_rq = ""
+    remembered_rq, last_opened_at = _read_relay_state(eff_state_file)
+    if last_opened_at is not None and (eff_now - last_opened_at) < RELAY_MIN_INTERVAL_SECONDS:
+        return None
 
     ssh_prefix = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "winbox"]
     console_cd = "cd /d C:\\Users\\passg\\MoonieXHQ\\Projects\\MoonieX\\Console && "
@@ -776,11 +809,6 @@ def _auto_open_winbox_oa_relay_request(
     existing_rq = _find_open_oa_relay_request(list_out, remembered_rq=remembered_rq)
     if existing_rq:
         return existing_rq
-    if remembered_rq:
-        try:
-            eff_state_file.unlink(missing_ok=True)
-        except OSError:
-            pass
 
     open_cmd = ssh_prefix + [
         console_cd
@@ -799,11 +827,7 @@ def _auto_open_winbox_oa_relay_request(
         m = _RELAY_RQ_RE.search(out)
         rq_id = m.group(1) if m else ("already_open" if rc == 0 else None)
         if rq_id and m:
-            try:
-                eff_state_file.parent.mkdir(parents=True, exist_ok=True)
-                eff_state_file.write_text(f"{rq_id}\n", encoding="utf-8")
-            except OSError:
-                pass
+            _write_relay_state(eff_state_file, rq_id, eff_now)
         return rq_id
     except Exception:  # noqa: BLE001
         return None

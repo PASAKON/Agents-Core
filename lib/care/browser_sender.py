@@ -17,6 +17,8 @@ import html
 import json
 import random
 import re
+import sys
+import urllib.parse
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
@@ -39,6 +41,40 @@ RELAY_URL = "https://terminal.mooniex.com/relay"
 KILL_TRIGGERS = ("captcha", "warning", "logout", "ui_selector_missing")
 CUSTOMER_UNREACHABLE_NOTICE = "ไม่สามารถส่งข้อความถึงผู้ใช้นี้ได้"
 CUSTOMER_UNREACHABLE_REASON = "customer_unreachable"
+
+
+def is_line_login_url(raw_url: str | None) -> bool:
+    """True only for LINE login pages (`account.line.biz/login`, `access.line.me`)."""
+    s = str(raw_url or "").strip()
+    if not s:
+        return False
+    try:
+        parts = urllib.parse.urlsplit(s)
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower()
+    path = (parts.path or "").lower()
+    if host == "account.line.biz" and (path == "/login" or path.startswith("/login/")):
+        return True
+    if host == "access.line.me" or host.endswith(".access.line.me"):
+        return True
+    return False
+
+
+def _url_host_path(raw_url: str | None) -> str:
+    """Return only `host/path` (no query string, fragment, or userinfo) for safe logging."""
+    s = str(raw_url or "").strip()
+    if not s:
+        return ""
+    if s.lower().startswith("about:"):
+        return "about:blank"
+    try:
+        parts = urllib.parse.urlsplit(s)
+    except ValueError:
+        return ""
+    host = (parts.hostname or "").lower()
+    path = parts.path or ""
+    return f"{host}{path}" if host else path
 
 
 def is_customer_unreachable(text: str) -> bool:
@@ -1571,16 +1607,22 @@ class BrowserSender:
             return True
         return self.clock() < datetime.fromisoformat(exp)
 
-    def _defer_logged_out(self, row_id: int) -> str:
-        """Hold the row, and tell the COS once per logout rather than once per row."""
+    def _defer_logged_out(self, row_id: int, page_url: str = "") -> str:
+        """Hold the row; return `deferred_logged_out` only when the page is LINE's login page."""
+        on_login_page = is_line_login_url(page_url)
         if not self.dry_run:
-            self.outbox.mark_deferred(row_id, "oa_logged_out_awaiting_relay")
-            if self.outbox.set_flag_once(LOGOUT_ALERT_FLAG, "1"):
-                self.alert_cos(
-                    "care browser sender logged out on winbox:9285; pending outbox rows preserved until relay login "
-                    f"at {RELAY_URL}"
-                )
-        return "deferred_logged_out"
+            if on_login_page:
+                self.outbox.mark_deferred(row_id, "oa_logged_out_awaiting_relay")
+                if self.outbox.set_flag_once(LOGOUT_ALERT_FLAG, "1"):
+                    self.alert_cos(
+                        "care browser sender logged out on winbox:9285; pending outbox rows preserved until relay login "
+                        f"at {RELAY_URL}"
+                    )
+            else:
+                loc = _url_host_path(page_url) or "unknown"
+                sys.stderr.write(f"[care] oa_wrong_channel_not_login_page at {loc}\n")
+                self.outbox.mark_deferred(row_id, "oa_wrong_channel_not_login_page")
+        return "deferred_logged_out" if on_login_page else "deferred_wrong_channel"
 
     def _trip_kill_switch(self, trigger: str) -> None:
         # Already off: keep the reason, a person may have stopped it while we were in the chat.
@@ -1675,7 +1717,7 @@ class BrowserSender:
         snap = self.driver.get_page()
         pre_insp = inspect_oa_dom(snap.html, snap.url)
         if pre_insp.page_state in ("logout", "logged_out") and self.winbox_only:
-            return self._defer_logged_out(row_id)
+            return self._defer_logged_out(row_id, pre_insp.url)
         if pre_insp.page_state in KILL_TRIGGERS:
             self._trip_kill_switch(pre_insp.page_state)
             self._fallback_when_off(row, f"kill_switch_{pre_insp.page_state}")
@@ -1689,7 +1731,7 @@ class BrowserSender:
         snap = self.driver.select_thread(row["recipient_id"])
         insp = inspect_oa_dom(snap.html, snap.url)
         if insp.page_state in ("logout", "logged_out") and self.winbox_only:
-            return self._defer_logged_out(row_id)
+            return self._defer_logged_out(row_id, insp.url)
         if insp.page_state in KILL_TRIGGERS:
             self._trip_kill_switch(insp.page_state)
             self._fallback_when_off(row, f"kill_switch_{insp.page_state}")
