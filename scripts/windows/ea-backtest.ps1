@@ -17,7 +17,9 @@
       to ea-v846\results after the run.
     - Refuses when terminal64.exe and metatester64.exe versions differ.
     - Refuses when any terminal64, metaeditor64, or metatester64 is already running
-      or outside mt5-bt. Never kills any process it did not start.
+      or outside mt5-bt, EXCEPT the live C:\Users\passg\mt5-xm-micro\terminal64.exe
+      (CEO Q-20261229-1658-ecac: allowed to run in parallel, never touched or stopped).
+      Never kills any process it did not start.
 #>
 [CmdletBinding(PositionalBinding = $true)]
 param(
@@ -33,9 +35,11 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 # Fixed paths - never configurable via arguments or environment.
-$EaRoot         = 'C:\Users\passg\ea-v846'
-$Mt5Root        = 'C:\Users\passg\mt5-bt'
-$ExpertsV846    = Join-Path $Mt5Root 'MQL5\Experts\V846'
+$EaRoot              = 'C:\Users\passg\ea-v846'
+$Mt5Root             = 'C:\Users\passg\mt5-bt'
+$LiveXmMicroTerminal = 'C:\Users\passg\mt5-xm-micro\terminal64.exe'
+$MinFreeRamGb        = 2.0
+$ExpertsV846         = Join-Path $Mt5Root 'MQL5\Experts\V846'
 $TesterProfiles = Join-Path $Mt5Root 'MQL5\Profiles\Tester'
 $CommonV846     = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'MetaQuotes\Terminal\Common\Files\v846'
 $ResultsDir     = Join-Path $EaRoot 'results'
@@ -130,6 +134,7 @@ function Assert-CleanIni([string]$IniPath) {
     $lines = Get-Content -LiteralPath $IniPath -ErrorAction Stop
     $section = ''
     $lineNo = 0
+    $shutdownTerminalVal = $null
     foreach ($line in $lines) {
         $lineNo++
         $trimmed = $line.Trim()
@@ -161,6 +166,18 @@ function Assert-CleanIni([string]$IniPath) {
             if ($key -eq 'allowlivetrading' -and $val -ne '0') {
                 Fail "ini line $lineNo sets AllowLiveTrading=$val (must be 0)"
             }
+            if ($key -eq 'shutdownterminal') {
+                $shutdownTerminalVal = $val
+                if ($val -ne '1') {
+                    Fail "ini line $lineNo sets ShutdownTerminal=$val (must be 1)"
+                }
+            }
+            if ($key -eq 'useremote' -and $val -ne '0') {
+                Fail "ini line $lineNo sets UseRemote=$val (must be 0)"
+            }
+            if ($key -eq 'usecloud' -and $val -ne '0') {
+                Fail "ini line $lineNo sets UseCloud=$val (must be 0)"
+            }
             if ($key -eq 'expert') {
                 if ($val.Contains('..') -or $val.Contains('/') -or $val.Contains(':') -or $val.Contains('~')) {
                     Fail "ini line $lineNo has unsafe Expert path: $val"
@@ -173,6 +190,9 @@ function Assert-CleanIni([string]$IniPath) {
                 Fail "ini line $lineNo contains '..' path traversal"
             }
         }
+    }
+    if ($shutdownTerminalVal -ne '1') {
+        Fail "ini must set ShutdownTerminal=1 so mt5-bt exits automatically after backtest"
     }
 }
 
@@ -195,8 +215,36 @@ function Assert-Mt5BinaryVersionsMatch {
     }
 }
 
+function Assert-FreeRamForRun([double]$MinGb = $MinFreeRamGb) {
+    $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+    if ($null -eq $os -or $null -eq $os.FreePhysicalMemory) {
+        Fail 'could not read FreePhysicalMemory before launching MT5'
+    }
+    $freeGb = [double]$os.FreePhysicalMemory / 1MB
+    if ($freeGb -lt $MinGb) {
+        Fail ("free RAM {0:N2} GB is below required {1:N2} GB to run alongside live mt5-xm-micro" -f $freeGb, $MinGb)
+    }
+}
+
+function Set-LowImpactPriority([System.Diagnostics.Process]$Proc, [bool]$LimitAffinity) {
+    try {
+        $Proc.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::BelowNormal
+    } catch {
+        # Best-effort only: process may have exited already.
+    }
+    if ($LimitAffinity) {
+        try {
+            # Cap backtest terminal to 2 logical cores (mask 0x3) to protect live mt5-xm-micro and gaming.
+            $Proc.ProcessorAffinity = [IntPtr]3
+        } catch {
+            # Best-effort only: process may have exited or host may expose fewer than 2 cores.
+        }
+    }
+}
+
 function Assert-NoForeignMt5Process {
     $mt5Prefix = ([System.IO.Path]::GetFullPath($Mt5Root)).TrimEnd('\').ToLowerInvariant() + '\'
+    $normLive = ([System.IO.Path]::GetFullPath($LiveXmMicroTerminal)).ToLowerInvariant()
     $procs = @(Get-Process -Name 'terminal64', 'metaeditor64', 'metatester64' -ErrorAction SilentlyContinue)
     foreach ($p in $procs) {
         $pPath = $null
@@ -206,9 +254,20 @@ function Assert-NoForeignMt5Process {
             $pPath = $null
         }
         if ([string]::IsNullOrWhiteSpace($pPath)) {
+            try {
+                $pPath = (Get-CimInstance Win32_Process -Filter "ProcessId=$($p.Id)" -ErrorAction SilentlyContinue).ExecutablePath
+            } catch {
+                $pPath = $null
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($pPath)) {
             Fail "running $($p.ProcessName) (PID $($p.Id)) has an unreadable executable path; will not kill it"
         }
         $normP = ([System.IO.Path]::GetFullPath($pPath)).ToLowerInvariant()
+        # CEO Q-20261229-1658-ecac: allow ONLY live mt5-xm-micro terminal64.exe in parallel; never touch or signal it.
+        if ($p.ProcessName -ieq 'terminal64' -and $normP.Equals($normLive, [System.StringComparison]::OrdinalIgnoreCase)) {
+            continue
+        }
         if (-not $normP.StartsWith($mt5Prefix)) {
             Fail "running $($p.ProcessName) (PID $($p.Id)) is outside $Mt5Root ($pPath); will not kill it"
         }
@@ -302,6 +361,7 @@ try {
         if (-not (Test-Path -LiteralPath $MetaEditor -PathType Leaf)) {
             Fail "metaeditor64.exe not found in $Mt5Root"
         }
+        Assert-FreeRamForRun -MinGb $MinFreeRamGb
 
         New-Item -ItemType Directory -Force -Path $ExpertsV846 | Out-Null
         Assert-NoReparsePoint -FullPath $ExpertsV846 -StopAtRoot $Mt5Root
@@ -326,6 +386,7 @@ try {
             -ArgumentList @('/portable', "/compile:`"$DestMq5`"", "/log:`"$LogPath`"") `
             -WorkingDirectory $Mt5Root `
             -PassThru
+        Set-LowImpactPriority -Proc $startedProc -LimitAffinity $false
 
         if (-not $startedProc.WaitForExit($CompileTimeoutMs)) {
             if (-not $startedProc.HasExited) {
@@ -356,6 +417,7 @@ try {
     # Verb == 'backtest'
     Assert-CleanIni -IniPath $TargetPath
     Assert-Mt5BinaryVersionsMatch
+    Assert-FreeRamForRun -MinGb $MinFreeRamGb
 
     New-Item -ItemType Directory -Force -Path $TesterProfiles | Out-Null
     Assert-NoReparsePoint -FullPath $TesterProfiles -StopAtRoot $Mt5Root
@@ -375,6 +437,7 @@ try {
         -ArgumentList @('/portable', "/config:`"$TargetPath`"") `
         -WorkingDirectory $Mt5Root `
         -PassThru
+    Set-LowImpactPriority -Proc $startedProc -LimitAffinity $true
 
     if (-not $startedProc.WaitForExit($BacktestTimeoutMs)) {
         if (-not $startedProc.HasExited) {
