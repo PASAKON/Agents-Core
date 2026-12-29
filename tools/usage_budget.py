@@ -149,7 +149,7 @@ def load_gate_rows(path=None, now=None):
     """Only a fresh snapshot can close the tier gate; never reconstruct stale data."""
     try:
         now = timestamp(now) if now is not None else datetime.now(timezone.utc)
-        data = json.loads(Path(path if path is not None else SNAPSHOT).read_text())
+        data = json.loads(Path(path if path is not None else SNAPSHOT).read_text(encoding="utf-8"))
         age = (now - timestamp(data["ts"])).total_seconds()
         if not 0 <= age <= 1800 or data["day"] != now.astimezone(THAI).date().isoformat():
             return None
@@ -167,7 +167,7 @@ def load_rows(path=None, history=HISTORY, now=None):
     try:
         now = timestamp(now) if now is not None else datetime.now(timezone.utc)
         try:
-            data = json.loads(Path(path if path is not None else SNAPSHOT).read_text())
+            data = json.loads(Path(path if path is not None else SNAPSHOT).read_text(encoding="utf-8"))
             age = (now - timestamp(data["ts"])).total_seconds()
             if 0 <= age <= 1800 and data["day"] == now.astimezone(THAI).date().isoformat():
                 rows = data["rows"]

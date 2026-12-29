@@ -312,7 +312,7 @@ def _claim_lock(locks_dir: Path):
         yield
         return
     locks_dir.mkdir(parents=True, exist_ok=True)
-    with open(locks_dir / ".ph-projects.flock", "w") as fh:
+    with open(locks_dir / ".ph-projects.flock", "w", encoding="utf-8") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
         try:
             yield
@@ -1144,7 +1144,7 @@ def resume_plan(sid: str) -> dict:
     # A fresh claim for this sid can mask another holder in live_projects' dict.
     for other, _pid in clevel_gate.live_sessions(roles.PH_ROLE, LOCKS_DIR, exclude=sid):
         try:
-            other_project = (LOCKS_DIR / f"{roles.PH_ROLE}-{other}.project").read_text().strip()
+            other_project = (LOCKS_DIR / f"{roles.PH_ROLE}-{other}.project").read_text(encoding="utf-8").strip()
         except OSError:
             continue
         if other_project.casefold() == project.casefold():

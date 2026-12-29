@@ -507,7 +507,8 @@ def test_missing_wiki_roots_degrade_instead_of_crashing(monkeypatch, tmp_path):
 
 PORTABLE_FILES = FOUR_FILES + ("lib/proc.py", "lib/db.py", "lib/telegram_out.py", "lib/notify.py",
                                "lib/config.py", "tools/tmux_session.py",
-                               "scripts/lib/cxo_mcp_config.py")
+                               "scripts/lib/cxo_mcp_config.py", "tools/quota.py", "tools/usage_budget.py",
+                               "tools/spawn_ph.py", "tools/route.py", "lib/lease.py")
 
 
 def _text_io_without_encoding(source: str) -> list[int]:
