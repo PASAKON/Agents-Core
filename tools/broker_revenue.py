@@ -36,14 +36,17 @@ from datetime import date
 from html.parser import HTMLParser
 import json
 import math
+import os
 from pathlib import Path
 import re
 import socket
 import subprocess
 import sys
 import time
-from typing import Any, Callable, Iterator
-from urllib.parse import urlsplit
+from typing import Any, Callable, Iterator, Mapping, Sequence
+import urllib.error
+from urllib.parse import urlencode, urlsplit
+import urllib.request
 
 import yaml
 
@@ -803,7 +806,398 @@ def _default_browser_fetcher(
                 page.close()
 
 
-def collect_broker(
+_PARTNER_ENV_KEYS = (
+    "EXNESS_PARTNER_EMAIL",
+    "EXNESS_PARTNER_PASSWORD",
+    "XM_API_TOKEN",
+    "SOMPONG_INTERNAL_KEY",
+    "SOMPONG_INTERNAL_BEARER",
+    "LUNAR_PARTNER_API_URL",
+)
+_DEFAULT_CLAUDEFLOW_ENV_FILES = (
+    Path("/opt/MoonieXHQ/Projects/MoonieX/ClaudeFlow/.env"),
+    Path("/opt/MoonieXHQ/Projects/MoonieX/ClaudeFlow/.env.local"),
+)
+_EXNESS_API_BASE = "https://my.exnessaffiliates.com"
+_XM_API_BASE = "https://mypartners.xm.com/api"
+_DEFAULT_PARTNER_API_URL = "http://127.0.0.1:3011"
+_EXNESS_REBATE_KEYS = ("processed_rebate_usd", "rebate_usd", "client_rebate_usd")
+_EXNESS_APPROVAL_DATE_KEYS = ("approved_at", "payment_date", "created_at", "date")
+_EXNESS_APPROVAL_AMT_KEYS = ("processed_rebate_usd", "rebate_usd", "amount_usd")
+
+
+def _parse_dotenv_file(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return values
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        key, val = line.split("=", 1)
+        key = key.strip()
+        if key not in _PARTNER_ENV_KEYS:
+            continue
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        if val:
+            values[key] = val
+    return values
+
+
+def _load_partner_env(
+    env: Mapping[str, str] | None = None,
+    env_files: Sequence[Path] | None = None,
+) -> dict[str, str]:
+    """Load partner API env keys from explicit `env` or `os.environ` + ClaudeFlow dotenv fallback."""
+    if env is not None:
+        return {k: str(env[k]).strip() for k in _PARTNER_ENV_KEYS if env.get(k)}
+    found = {k: str(os.environ[k]).strip() for k in _PARTNER_ENV_KEYS if os.environ.get(k)}
+    candidates: list[Path] = []
+    if env_files is not None:
+        candidates.extend(Path(p) for p in env_files)
+    else:
+        override = (os.environ.get("MOONIEX_CLAUDEFLOW_ENV") or "").strip()
+        if override:
+            candidates.append(Path(override))
+        candidates.extend(_DEFAULT_CLAUDEFLOW_ENV_FILES)
+    for path in candidates:
+        if all(found.get(k) for k in _PARTNER_ENV_KEYS):
+            break
+        if path.is_file():
+            for key, val in _parse_dotenv_file(path).items():
+                if not found.get(key):
+                    found[key] = val
+    return found
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        return None
+
+
+def _http_json(
+    method: str,
+    url: str,
+    *,
+    headers: Mapping[str, str] | None = None,
+    json_body: dict[str, Any] | None = None,
+    timeout_s: float = 25.0,
+) -> tuple[int, Any]:
+    """JSON HTTP request without following redirects; never leaks raw response text or secrets."""
+    body = json.dumps(json_body).encode("utf-8") if json_body is not None else None
+    req_headers = {"Accept": "application/json", **dict(headers or {})}
+    if json_body is not None:
+        req_headers.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(url, data=body, headers=req_headers, method=method.upper())
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    try:
+        with opener.open(req, timeout=timeout_s) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return int(resp.status), json.loads(raw) if raw.strip() else {}
+    except urllib.error.HTTPError as exc:
+        try:
+            raw = exc.read().decode("utf-8", errors="replace")
+            parsed = json.loads(raw) if raw.strip() else None
+        except Exception:  # noqa: BLE001
+            parsed = None
+        return int(exc.code), parsed
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        raise OSError("partner_http_error") from None
+
+
+def _to_finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None or value == "":
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _rows_from_api_payload(payload: Any) -> list[dict[str, Any]] | None:
+    if isinstance(payload, list):
+        return [r for r in payload if isinstance(r, dict)]
+    if isinstance(payload, dict):
+        for key in ("data", "results"):
+            val = payload.get(key)
+            if isinstance(val, list):
+                return [r for r in val if isinstance(r, dict)]
+    return None
+
+
+def _first_numeric_field(row: Mapping[str, Any], keys: Sequence[str]) -> float | None:
+    for key in keys:
+        val = _to_finite_float(row.get(key))
+        if val is not None:
+            return val
+    return None
+
+
+def _exness_approval_rebate(
+    headers: dict[str, str],
+    period_from: str,
+    period_to: str,
+    *,
+    do_http: Callable[..., tuple[int, Any]],
+    max_pages: int = 5,
+) -> float | None:
+    total = 0.0
+    saw_valid_row = False
+    offset = 0
+    limit = 500
+    for _ in range(max_pages):
+        qs = urlencode({"limit": limit, "offset": offset})
+        try:
+            status, payload = do_http(
+                "GET",
+                f"{_EXNESS_API_BASE}/api/v2/autorebates/approvals/history/?{qs}",
+                headers=headers,
+                timeout_s=25.0,
+            )
+        except OSError:
+            return None
+        if status != 200:
+            return None
+        rows = _rows_from_api_payload(payload)
+        if not rows:
+            break
+        page_dates: list[str] = []
+        for row in rows:
+            iso_d = None
+            for dk in _EXNESS_APPROVAL_DATE_KEYS:
+                raw_dk = str(row.get(dk) or "").strip()
+                cand = parse_as_of_date(raw_dk[:10] if len(raw_dk) >= 10 else raw_dk)
+                if cand:
+                    iso_d = cand
+                    break
+            if iso_d:
+                page_dates.append(iso_d)
+            amt = _first_numeric_field(row, _EXNESS_APPROVAL_AMT_KEYS)
+            if iso_d and period_from <= iso_d <= period_to and amt is not None:
+                total += amt
+                saw_valid_row = True
+        if len(rows) < limit:
+            break
+        if page_dates and max(page_dates) < period_from:
+            break
+        offset += len(rows)
+    return round(total, 2) if saw_valid_row else None
+
+
+def collect_exness_api(
+    month: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    http_json: Callable[..., tuple[int, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Collect monthly Exness totals via Partner REST API. Returns None if creds are missing."""
+    eff_env = _load_partner_env(env=env)
+    email = eff_env.get("EXNESS_PARTNER_EMAIL", "")
+    password = eff_env.get("EXNESS_PARTNER_PASSWORD", "")
+    if not email or not password:
+        return None
+
+    period_from, period_to = month_bounds(month)
+    do_http = http_json or _http_json
+    try:
+        auth_status, auth_payload = do_http(
+            "POST",
+            f"{_EXNESS_API_BASE}/api/auth/",
+            json_body={"login": email, "password": password},
+            timeout_s=25.0,
+        )
+    except OSError:
+        return _empty_result("exness_api_unreachable", period_from=period_from, period_to=period_to)
+    if auth_status in (401, 403):
+        raise LoginNeeded("login_needed")
+    token = str(auth_payload.get("token") or "").strip() if isinstance(auth_payload, dict) else ""
+    if auth_status != 200 or not token:
+        return _empty_result("exness_auth_failed", period_from=period_from, period_to=period_to)
+
+    headers = {"Authorization": f"JWT {token}"}
+    valid_rows: list[dict[str, Any]] = []
+    max_date: str | None = None
+    offset = 0
+    limit = 500
+    for _ in range(200):
+        qs = urlencode({
+            "reward_date_from": period_from,
+            "reward_date_to": period_to,
+            "limit": limit,
+            "offset": offset,
+        })
+        try:
+            status, payload = do_http(
+                "GET",
+                f"{_EXNESS_API_BASE}/api/reports/rewards/?{qs}",
+                headers=headers,
+                timeout_s=25.0,
+            )
+        except OSError:
+            return _empty_result("exness_api_error", period_from=period_from, period_to=period_to)
+        if status in (401, 403):
+            raise LoginNeeded("login_needed")
+        if status != 200:
+            return _empty_result("exness_api_error", period_from=period_from, period_to=period_to)
+        rows = _rows_from_api_payload(payload)
+        if rows is None:
+            return _empty_result("exness_api_error", period_from=period_from, period_to=period_to)
+        for row in rows:
+            raw_d = str(row.get("reward_date") or row.get("reward_datetime") or "")[:10]
+            iso_d = parse_as_of_date(raw_d) if raw_d else None
+            if iso_d and not (period_from <= iso_d <= period_to):
+                continue
+            valid_rows.append(row)
+            if iso_d and (max_date is None or iso_d > max_date):
+                max_date = iso_d
+        totals = payload.get("totals") if isinstance(payload, dict) and isinstance(payload.get("totals"), dict) else {}
+        total_count = totals.get("count")
+        offset += len(rows)
+        if not rows or len(rows) < limit:
+            break
+        if isinstance(total_count, int) and offset >= total_count:
+            break
+
+    gross_total = 0.0
+    for row in valid_rows:
+        raw_val = row.get("reward_usd") if row.get("reward_usd") is not None else row.get("commission", 0)
+        num = _to_finite_float(raw_val)
+        if num is not None:
+            gross_total += num
+    gross = round(gross_total, 2)
+    data_as_of = max_date or min(date.today().isoformat(), period_to)
+
+    rebate_paid: float | None = None
+    if valid_rows and all(_first_numeric_field(r, _EXNESS_REBATE_KEYS) is not None for r in valid_rows):
+        rebate_paid = round(sum(_first_numeric_field(r, _EXNESS_REBATE_KEYS) or 0.0 for r in valid_rows), 2)
+    else:
+        rebate_paid = _exness_approval_rebate(headers, period_from, period_to, do_http=do_http)
+
+    result: dict[str, Any] = {
+        "gross_commission_usd": gross,
+        "rebate_paid_usd": rebate_paid,
+        "net_after_rebate_usd": round(gross - rebate_paid, 2) if rebate_paid is not None else None,
+        "data_as_of": data_as_of,
+        "period_from": period_from,
+        "period_to": period_to,
+        "source": "exness_partner_api",
+    }
+    if rebate_paid is None:
+        result["reasons"] = {
+            "rebate_paid_usd": "rebate_not_in_exness_api",
+            "net_after_rebate_usd": "missing_component",
+        }
+    return result
+
+
+def collect_xm_api(
+    month: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    http_json: Callable[..., tuple[int, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Collect monthly XM totals via Tier-1a internal summary or Tier-1b direct XM API."""
+    eff_env = _load_partner_env(env=env)
+    period_from, period_to = month_bounds(month)
+    do_http = http_json or _http_json
+    today_cap = min(date.today().isoformat(), period_to)
+
+    sompong_key = (
+        eff_env.get("SOMPONG_INTERNAL_KEY")
+        or eff_env.get("SOMPONG_INTERNAL_BEARER")
+        or ""
+    ).strip()
+    partner_base = (eff_env.get("LUNAR_PARTNER_API_URL") or _DEFAULT_PARTNER_API_URL).strip().rstrip("/")
+    if sompong_key:
+        qs = urlencode({"broker": "xm", "from": period_from, "to": period_to})
+        try:
+            status, payload = do_http(
+                "GET",
+                f"{partner_base}/internal/sompong/partner/summary?{qs}",
+                headers={"Authorization": f"Bearer {sompong_key}"},
+                timeout_s=15.0,
+            )
+            if status == 200 and isinstance(payload, dict):
+                comm = _to_finite_float(payload.get("commission"))
+                if comm is not None:
+                    gross = round(comm, 2)
+                    paid_raw = payload.get("paid_rebate")
+                    rebate = _to_finite_float(paid_raw)
+                    res: dict[str, Any] = {
+                        "gross_commission_usd": gross,
+                        "rebate_paid_usd": round(rebate, 2) if rebate is not None else None,
+                        "net_after_rebate_usd": round(gross - round(rebate, 2), 2) if rebate is not None else None,
+                        "data_as_of": today_cap,
+                        "period_from": period_from,
+                        "period_to": period_to,
+                        "source": "xm_partner_api",
+                    }
+                    if rebate is None:
+                        res["reasons"] = {
+                            "rebate_paid_usd": "rebate_not_in_xm_api",
+                            "net_after_rebate_usd": "missing_component",
+                        }
+                    return res
+        except OSError:
+            pass
+
+    xm_token = eff_env.get("XM_API_TOKEN", "").strip()
+    if xm_token:
+        qs = urlencode({
+            "startTime": f"{period_from}T00:00:00",
+            "endTime": f"{period_to}T23:59:59",
+        })
+        try:
+            status, payload = do_http(
+                "GET",
+                f"{_XM_API_BASE}/trader-statistics/trades?{qs}",
+                headers={"Authorization": f"Bearer {xm_token}"},
+                timeout_s=30.0,
+            )
+        except OSError:
+            return _empty_result("xm_api_error", period_from=period_from, period_to=period_to)
+        if status in (401, 403):
+            raise LoginNeeded("login_needed")
+        if status != 200:
+            return _empty_result("xm_api_error", period_from=period_from, period_to=period_to)
+        rows = _rows_from_api_payload(payload)
+        if rows is None:
+            return _empty_result("xm_api_error", period_from=period_from, period_to=period_to)
+        total = 0.0
+        max_date: str | None = None
+        for row in rows:
+            num = _to_finite_float(row.get("commission"))
+            if num is not None:
+                total += num
+            close_raw = str(row.get("closeTime") or row.get("close_time") or "")[:10]
+            iso_d = parse_as_of_date(close_raw) if close_raw else None
+            if iso_d and period_from <= iso_d <= period_to and (max_date is None or iso_d > max_date):
+                max_date = iso_d
+        gross = round(total, 2)
+        return {
+            "gross_commission_usd": gross,
+            "rebate_paid_usd": None,
+            "net_after_rebate_usd": None,
+            "data_as_of": max_date or today_cap,
+            "period_from": period_from,
+            "period_to": period_to,
+            "source": "xm_partner_api",
+            "reasons": {
+                "rebate_paid_usd": "rebate_not_in_xm_api",
+                "net_after_rebate_usd": "missing_component",
+            },
+        }
+    return None
+
+
+def _collect_broker_browser(
     broker: str,
     broker_cfg: dict[str, Any],
     month: str,
@@ -859,6 +1253,98 @@ def collect_broker(
         return _empty_result("fetch_failed")
 
 
+def collect_broker(
+    broker: str,
+    broker_cfg: dict[str, Any],
+    month: str,
+    *,
+    host_name: str = "winbox",
+    lock_factory: Callable[[str, str], Any] | None = None,
+    browser_fetcher: Callable[..., Any] | None = None,
+    api_fetcher: Callable[[str, str], dict[str, Any] | None] | None = None,
+    api_only: bool = False,
+) -> dict[str, Any]:
+    """Collect monthly broker revenue via Partner REST API first, with optional portal fallback."""
+    # Backward-compatibility invariant: injected browser/lock mocks without api_fetcher use browser path.
+    if api_fetcher is None and (browser_fetcher is not None or lock_factory is not None) and not api_only:
+        return _collect_broker_browser(
+            broker,
+            broker_cfg,
+            month,
+            host_name=host_name,
+            lock_factory=lock_factory,
+            browser_fetcher=browser_fetcher,
+        )
+
+    if api_fetcher is not None:
+        api_res = api_fetcher(broker, month)
+    elif broker == "exness":
+        api_res = collect_exness_api(month)
+    elif broker == "xm":
+        api_res = collect_xm_api(month)
+    else:
+        api_res = None
+
+    if api_res is not None:
+        if (
+            broker == "xm"
+            and api_res.get("gross_commission_usd") is not None
+            and api_res.get("rebate_paid_usd") is None
+            and not api_only
+        ):
+            home = broker_cfg.get("home")
+            port = broker_cfg.get("port")
+            if home and port is not None:
+                portal_res: dict[str, Any] | None = None
+                try:
+                    portal_res = _collect_broker_browser(
+                        "xm",
+                        broker_cfg,
+                        month,
+                        host_name=host_name,
+                        lock_factory=lock_factory,
+                        browser_fetcher=browser_fetcher,
+                    )
+                except LoginNeeded:
+                    portal_res = None
+                if portal_res is not None and portal_res.get("rebate_paid_usd") is not None:
+                    merged = dict(api_res)
+                    rebate = round(float(portal_res["rebate_paid_usd"]), 2)
+                    merged["rebate_paid_usd"] = rebate
+                    gross = merged.get("gross_commission_usd")
+                    if gross is not None:
+                        merged["net_after_rebate_usd"] = round(float(gross) - rebate, 2)
+                    reasons = dict(merged.get("reasons") or {})
+                    reasons.pop("rebate_paid_usd", None)
+                    reasons.pop("net_after_rebate_usd", None)
+                    if reasons:
+                        merged["reasons"] = reasons
+                    else:
+                        merged.pop("reasons", None)
+                    return merged
+                merged = dict(api_res)
+                reasons = dict(merged.get("reasons") or {})
+                reasons["rebate_paid_usd"] = "rebate_not_in_xm_api_and_portal_unavailable"
+                if merged.get("net_after_rebate_usd") is None:
+                    reasons["net_after_rebate_usd"] = "missing_component"
+                merged["reasons"] = reasons
+                return merged
+        return api_res
+
+    if api_only:
+        period_from, period_to = month_bounds(month)
+        return _empty_result(f"{broker}_api_credentials_missing", period_from=period_from, period_to=period_to)
+
+    return _collect_broker_browser(
+        broker,
+        broker_cfg,
+        month,
+        host_name=host_name,
+        lock_factory=lock_factory,
+        browser_fetcher=browser_fetcher,
+    )
+
+
 def collect_month(
     month: str,
     *,
@@ -866,6 +1352,8 @@ def collect_month(
     config_path: Path | None = None,
     lock_factory: Callable[[str, str], Any] | None = None,
     browser_fetcher: Callable[..., Any] | None = None,
+    api_fetcher: Callable[[str, str], dict[str, Any] | None] | None = None,
+    api_only: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Collect monthly totals for selected brokers (default: XM and Exness); raises LoginNeeded on sign-in page."""
     parse_month(month)
@@ -884,6 +1372,8 @@ def collect_month(
             host_name=host_name,
             lock_factory=lock_factory,
             browser_fetcher=browser_fetcher,
+            api_fetcher=api_fetcher,
+            api_only=api_only,
         )
         for broker in selected
     }
@@ -898,6 +1388,7 @@ def main(argv: list[str] | None = None) -> int:
         choices=("xm", "exness", "all"),
         help="Target broker (xm, exness, or all; default: all)",
     )
+    parser.add_argument("--api-only", action="store_true", help="Use Partner REST APIs only (never touch Winbox browser)")
     parser.add_argument("--config", type=Path, default=None)
     args = parser.parse_args(argv)
 
@@ -909,7 +1400,7 @@ def main(argv: list[str] | None = None) -> int:
 
     selected = ("xm", "exness") if args.broker == "all" else (args.broker,)
     try:
-        result = collect_month(args.month, brokers=selected, config_path=args.config)
+        result = collect_month(args.month, brokers=selected, config_path=args.config, api_only=args.api_only)
     except LoginNeeded:
         print("login_needed")
         return EXIT_LOGIN
