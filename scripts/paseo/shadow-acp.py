@@ -435,8 +435,8 @@ def _build_config_options(
         model_opts[0]["value"] if model_opts else ""
     )
     selected_entry = next((m for m in normalized if m.get("id") == selected_model), None)
-    raw_efforts = selected_entry.get("thinking_options") if isinstance(selected_entry, dict) else []
-    efforts = [str(e) for e in raw_efforts if isinstance(e, str) and e in EFFORT_ORDER]
+    raw_efforts = selected_entry.get("thinking_options") if isinstance(selected_entry, dict) else None
+    efforts = [str(e) for e in (raw_efforts if isinstance(raw_efforts, list) else ()) if isinstance(e, str) and e in EFFORT_ORDER]
     if "default" not in efforts:
         efforts = ["default", *efforts]
     selected_effort = current_effort if current_effort in efforts else "default"
@@ -756,8 +756,8 @@ class ShadowACP:
             if not isinstance(target_model, str) or not target_model:
                 return None, {"code": -32602, "message": "no model selected"}
             entry = next((m for m in models if isinstance(m, dict) and m.get("id") == target_model), None)
-            raw_efforts = entry.get("thinking_options") if isinstance(entry, dict) else []
-            allowed_efforts = ["default", *[e for e in raw_efforts if isinstance(e, str) and e in EFFORT_ORDER]]
+            raw_efforts = entry.get("thinking_options") if isinstance(entry, dict) else None
+            allowed_efforts = ["default", *[e for e in (raw_efforts if isinstance(raw_efforts, list) else ()) if isinstance(e, str) and e in EFFORT_ORDER]]
             if value not in allowed_efforts:
                 return None, {"code": -32602, "message": f"effort {value!r} not offered for {target_model}"}
             target_effort = value
