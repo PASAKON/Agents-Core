@@ -200,27 +200,33 @@ def test_liff_id_token_verification_and_csrf_no_store_headers():
     assert session.headers["Cache-Control"] == NO_STORE_HEADERS["Cache-Control"]
     assert "no-store" in session.headers["Cache-Control"]
 
-    with pytest.raises(LIFFAuthError, match="nonce_replayed"):
+    with pytest.raises(LIFFAuthError) as exc_replay:
         auth.verify_id_token(valid_token, expected_nonce=nonce)
+    assert exc_replay.value.code == "nonce_replayed"
 
     bad_nonce = auth.issue_login_nonce()
     bad_aud = sign_test_id_token({"iss": "https://access.line.me", "aud": "wrong-aud", "sub": "U_TESTER_A", "exp": now + 300, "nonce": bad_nonce}, signing_key)
-    with pytest.raises(LIFFAuthError, match="invalid_aud"):
+    with pytest.raises(LIFFAuthError) as exc_aud:
         auth.verify_id_token(bad_aud, expected_nonce=bad_nonce)
+    assert exc_aud.value.code == "invalid_aud"
 
     bad_iss = sign_test_id_token({"iss": "https://evil.example", "aud": "liff-aud-stage-a", "sub": "U_TESTER_A", "exp": now + 300, "nonce": bad_nonce}, signing_key)
-    with pytest.raises(LIFFAuthError, match="invalid_iss"):
+    with pytest.raises(LIFFAuthError) as exc_iss:
         auth.verify_id_token(bad_iss, expected_nonce=bad_nonce)
+    assert exc_iss.value.code == "invalid_iss"
 
     expired = sign_test_id_token({"iss": "https://access.line.me", "aud": "liff-aud-stage-a", "sub": "U_TESTER_A", "exp": now - 10, "nonce": bad_nonce}, signing_key)
-    with pytest.raises(LIFFAuthError, match="token_expired"):
+    with pytest.raises(LIFFAuthError) as exc_exp:
         auth.verify_id_token(expired, expected_nonce=bad_nonce)
+    assert exc_exp.value.code == "token_expired"
 
     assert auth.verify_request(session_id=session.session_id, mutating=False).user_id == "U_TESTER_A"
-    with pytest.raises(LIFFAuthError, match="invalid_csrf"):
+    with pytest.raises(LIFFAuthError) as exc_csrf:
         auth.verify_request(session_id=session.session_id, csrf_token="bad-csrf", mutating=True)
+    assert exc_csrf.value.code == "invalid_csrf"
     assert auth.verify_request(session_id=session.session_id, csrf_token=session.csrf_token, mutating=True).user_id == "U_TESTER_A"
 
     assert auth.revoke_user_sessions("U_TESTER_A") == 1
-    with pytest.raises(LIFFAuthError, match="session_not_found"):
+    with pytest.raises(LIFFAuthError) as exc_revoked:
         auth.verify_request(session_id=session.session_id, mutating=False)
+    assert exc_revoked.value.code == "session_not_found"
