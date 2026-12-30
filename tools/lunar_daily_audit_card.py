@@ -1275,15 +1275,238 @@ def raise_audit_card(
     return {"ok": True, "card_id": resp.get("id") or resp.get("card_id"), "response": resp}
 
 
+_LUNAR_ROLES = frozenset({"assistant", "bot", "lunar", "agent", "outbound", "care"})
+_STANDALONE_CODE_RE = re.compile(r"^[A-Z0-9]{4,12}$")
+_CHANNEL_SHORT = {
+    "@black_liquidity": "BL",
+    "@mypasakon": "MPK",
+    "@mooniex": "MX",
+    "@484hmkqs": "BL-LINE",
+}
+_TIER_TH = {"low": "ต่ำ", "medium": "กลาง", "high": "สูง"}
+_RAW_URL_RE = re.compile(r"https?://", re.IGNORECASE)
+_STYLE_A_MAX_BYTES = 12288
+
+
+def _channel_short_code(channel: str) -> str:
+    low = channel.strip().lower()
+    if low in _CHANNEL_SHORT:
+        return _CHANNEL_SHORT[low]
+    cleaned = re.sub(r"[^A-Za-z0-9]+", "", channel.lstrip("@")).upper()[:6]
+    return cleaned or "CH"
+
+
+def _is_line_channel(channel: str, case: Mapping[str, Any]) -> bool:
+    ch_l = channel.strip().lower()
+    if ch_l in ("@mooniex", "@484hmkqs") or "line" in ch_l:
+        return True
+    meta_s = " ".join(str(case.get(k) or "") for k in ("source_kind", "platform", "kind")).lower()
+    return "line" in meta_s
+
+
+def _mask_comment_author(author: str) -> str:
+    clean = redact_pii(author).strip()
+    if not clean:
+        return "ผู้ชม - คอมเมนต์สาธารณะ"
+    if "***" in clean:
+        return f"{clean} - คอมเมนต์สาธารณะ"
+    handle = clean.lstrip("@")
+    if len(handle) >= 8:
+        masked = f"@{handle[:5]}***{handle[-2:]}"
+    elif len(handle) >= 4:
+        masked = f"@{handle[:2]}***{handle[-1:]}"
+    else:
+        masked = f"@{handle[:1]}***"
+    return f"{masked} - คอมเมนต์สาธารณะ"
+
+
+def _spotlight_time_bkk(raw_ts: Any) -> str:
+    dt = _parse_ts(raw_ts)
+    return dt.astimezone(BKK).strftime("%H:%M") if dt is not None else ""
+
+
+def _build_auto_gate_summary(reply_text: str) -> str:
+    flags: list[str] = []
+    if _RAW_URL_RE.search(reply_text or ""):
+        flags.append("พบลิงก์ดิบ")
+    if "%" in (reply_text or ""):
+        flags.append("พบ % รีเบต")
+    if not flags:
+        return "ตรวจอัตโนมัติผ่าน: ปลอดลิงก์ดิบ, ปลอด % รีเบต"
+    return "พบจุดเตือนอัตโนมัติ: " + ", ".join(flags)
+
+
+def _trim_style_a_to_budget(payload: dict[str, Any], max_bytes: int = _STYLE_A_MAX_BYTES) -> dict[str, Any]:
+    def _size() -> int:
+        return len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+    if _size() <= max_bytes:
+        return payload
+    for limit in (200, 120, 64):
+        for t in payload.get("turns") or []:
+            t["text"] = str(t.get("text") or "")[:limit]
+        for k in ("comment_text", "reply_text", "context_summary", "confidence_reason"):
+            if k in payload and payload[k]:
+                payload[k] = str(payload[k])[:limit]
+        if _size() <= max_bytes:
+            return payload
+    turns = list(payload.get("turns") or [])
+    while len(turns) > 1 and _size() > max_bytes:
+        drop_idx = next((i for i, t in enumerate(turns) if not t.get("target")), 0)
+        turns.pop(drop_idx)
+        payload["turns"] = turns
+    return payload
+
+
+def _build_style_a_payload(
+    case: Mapping[str, Any],
+    *,
+    index: int,
+    total: int,
+    date_str: str,
+) -> dict[str, Any]:
+    """Build Style A (`Q-20261230-1330-a27e`) structured `fields.lunar_audit` payload."""
+    ch = str(case.get("channel") or "@unknown")
+    kind = str(case.get("item_kind") or "message")
+    raw_score = case.get("confidence_score")
+    c_score: int | None = int(raw_score) if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool) else None
+    c_tier = str(case.get("confidence_tier") or (
+        "low" if c_score is not None and c_score < 60
+        else "high" if c_score is not None and c_score >= 80
+        else "medium"
+    )).lower()
+    if c_tier not in _TIER_TH:
+        c_tier = "medium"
+    is_line = _is_line_channel(ch, case)
+    ch_short = _channel_short_code(ch)
+
+    if kind == "uncertain":
+        tab_label = f"น่าสงสัย {c_score}%" if c_score is not None else "น่าสงสัย"
+    elif kind == "comment":
+        tab_label = f"{ch_short} เมนต์"
+    else:
+        tab_label = f"{ch_short} LINE" if is_line else f"{ch_short} DM"
+
+    surface_label = "คอมเมนต์สาธารณะ" if kind == "comment" else ("LINE OA" if is_line else "TikTok DM")
+    bucket_label = "เคสน่าสงสัย" if (kind == "uncertain" or c_tier == "low") else "สุ่มประจำวัน"
+    if c_tier == "low" or (c_score is not None and c_score < 60):
+        action_hint = "4-5★ เสริมมั่นใจ / 1-3★ ปรับสอน"
+    elif c_tier == "high" or (c_score is not None and c_score >= 80):
+        action_hint = "ถ้าตอบผิด 1-2★ = แก้ด่วน CRITICAL"
+    else:
+        action_hint = "4-5★ มาตรฐานดี / 1-3★ กลั่นเข้า Skill"
+
+    full_msgs = list(case.get("messages") or [])
+    offset = max(0, len(full_msgs) - 8)
+    window_msgs = full_msgs[offset:]
+    raw_targets = {
+        int(i) - offset
+        for i in (case.get("target_turn_indices") or [])
+        if isinstance(i, int) and 0 <= int(i) - offset < len(window_msgs)
+    }
+    roles = [
+        "lunar" if str(m.get("role") or "").strip().lower() in _LUNAR_ROLES else "customer"
+        for m in window_msgs
+    ]
+    if not raw_targets and window_msgs:
+        idx_last = len(window_msgs) - 1
+        if roles[idx_last] == "lunar":
+            j = idx_last
+            while j >= 0 and roles[j] == "lunar":
+                raw_targets.add(j)
+                j -= 1
+            if j >= 0:
+                raw_targets.add(j)
+        else:
+            raw_targets.add(idx_last)
+
+    turns: list[dict[str, Any]] = []
+    for i, m in enumerate(window_msgs):
+        role = roles[i]
+        txt = redact_pii(m.get("text") or "")[:360]
+        turns.append({
+            "role": role,
+            "text": txt,
+            "target": i in raw_targets,
+            "is_code": (role == "lunar") and bool(_STANDALONE_CODE_RE.fullmatch(txt.strip())),
+            "attachments": [],
+        })
+
+    raw_atts = list(case.get("media_attachments") or [])
+    if raw_atts and turns:
+        norm_atts = [
+            {
+                "kind": str(a.get("kind") or "media")[:20],
+                "label": str(a.get("label") or "สื่อแนบ")[:40],
+                "title": redact_pii(a.get("summary") or a.get("title") or "")[:80],
+            }
+            for a in raw_atts[:4]
+            if isinstance(a, Mapping)
+        ]
+        if norm_atts:
+            target_cust = next((i for i, t in enumerate(turns) if t["target"] and t["role"] == "customer"), None)
+            if target_cust is None:
+                target_cust = next((i for i in range(len(turns) - 1, -1, -1) if turns[i]["role"] == "customer"), 0)
+            turns[target_cust]["attachments"] = norm_atts
+
+    last_lunar_txt = next((t["text"] for t in reversed(turns) if t["role"] == "lunar"), "")
+    if kind == "comment":
+        spotlight_title = "คอมเมนต์สาธารณะ + คำตอบ LuNar"
+    elif raw_atts or len(turns) >= 3:
+        spotlight_title = "เทิร์นเป้าหมายที่ตรวจ (หลายบับเบิล + สื่อแนบ)"
+    else:
+        spotlight_title = "เทิร์นเป้าหมายที่ตรวจ"
+
+    payload: dict[str, Any] = {
+        "v": 2,
+        "style": "A",
+        "batch_title": f"ชุดตรวจ LuNar 08:35 ({total} เคส + ช่องใหม่อัตโนมัติ)",
+        "index": index,
+        "total": total,
+        "tab_label": tab_label,
+        "channel": ch,
+        "surface_label": surface_label,
+        "bucket_label": bucket_label,
+        "item_kind": kind,
+        "confidence_score": c_score,
+        "confidence_tier": c_tier,
+        "confidence_tier_th": _TIER_TH[c_tier],
+        "action_hint": action_hint,
+        "confidence_reason": redact_pii(case.get("confidence_reason") or "")[:200],
+        "context_summary": redact_pii(case.get("context_summary") or "")[:240],
+        "spotlight_title": spotlight_title,
+        "spotlight_time": _spotlight_time_bkk(case.get("updated_at")),
+        "turns": turns,
+        "auto_gate_summary": _build_auto_gate_summary(
+            redact_pii(case.get("reply_text") or last_lunar_txt) if kind == "comment" else last_lunar_txt
+        ),
+    }
+    if kind == "comment":
+        cmt_txt = redact_pii(case.get("comment_text") or (turns[0]["text"] if turns else "") or "")[:360]
+        rep_txt = redact_pii(case.get("reply_text") or last_lunar_txt or "")[:360]
+        post_title = redact_pii(case.get("post_title") or "โพสต์ต้นทางบนช่อง")[:160]
+        payload["source_video"] = {
+            "title": post_title,
+            "subtitle": f"{ch} - แตะดูการ์ดเต็ม",
+        }
+        payload["comment_author"] = _mask_comment_author(str(case.get("author") or ""))
+        payload["comment_text"] = cmt_txt
+        payload["reply_author"] = f"LuNar ตอบกลับในนาม {ch}"
+        payload["reply_text"] = rep_txt
+    return _trim_style_a_to_budget(payload)
+
+
 def build_audit_group_items(
     cases: Sequence[Mapping[str, Any]],
     png_paths: Sequence[Path],
     *,
     date_str: str,
 ) -> list[dict[str, Any]]:
-    """Build 1-item-per-case `QG-...` batch items (up to GROUP_MAX_ITEMS=20) with per-item media."""
+    """Build 1-item-per-case `QG-...` batch items (up to GROUP_MAX_ITEMS=20) with per-item media and Style A payload."""
     items: list[dict[str, Any]] = []
-    for case, png in zip(cases[:GROUP_MAX_ITEMS], png_paths[:GROUP_MAX_ITEMS]):
+    capped = list(zip(cases[:GROUP_MAX_ITEMS], png_paths[:GROUP_MAX_ITEMS]))
+    total = len(capped)
+    for idx, (case, png) in enumerate(capped, start=1):
         ch = str(case.get("channel") or "@unknown")
         kind = str(case.get("item_kind") or "message")
         c_score = case.get("confidence_score")
@@ -1301,6 +1524,9 @@ def build_audit_group_items(
                 "title": f"{ch} {kind_label} ({date_str})"[:100],
                 "duration": "1 item",
                 "checks": [kind, f"conf={c_tier}" + (f":{c_score}" if c_score is not None else "")],
+                "lunar_audit": _build_style_a_payload(
+                    case, index=idx, total=total, date_str=date_str,
+                ),
             },
             "media": [{"path": str(png), "caption": f"{ch} ({kind})"}],
             "delivery": "quiet",
