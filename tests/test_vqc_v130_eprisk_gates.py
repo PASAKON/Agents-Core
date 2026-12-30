@@ -20,12 +20,13 @@ def _rule_findings(receipt: dict, rule_id: str) -> list[dict]:
     return [f for f in receipt["findings"] if f["rule_id"] == rule_id or str(f["rule_id"]).startswith(rule_id + "@")]
 
 
-def test_default_rules_version_is_1_3_0() -> None:
+def test_default_rules_version_is_1_3_1() -> None:
     ver, rules = vqc.load_rules_version()
-    assert ver == "1.3.0"
+    assert ver == "1.3.1"
     assert rules["REAL_FOOTAGE_FULLBLEED_GATE"]["enabled"] is True
     assert rules["TEXT_BOX_OVERFLOW_GATE"]["enabled"] is True
     assert rules["PRESENTER_WARDROBE_ROTATION_GATE"]["enabled"] is True
+    assert rules["LIPSYNC_TEMPORAL_SYNC_GATE"]["enabled"] is True
 
 
 def test_text_box_overflow_blocks_eprisk_pill_and_autofit_expands() -> None:
