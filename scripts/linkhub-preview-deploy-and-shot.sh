@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Deploy merged Link Hub preview templates into data/linkhub-preview (no container restart needed),
-# verify 3 live HTTPS routes (using here-strings to avoid SIGPIPE under pipefail), capture 390x844 @2x
-# screenshots (FXTM card, half-swiped, Bitunix card), and verify live Bitunix button popup + counter.
+# Deploy merged Link Hub v2.3 preview straight from origin/main (via git archive, never mutating
+# the ClaudeFlow live checkout), verify 3 live HTTPS routes (here-strings, zero SIGPIPE),
+# capture 390x844 @2x screenshots (FXTM card, half-swiped, Bitunix card), and verify live
+# Bitunix button popup + click counter 0 -> 1.
 set -euo pipefail
 
 REPO_DIR="${CF_REPO_DIR:-/opt/MoonieXHQ/Projects/MoonieX/ClaudeFlow}"
@@ -13,15 +14,22 @@ BASE_URL="${BASE_URL:-https://webhook.mooniex.com}"
 mkdir -p "$OUT_DIR"
 chmod 700 "$OUT_DIR"
 
-echo "[1/4] Fast-forwarding ClaudeFlow checkout to origin/main"
+TMP_SRC="$(mktemp -d)"
+trap 'rm -rf "$TMP_SRC"' EXIT
+
+echo "[1/4] Extracting build-linkhub-preview.js + templates from ClaudeFlow origin/main"
 git -C "$REPO_DIR" fetch -q origin main
-git -C "$REPO_DIR" merge --ff-only origin/main
-git -C "$REPO_DIR" rev-parse HEAD
+CF_SHA="$(git -C "$REPO_DIR" rev-parse origin/main)"
+echo "origin_main=$CF_SHA"
+git -C "$REPO_DIR" archive origin/main scripts/build-linkhub-preview.js src/webhook/linkhub-templates | tar -x -C "$TMP_SRC"
 
 echo "[2/4] Building preview bundle into $PREVIEW_DIR"
 BUILD_JSON="$OUT_DIR/build-summary.json"
 umask 077
-node "$REPO_DIR/scripts/build-linkhub-preview.js" --out "$PREVIEW_DIR" --base-url "$BASE_URL" >"$BUILD_JSON"
+node "$TMP_SRC/scripts/build-linkhub-preview.js" \
+  --template-dir "$TMP_SRC/src/webhook/linkhub-templates" \
+  --out "$PREVIEW_DIR" \
+  --base-url "$BASE_URL" >"$BUILD_JSON"
 chmod 600 "$BUILD_JSON"
 python3 - "$BUILD_JSON" <<'PY'
 import json, sys
@@ -76,7 +84,6 @@ with sync_playwright() as p:
     page = ctx.new_page()
     page.goto(url, wait_until="networkidle", timeout=30000)
 
-    # Center sponsor carousel in viewport and wait for both sponsor banner images.
     page.locator("#sponsor-track").scroll_into_view_if_needed()
     page.wait_for_timeout(400)
     imgs_ok = page.evaluate("""() => {
