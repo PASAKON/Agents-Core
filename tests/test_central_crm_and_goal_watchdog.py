@@ -574,6 +574,40 @@ def test_tiktok_message_requests_unread_zero_inspected_and_tutorial_video_dedup(
         )
         assert len(out["handled"]) == 2
         assert any("@484hmkqs" in "\n".join(b) for b in sent_bubbles)
+        # `#160`: Turn 1 in folder='requests' sends exactly 1 Friend-First bubble (no 1076642734510546315 yet)
+        req_turn1_bubbles = [b for b in sent_bubbles if "สวัสดีครับ" in "\n".join(b) and "Exness" in "\n".join(b)]
+        assert len(req_turn1_bubbles) == 1 and len(req_turn1_bubbles[0]) == 1
+        assert not any("1076642734510546315" in b for b in sent_bubbles)
+        assert len(shared_videos) == 0
+
+        # Round 2: customer replies 'ใช้ครับ' and thread moves to folder='inbox' -> sends partner ID + share_video
+        class _StubTurn2InboxBrowser(_StubVisionAndVideoBrowser):
+            def read_conversation(self, cid: str, *, allow_unread: bool = False, folder: str = "auto") -> ThreadState:
+                return ThreadState(
+                    handle="synth_req_trader",
+                    conv_id=cid,
+                    folder="inbox",
+                    exists=True,
+                    messages=[
+                        DmMessage(direction="in", text="ขอเลขกระเป๋าพาร์ทเนอร์ Exness ครับ", kind="text"),
+                        DmMessage(direction="out", text=req_turn1_bubbles[0][0], kind="text"),
+                        DmMessage(direction="in", text="ใช้ครับ", kind="text"),
+                    ],
+                )
+
+        out2 = run_defense(
+            [],
+            ledger=ledger,
+            config=cfg,
+            browser=_StubTurn2InboxBrowser(),  # type: ignore[arg-type]
+            private_vars={"exness_partner_id": "1076642734510546315", "line_oa_basic_id": "@484hmkqs"},
+            live=True,
+            conv_targets=[
+                {"conv_id": req_row["conv_id"], "handle": "synth_req_trader", "folder": "inbox", "unread": True, "preview_text": "ใช้ครับ"},
+            ],
+            engine="lunar",
+        )
+        assert len(out2["handled"]) == 1
         assert any("1076642734510546315" in b for b in sent_bubbles)
         assert len(shared_videos) == 1
         assert ledger.has_shared_tutorial_video("synth_req_trader") is True
