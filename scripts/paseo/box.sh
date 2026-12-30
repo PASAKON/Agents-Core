@@ -65,7 +65,7 @@ fi
 # the box cannot open at all, having no capability.
 secrets() {
   find "$1" \( -path "$HQ/Archive" -o -name node_modules -o -name .venv -o -name objects -path '*/.git/*' \
-    -o -type d ! -user "$(id -u)" ! -perm -o=x \) -prune -o \
+    -o -type d ! -readable ! -executable \) -prune -o \
     -type f \( -iname '.env' -o -iname '.env.*' -o -iname '*.env' -o -iname '*.key' -o -iname '*.pem' -o -iname '*.p12' \
     -o -iname '.git-credentials' -o -iname '.netrc' -o -iname 'rclone.conf' -o -iname 'credentials*.json' \
     -o -iname '.credentials.json' -o -iname 'auth.json' -o -iname '*oauth-token' -o -iname 'org-coo.json' \) \
@@ -88,9 +88,19 @@ if ! { [ -f "$cache/list" ] && [ "$(cat "$cache/began" 2>/dev/null || echo 0)" -
     secrets "$d" > "$lists/${#jobs[@]}" 2>"$lists/err.${#jobs[@]}" 9>&- & jobs+=($!)
   done
   for k in "${!jobs[@]}"; do
-    # A file that a running job removes meanwhile is no error; anything else is.
-    wait "${jobs[$k]}" || ! grep -qv 'No such file or directory' "$lists/err.$k" \
-      || { echo "box: the search for secret files failed; nothing ran" >&2; exit 69; }
+    # A file removed mid-scan or an unreadable (+x/-r) POSIX-ACL dir is not fatal;
+    # probe fixed secret filenames inside any traverse-only dir so --ro-bind /dev/null still masks them.
+    if ! wait "${jobs[$k]}"; then
+      if grep -qvE 'No such file or directory|Permission denied' "$lists/err.$k"; then
+        echo "box: the search for secret files failed; nothing ran" >&2; exit 69
+      fi
+      while IFS= read -r pd; do
+        [ -n "$pd" ] && [ -d "$pd" ] && [ -x "$pd" ] || continue
+        for sf in .env .env.local .env.prod .env.production .git-credentials .netrc rclone.conf .credentials.json auth.json org-coo.json; do
+          [ -e "$pd/$sf" ] && [ ! -L "$pd/$sf" ] && printf '%s\0' "$pd/$sf" >> "$lists/$k"
+        done
+      done < <(sed -n "s/^find: [‘']\(.*\)[’']: Permission denied$/\1/p" "$lists/err.$k")
+    fi
   done
   cat "$lists"/[0-9]* > "$cache/list"
   echo "$began" > "$cache/began"

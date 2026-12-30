@@ -3517,6 +3517,18 @@ def media_label(n: Any) -> str:
     return chr(65 + n) if isinstance(n, int) and not isinstance(n, bool) and 0 <= n < MEDIA_MAX else "?"
 
 
+def _rating_suffix(answer: dict | None) -> str:
+    if not isinstance(answer, dict):
+        return ""
+    stars = answer.get("rating_stars")
+    if not isinstance(stars, int) or isinstance(stars, bool) or not (1 <= stars <= 5):
+        return ""
+    label = _plain(answer.get("rating_label") or "")
+    if label and len(label) <= 40:
+        return f" · ★{stars}/5 ({label})"
+    return f" · ★{stars}/5"
+
+
 def print_question_result(rec: dict, *, as_json: bool = False) -> None:
     """The §3.3 record: whole as JSON, else the lines a session cites as the
     CEO's decision (id, status, who answered and when, the option, the note,
@@ -3525,6 +3537,7 @@ def print_question_result(rec: dict, *, as_json: bool = False) -> None:
         print(json.dumps(rec, indent=2, ensure_ascii=False))
         return
     answer = rec.get("answer") if isinstance(rec.get("answer"), dict) else None
+    rating = _rating_suffix(answer)
     parts = [str(rec.get("id", "?")), str(rec.get("status", "?"))]
     if answer:
         parts += [f"by {answer.get('answered_by', '?')}", f"at {answer.get('answered_at', '?')}"]
@@ -3532,7 +3545,7 @@ def print_question_result(rec: dict, *, as_json: bool = False) -> None:
     if rec.get("question"):
         print(f"question: {rec['question']}")
     if answer and picked_line(rec, answer):
-        print(picked_line(rec, answer))
+        print(picked_line(rec, answer) + rating)
         slip = answer.get("slip")
         if isinstance(slip, dict) and slip.get("url"):
             sname = _plain(slip.get("display_name") or "")
@@ -3544,7 +3557,9 @@ def print_question_result(rec: dict, *, as_json: bool = False) -> None:
     elif answer:
         choice = answer.get("choice")
         if isinstance(choice, int) and not isinstance(choice, bool):
-            print(f"answer: option {choice + 1} \"{answer.get('label')}\"")
+            print(f"answer: option {choice + 1} \"{answer.get('label')}\"{rating}")
+        elif rating:
+            print(f"rating:{rating.removeprefix(' ·')}")
         if answer.get("text"):
             print(f"note: {answer['text']}")
         slip = answer.get("slip")

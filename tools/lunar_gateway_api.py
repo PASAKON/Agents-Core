@@ -28,6 +28,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -536,6 +537,45 @@ def _release_contabo_9282_owner(owner: str) -> None:
         pass
 
 
+_RELAY_HOME_SCRIPT = Path("/opt/MoonieXHQ/Projects/MoonieX/Console/scripts/relay-home.mjs")
+
+
+def _ensure_contabo_tiktok_home(
+    port: int,
+    home_id: str,
+    *,
+    relay_script: Path | None = None,
+    probe_fn: Callable[[str], Any] | None = None,
+    run_fn: Callable[..., Any] | None = None,
+    ignore_pytest_env: bool = False,
+) -> bool:
+    """Ensure Contabo TikTok browser home (`:9282` tiktok-bl / `:9292` tiktok-mypasakon) is listening.
+
+    If `/json/version` fails with URLError/OSError (e.g. `ECONNREFUSED` after Console restart),
+    relaunch the home once via `relay-home.mjs launch <home_id>`. Skips under `PYTEST_CURRENT_TEST`
+    unless explicitly requested in unit tests.
+    """
+    if not ignore_pytest_env and os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    url = f"http://127.0.0.1:{int(port)}/json/version"
+    prober = probe_fn or (lambda u: urllib.request.urlopen(u, timeout=2.0).close())
+    try:
+        prober(url)
+        return True
+    except (urllib.error.URLError, OSError):
+        pass
+    script = relay_script or _RELAY_HOME_SCRIPT
+    if not script.is_file():
+        return False
+    node_bin = shutil.which("node") or "node"
+    runner = run_fn or subprocess.run
+    try:
+        res = runner([node_bin, str(script), "launch", home_id], timeout=25, check=False)
+        return getattr(res, "returncode", 1) == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def _default_run_sweep(target: str, *, live_send: bool) -> dict[str, Any]:
     if target == "care_mooniex":
         prof = get_channel_profile("mooniex")
@@ -674,6 +714,10 @@ def _default_run_sweep(target: str, *, live_send: bool) -> dict[str, Any]:
     owner_session_id = f"lunar-agno-{target}"
     try:
         with _CONTABO_9282_SINGLE_WRITER_LOCK:
+            if target in ("bl_tiktok_dm_defense", "bl_tiktok_dm_followup", "bl_tiktok_dm_offense", "bl_comments"):
+                _ensure_contabo_tiktok_home(9282, "tiktok-bl")
+            elif target in ("mpk_tiktok_dm_defense", "mpk_tiktok_dm_followup", "mpk_tiktok_dm_offense", "mpk_comments"):
+                _ensure_contabo_tiktok_home(9292, "tiktok-mypasakon")
             proc = subprocess.run(
                 cmd,
                 cwd=str(ROOT),
