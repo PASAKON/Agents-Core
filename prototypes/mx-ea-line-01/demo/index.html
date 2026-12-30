@@ -8,18 +8,21 @@
   <title>MX-EA-LINE-01 — Clickable Mobile MVP Demo (DEMO · Fake Data)</title>
   <style>
     :root {
-      --bg: #0b1220;
-      --panel: #111a2e;
-      --panel-border: #24324f;
+      /* MoonieX Matte Obsidian + Sovereign Champagne Gold (CMO_Standard_ChannelVisualKit) */
+      --bg: #07070a;
+      --panel: #121318;
+      --panel-border: #2d2920;
       --text: #0f172a;
       --muted: #64748b;
       --light-bg: #eef2f7;
-      --line-green: #06c755;
-      --line-chat-bg: #7fa0c4;
-      --demo-blue: #1d4ed8;
+      --line-green: #00c875;
+      --line-chat-bg: #141720;
+      --demo-blue: #d4af37;
+      --gold: #d4af37;
+      --gold-soft: #f5e6c8;
       --ok-green: #15803d;
       --warn-amber: #b45309;
-      --danger-red: #b91c1c;
+      --danger-red: #dc2626;
       --white: #ffffff;
     }
     * { box-sizing: border-box; }
@@ -51,7 +54,7 @@
       font-size: 11px;
       font-weight: 700;
     }
-    .pill-demo { background: var(--demo-blue); color: #fff; }
+    .pill-demo { background: var(--gold); color: #07070a; }
     .pill-ok { background: #14532d; color: #86efac; }
     .pill-warn { background: #78350f; color: #fcd34d; }
     .pill-danger { background: #7f1d1d; color: #fca5a5; }
@@ -136,7 +139,7 @@
     .msg-row { display: flex; flex-direction: column; gap: 3px; }
     .msg-row.user { align-items: flex-end; }
     .msg-row.bot { align-items: flex-start; }
-    .msg-meta { font-size: 9px; color: #0f172a; opacity: 0.78; padding: 0 4px; }
+    .msg-meta { font-size: 9px; color: #cbd5e1; opacity: 0.85; padding: 0 4px; }
     .bubble-user {
       background: #8de055;
       color: #0f172a;
@@ -219,7 +222,7 @@
       background: #f1f5f9;
       color: #0f172a;
     }
-    .flex-btn-primary { background: var(--demo-blue); border-color: var(--demo-blue); color: #fff; }
+    .flex-btn-primary { background: var(--gold); border-color: var(--gold); color: #07070a; }
     .flex-btn-ok { background: var(--ok-green); border-color: var(--ok-green); color: #fff; }
     .flex-btn-danger { background: var(--danger-red); border-color: var(--danger-red); color: #fff; }
     .flex-btn:disabled { opacity: 0.45; cursor: not-allowed; }
@@ -261,8 +264,8 @@
     }
     .send-btn {
       border: none;
-      background: var(--demo-blue);
-      color: #fff;
+      background: var(--gold);
+      color: #07070a;
       border-radius: 999px;
       padding: 6px 12px;
       font-size: 11px;
@@ -291,8 +294,8 @@
       color: #334155;
       border-bottom: 2px solid transparent;
     }
-    .rm-tab.active-services { background: #1d4ed8; color: #fff; }
-    .rm-tab.active-ea { background: #15803d; color: #fff; }
+    .rm-tab.active-services { background: #26231a; color: #f5e6c8; border-bottom-color: var(--gold); }
+    .rm-tab.active-ea { background: var(--gold); color: #07070a; }
     .rm-grid-2 { display: grid; grid-template-columns: 1fr 1fr; }
     .rm-grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); }
     .rm-cell {
@@ -362,7 +365,7 @@
       font-size: 11px;
       cursor: pointer;
     }
-    .liff-nav button.active { background: var(--demo-blue); border-color: var(--demo-blue); color: #fff; font-weight: 700; }
+    .liff-nav button.active { background: var(--gold); border-color: var(--gold); color: #07070a; font-weight: 700; }
     .liff-body { flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
     .liff-card {
       background: #fff;

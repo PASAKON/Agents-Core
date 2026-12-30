@@ -191,11 +191,12 @@ def render_launcher_png(
         raise RuntimeError("Pillow is required to render Thai-labeled launcher PNG") from exc
 
     resolved_font = find_thai_font(font_path)
-    img = Image.new("RGB", (WIDTH, HEIGHT), (15, 23, 42))  # #0F172A dark navy
+    # MoonieX Matte Obsidian + Sovereign Champagne Gold palette (CMO_Standard_ChannelVisualKit)
+    img = Image.new("RGB", (WIDTH, HEIGHT), (7, 7, 10))  # #07070A matte obsidian
     draw = ImageDraw.Draw(img)
 
-    # Subtle outer border and inner safe card
-    draw.rounded_rectangle([36, 36, WIDTH - 36, HEIGHT - 36], radius=44, fill=(17, 26, 46), outline=(51, 65, 85), width=6)
+    # Subtle outer card with Champagne Gold accent border
+    draw.rounded_rectangle([36, 36, WIDTH - 36, HEIGHT - 36], radius=44, fill=(18, 19, 24), outline=(212, 175, 55), width=6)
 
     font_badge = ImageFont.truetype(str(resolved_font), 42)
     font_title = ImageFont.truetype(str(resolved_font), 108)
@@ -208,17 +209,17 @@ def render_launcher_png(
 
     # Top DEMO badge
     badge_box = [110, 95, 670, 175]
-    draw.rounded_rectangle(badge_box, radius=40, fill=(29, 78, 216))
-    draw.text((390, 135), "DEMO · ข้อมูลจำลอง", fill=(255, 255, 255), font=font_badge, anchor="mm")
+    draw.rounded_rectangle(badge_box, radius=40, fill=(212, 175, 55))
+    draw.text((390, 135), "DEMO · ข้อมูลจำลอง", fill=(7, 7, 10), font=font_badge, anchor="mm")
 
     # Headline & subtitle
-    draw.text((110, 290), headline, fill=(248, 250, 252), font=font_title, anchor="lm")
+    draw.text((110, 290), headline, fill=(245, 230, 200), font=font_title, anchor="lm")
     draw.text((110, 420), subtitle, fill=(203, 213, 225), font=font_sub, anchor="lm")
 
     # Prominent bottom CTA button graphic
     cta_box = [110, 540, WIDTH - 110, 725]
-    draw.rounded_rectangle(cta_box, radius=36, fill=(21, 128, 61))
-    draw.text((WIDTH // 2, 632), cta_label, fill=(255, 255, 255), font=font_cta, anchor="mm")
+    draw.rounded_rectangle(cta_box, radius=36, fill=(212, 175, 55))
+    draw.text((WIDTH // 2, 632), cta_label, fill=(7, 7, 10), font=font_cta, anchor="mm")
 
     # Verify text ink is visibly distinct from background (never emit blank/unlabeled PNG)
     title_crop = img.crop((110, 210, 1900, 380))
