@@ -220,12 +220,13 @@ def load_hub_letters(*, since_iso: str) -> tuple[list[dict[str, Any]], list[dict
     rows: list[dict[str, Any]] = []
     try:
         with hub_db.get_conn(readonly=True) as conn:
-            placeholders = ",".join("?" for _ in NON_CTO_LANES)
+            ph = "%s" if type(conn).__module__.startswith("psycopg") else "?"
+            placeholders = ",".join(ph for _ in NON_CTO_LANES)
             cur = conn.execute(
                 "SELECT id, from_role, from_session, to_role, to_session, body, created_at "
                 "FROM letters "
                 f"WHERE to_role = 'cto' AND from_role IN ({placeholders}) "
-                "AND created_at >= ? "
+                f"AND created_at >= {ph} "
                 "ORDER BY created_at DESC",
                 (*NON_CTO_LANES, since_iso),
             )

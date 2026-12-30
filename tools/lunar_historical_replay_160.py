@@ -12,6 +12,7 @@ import argparse
 from datetime import datetime, timezone
 import grp
 import importlib.util
+import inspect
 import json
 import os
 from pathlib import Path
@@ -191,7 +192,7 @@ def _run_case(
     channel_slug: str = "black_liquidity",
 ) -> dict[str, Any]:
     kw: dict[str, Any] = {"channel_slug": channel_slug}
-    if "folder" in mod.plan_lunar_turn.__code__.co_kwonlyargs:
+    if "folder" in inspect.signature(mod.plan_lunar_turn).parameters:
         kw["folder"] = folder
     eff = list(messages)
     if vision_summary:
