@@ -20,17 +20,95 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta, timezone
+try:
+    import grp
+except ImportError:
+    grp = None  # Windows has no grp module
 import json
 import os
 from pathlib import Path
 import random
 import re
+import stat
 import sys
 from typing import Any, Iterable, Sequence
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from tools.bl_dm.channel import ChannelSettings, DEFAULT_CHANNEL
+
+def _sompong_gid() -> int | None:
+    if grp is None:
+        return None
+    try:
+        return int(grp.getgrnam("sompong").gr_gid)
+    except (KeyError, OSError):
+        return None
+
+
+def _fset_dir_group_mode(path: Path, gid: int, mode: int) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        dfd = os.open(str(path), flags)
+    except OSError:
+        return
+    try:
+        if not stat.S_ISDIR(os.fstat(dfd).st_mode):
+            return
+        if hasattr(os, "geteuid") and os.geteuid() == 0 and hasattr(os, "fchown"):
+            os.fchown(dfd, -1, gid)
+        if hasattr(os, "fchmod"):
+            os.fchmod(dfd, mode)
+    except OSError:
+        pass
+    finally:
+        os.close(dfd)
+
+
+def _apply_escalation_perms(target_dir: Path, fd: int | None = None) -> None:
+    """Keep `Work/{bl-dm,mpk-dm}/state/escalations` readable by group `sompong` (Gate 2b fd-safe).
+
+    When the `sompong` group exists and `target_dir.name == 'escalations'`:
+      - `escalations/`: `0o750` (group `sompong` when root)
+      - `state/` and `{bl-dm,mpk-dm}/`: `0o710` (traverse-only, group `sompong` when root)
+      - file `fd`: `0o640` (group `sompong` when root)
+    Otherwise falls back to `0o700` dir / `0o600` file.
+    """
+    gid = _sompong_gid() if target_dir.name == "escalations" else None
+    if gid is None:
+        try:
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            dfd = os.open(str(target_dir), flags)
+            try:
+                if stat.S_ISDIR(os.fstat(dfd).st_mode) and hasattr(os, "fchmod"):
+                    os.fchmod(dfd, 0o700)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
+        if fd is not None and hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        return
+
+    _fset_dir_group_mode(target_dir, gid, 0o750)
+    state_dir = target_dir.parent
+    if state_dir.name == "state":
+        _fset_dir_group_mode(state_dir, gid, 0o710)
+        work_dir = state_dir.parent
+        if work_dir.name in ("bl-dm", "mpk-dm"):
+            _fset_dir_group_mode(work_dir, gid, 0o710)
+    if fd is not None:
+        try:
+            if hasattr(os, "geteuid") and os.geteuid() == 0 and hasattr(os, "fchown"):
+                os.fchown(fd, -1, gid)
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o640)
+        except OSError:
+            pass
+
 
 DEFAULT_CDP = DEFAULT_CHANNEL.cdp_url
 DEFAULT_HOME_LOCK_KEY = DEFAULT_CHANNEL.home_lock_key
@@ -2644,17 +2722,12 @@ class BlDmBrowser:
 
             target = Path(out_path).expanduser().resolve()
             target.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                os.chmod(target.parent, 0o700)
-            except OSError:
-                pass
+            _apply_escalation_perms(target.parent)
             flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(str(target), flags, 0o600)
+            init_mode = 0o640 if (target.parent.name == "escalations" and _sompong_gid() is not None) else 0o600
+            fd = os.open(str(target), flags, init_mode)
             try:
-                try:
-                    os.fchmod(fd, 0o600)
-                except OSError:
-                    pass
+                _apply_escalation_perms(target.parent, fd=fd)
                 os.write(fd, png_bytes)
             finally:
                 os.close(fd)

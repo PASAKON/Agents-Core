@@ -46,7 +46,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from lib.care import case_file  # noqa: E402
-from lib.care.channels import CareChannelProfile, get_channel_profile  # noqa: E402
+from lib.care.channels import (  # noqa: E402
+    CareChannelProfile,
+    WORK_CARE_STATE_DIR,
+    get_channel_profile,
+)
 from lib.care.llm_client import (  # noqa: E402
     HttpPostJsonFn,
     describe_image_for_lunar,
@@ -2005,7 +2009,7 @@ def run_hourly_batch(
                         reason=reason_val,
                         oa_messages=crows[-1].get("oa_messages"),
                         media=[*mfiles, shot_val],
-                        root=None if eff_db_path == care_outbox.DEFAULT_DB_PATH else eff_db_path.parent / "cases",
+                        root=None if eff_db_path.parent == WORK_CARE_STATE_DIR else eff_db_path.parent / "cases",
                     )
                 )
             except Exception as exc:  # noqa: BLE001 -- the letter must go out even without its attachment

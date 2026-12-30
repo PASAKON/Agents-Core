@@ -460,3 +460,58 @@ def test_ensure_contabo_tiktok_home_relaunches_on_connrefused(tmp_path: Path) ->
     launched.clear()
     assert lgw._ensure_contabo_tiktok_home(9292, "tiktok-mypasakon", relay_script=fake_script, probe_fn=_down) is False
     assert launched == []
+
+
+# ------------------------------------------------------------------ COS live report: care_runner case_file root & bl_dm escalation perms
+
+
+def test_care_runner_case_file_root_uses_work_care_state_dir_for_all_channels() -> None:
+    text = (ROOT / "tools" / "care_runner.py").read_text(encoding="utf-8")
+    assert 'root=None if eff_db_path.parent == WORK_CARE_STATE_DIR else eff_db_path.parent / "cases"' in text
+    assert channels.BLACK_LIQUIDITY_PROFILE.default_db_path.parent == channels.WORK_CARE_STATE_DIR
+    assert channels.MYPASAKON_PROFILE.default_db_path.parent == channels.WORK_CARE_STATE_DIR
+    assert channels.MOONIEX_PROFILE.default_db_path.parent == channels.WORK_CARE_STATE_DIR
+
+
+def test_bl_dm_escalation_perms_preserve_sompong_group_modes_and_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+    from tools.bl_dm import browser as dm_browser
+
+    bl_root = tmp_path / "bl-dm"
+    state_dir = bl_root / "state"
+    esc_dir = state_dir / "escalations"
+    esc_dir.mkdir(parents=True)
+    shot = esc_dir / "shot.png"
+    shot.write_bytes(b"png")
+
+    chowned: list[tuple[int, int, int]] = []
+    monkeypatch.setattr(dm_browser, "grp", SimpleNamespace(getgrnam=lambda n: SimpleNamespace(gr_gid=1500)))
+    monkeypatch.setattr(dm_browser.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(dm_browser.os, "fchown", lambda fd, uid, gid: chowned.append((os.fstat(fd).st_ino, uid, gid)))
+
+    fd = os.open(str(shot), os.O_WRONLY)
+    try:
+        dm_browser._apply_escalation_perms(esc_dir, fd=fd)
+    finally:
+        os.close(fd)
+
+    assert (esc_dir.stat().st_mode & 0o777) == 0o750
+    assert (state_dir.stat().st_mode & 0o777) == 0o710
+    assert (bl_root.stat().st_mode & 0o777) == 0o710
+    assert (shot.stat().st_mode & 0o777) == 0o640
+    assert (esc_dir.stat().st_ino, -1, 1500) in chowned
+    assert (state_dir.stat().st_ino, -1, 1500) in chowned
+    assert (bl_root.stat().st_ino, -1, 1500) in chowned
+    assert (shot.stat().st_ino, -1, 1500) in chowned
+
+    # Missing grp (Windows) falls back to 0o700 / 0o600 cleanly
+    monkeypatch.setattr(dm_browser, "grp", None)
+    fd2 = os.open(str(shot), os.O_WRONLY)
+    try:
+        dm_browser._apply_escalation_perms(esc_dir, fd=fd2)
+    finally:
+        os.close(fd2)
+    assert (esc_dir.stat().st_mode & 0o777) == 0o700
+    assert (shot.stat().st_mode & 0o777) == 0o600
