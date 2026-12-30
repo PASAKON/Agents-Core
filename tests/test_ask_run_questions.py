@@ -1243,7 +1243,7 @@ def test_batch_posts_once_and_prints_the_group_and_every_question(hub, tmp_path,
 
 
 @pytest.mark.parametrize("label, items, code, where", [
-    ("seven", [ITEMS[0]] * 7, "invalid_questions", ""),
+    ("twenty-one", [ITEMS[0]] * 21, "invalid_questions", ""),
     ("none", [], "invalid_questions", ""),
     ("not a list", {"question": QUESTION}, "invalid_questions", ""),
     ("item carries a requester", [ITEMS[0], {**ITEMS[1], "requester": {"session": "x"}}], "invalid_questions", "questions[1]"),
@@ -1357,7 +1357,7 @@ def test_ask_ceo_with_questions_is_the_batch_body(srv, hub, tmp_path, capsys):
     ("both", {"questions": ITEMS, "question": QUESTION}),
     ("both, options", {"questions": ITEMS, "options": OPTIONS}),
     ("neither", {}),
-    ("too many", {"questions": [ITEMS[0]] * 7}),
+    ("too many", {"questions": [ITEMS[0]] * 21}),
 ])
 def test_ask_ceo_takes_one_card_or_one_group(srv, hub, label, args):
     text = _org(srv, "ask_ceo", {**args, "session": "cto-t", "role": "cto", "host": "contabo"})

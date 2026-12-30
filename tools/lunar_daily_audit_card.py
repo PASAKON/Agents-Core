@@ -48,12 +48,18 @@ DEFAULT_SLOT_WEIGHTS = STATE_AUDIT_DIR / "slot_weights.json"
 DEFAULT_CARDS_DIR = STATE_AUDIT_DIR / "cards"
 DEFAULT_REVIEWS_JSONL = WORK_AUDIT_DIR / "lunar_audit_reviews.jsonl"
 DEFAULT_GOLD_BANK_JSONL = WORK_AUDIT_DIR / "gold_voice_bank.jsonl"
+DEFAULT_CONFIDENCE_BOOST_JSONL = WORK_AUDIT_DIR / "confidence_boost_bank.jsonl"
+DEFAULT_PLUGS_DIR = ROOT / "config" / "lunar-plugs"
+DEFAULT_COMMENT_JSONL_DIR = WORK_AUDIT_DIR / "comment-sources"
 DEFAULT_RATINGS_JSONL = HQ / "Projects" / "MoonieX" / "Console" / "state" / "run-ratings" / "outcomes-ratings.jsonl"
 
 BKK = timezone(timedelta(hours=7))
 SLOTS = ("slot1_turn1", "slot2_mid", "slot3_mt_closing", "slot4_edge")
 CARD_WIDTH = 1080
 CARD_HEIGHT = 1350
+GROUP_MAX_ITEMS = 20
+DEFAULT_MAX_UNCERTAIN = 3
+COMMENT_OK_STATUSES = ("sent", "retry_ok")
 
 DEFAULT_SOURCES: tuple[dict[str, Any], ...] = (
     {"channel": "@black_liquidity", "kind": "bl_dm", "db": HQ / "Work" / "bl-dm" / "state" / "bl_dm.sqlite3"},
@@ -61,6 +67,30 @@ DEFAULT_SOURCES: tuple[dict[str, Any], ...] = (
     {"channel": "@mooniex", "kind": "care", "db": HQ / "Work" / "MoonieXCare" / "state" / "care_runtime.db"},
     {"channel": "@484hmkqs", "kind": "care", "db": HQ / "Work" / "MoonieXCare" / "state" / "care_bl_runtime.db"},
 )
+DEFAULT_COMMENT_SOURCES: tuple[dict[str, Any], ...] = (
+    {
+        "channel": "@black_liquidity",
+        "kind": "actions_db",
+        "db": ROOT / "state" / "bl-comment-reply" / "ledger.sqlite3",
+        "fallback_db": HQ / "Work" / "bl-comment-reply" / "ledger.sqlite3",
+    },
+    {
+        "channel": "@mypasakon",
+        "kind": "actions_db",
+        "db": ROOT / "state" / "mpk-comment-reply" / "ledger.sqlite3",
+        "fallback_db": HQ / "Work" / "mpk-comment-reply" / "ledger.sqlite3",
+    },
+)
+_SLUG_CHANNEL_MAP = {
+    "bl": "@black_liquidity",
+    "black_liquidity": "@black_liquidity",
+    "mpk": "@mypasakon",
+    "mypasakon": "@mypasakon",
+    "mooniex": "@mooniex",
+}
+_BROKER_HINT_RE = re.compile(r"\b(exness|xm)\b", re.IGNORECASE)
+_MT_HINT_RE = re.compile(r"\b(?:mt4|mt5)\b", re.IGNORECASE)
+_TOKEN_QUERY_RE = re.compile(r"([?&](?:token|key|secret|sig|signature|access_token)=)[^&\s]+", re.IGNORECASE)
 
 _SECRET_RE = re.compile(
     r"(?:sk-[A-Za-z0-9._-]{8,}|ghp_[A-Za-z0-9]{10,}|gho_[A-Za-z0-9]{10,}"
@@ -137,6 +167,260 @@ def _open_ro(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
+def _slug_to_channel(slug: str) -> str:
+    clean = re.sub(r"[^a-z0-9_]+", "_", str(slug or "").strip().lower()).strip("_")
+    if clean in _SLUG_CHANNEL_MAP:
+        return _SLUG_CHANNEL_MAP[clean]
+    return f"@{clean}" if clean else "@unknown"
+
+
+def _norm_channel(raw: str) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return "@unknown"
+    return s if s.startswith("@") else f"@{s}"
+
+
+def _parse_simple_yaml_map(path: Path) -> dict[str, Any]:
+    """Minimal stdlib YAML mapping reader for `config/lunar-plugs/*.yaml`."""
+    data: dict[str, Any] = {}
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return data
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line or ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        key = k.strip()
+        val = v.strip().strip('"').strip("'")
+        if val.lower() in ("true", "yes"):
+            data[key] = True
+        elif val.lower() in ("false", "no"):
+            data[key] = False
+        elif val.lower() in ("null", "none", "~"):
+            data[key] = None
+        else:
+            data[key] = val
+    return data
+
+
+def _resolve_plug_path(raw: Any) -> Path | None:
+    if not raw:
+        return None
+    p = Path(str(raw))
+    return p if p.is_absolute() else (ROOT / p)
+
+
+def discover_audit_sources(
+    *,
+    plugs_dir: Path = DEFAULT_PLUGS_DIR,
+    hq_dir: Path = HQ,
+    root_dir: Path = ROOT,
+    comment_jsonl_dir: Path = DEFAULT_COMMENT_JSONL_DIR,
+    base_message_sources: Sequence[Mapping[str, Any]] = DEFAULT_SOURCES,
+    base_comment_sources: Sequence[Mapping[str, Any]] = DEFAULT_COMMENT_SOURCES,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Auto-discover message & comment sources from baselines, `config/lunar-plugs/*.yaml`, and globs."""
+    msg_sources: list[dict[str, Any]] = []
+    cmt_sources: list[dict[str, Any]] = []
+    seen_msg_dbs: set[str] = set()
+    seen_cmt_dbs: set[str] = set()
+
+    def _add_msg(channel: str, kind: str, db: Path | None) -> None:
+        if db is None:
+            return
+        key = f"{channel.lower()}::{str(db)}"
+        if key in seen_msg_dbs:
+            return
+        seen_msg_dbs.add(key)
+        msg_sources.append({"channel": channel, "kind": kind, "db": db})
+
+    def _add_cmt(channel: str, kind: str, db: Path | None, fallback_db: Path | None = None) -> None:
+        if db is None:
+            return
+        eff_db = db if db.is_file() else (fallback_db if fallback_db and fallback_db.is_file() else db)
+        key = f"{channel.lower()}::{str(eff_db)}"
+        if key in seen_cmt_dbs:
+            return
+        seen_cmt_dbs.add(key)
+        cmt_sources.append({"channel": channel, "kind": kind, "db": eff_db})
+
+    for s in base_message_sources:
+        _add_msg(_norm_channel(str(s["channel"])), str(s["kind"]), Path(s["db"]))
+    for s in base_comment_sources:
+        fb = Path(s["fallback_db"]) if s.get("fallback_db") else None
+        _add_cmt(_norm_channel(str(s["channel"])), str(s["kind"]), Path(s["db"]), fb)
+
+    # 1. Explicit channel plugs in config/lunar-plugs/*.yaml
+    if plugs_dir.is_dir():
+        for pf in sorted(plugs_dir.glob("*.yaml")):
+            cfg = _parse_simple_yaml_map(pf)
+            if not cfg or cfg.get("enabled") is False:
+                continue
+            ch = _norm_channel(str(cfg.get("channel") or cfg.get("handle") or pf.stem))
+            if cfg.get("dm_db"):
+                _add_msg(ch, "bl_dm", _resolve_plug_path(cfg["dm_db"]))
+            if cfg.get("care_db"):
+                _add_msg(ch, "care", _resolve_plug_path(cfg["care_db"]))
+            if cfg.get("comment_ledger"):
+                _add_cmt(ch, "actions_db", _resolve_plug_path(cfg["comment_ledger"]))
+            if cfg.get("comment_jsonl"):
+                _add_cmt(ch, "jsonl", _resolve_plug_path(cfg["comment_jsonl"]))
+
+    # 2. Auto-discover future DM & Care DBs
+    work_dir = hq_dir / "Work"
+    if work_dir.is_dir():
+        for dm_db in sorted(work_dir.glob("*-dm/state/*_dm.sqlite3")):
+            slug = dm_db.parent.parent.name[:-3]
+            _add_msg(_slug_to_channel(slug), "bl_dm", dm_db)
+        care_state = work_dir / "MoonieXCare" / "state"
+        if care_state.is_dir():
+            for c_db in sorted(care_state.glob("care*_runtime.db")):
+                stem = c_db.stem
+                if stem == "care_runtime":
+                    ch = "@mooniex"
+                elif stem == "care_bl_runtime":
+                    ch = "@484hmkqs"
+                else:
+                    slug = stem.removeprefix("care_").removesuffix("_runtime")
+                    ch = _slug_to_channel(slug)
+                _add_msg(ch, "care", c_db)
+
+    # 3. Auto-discover future comment-reply SQLite ledgers & JSONL comment logs
+    for base in (root_dir / "state", work_dir):
+        if not base.is_dir():
+            continue
+        for led in sorted(base.glob("*-comment-reply/ledger.sqlite3")):
+            slug = led.parent.name.removesuffix("-comment-reply")
+            _add_cmt(_slug_to_channel(slug), "actions_db", led)
+    if comment_jsonl_dir.is_dir():
+        for jf in sorted(comment_jsonl_dir.glob("*.jsonl")):
+            _add_cmt(_slug_to_channel(jf.stem), "jsonl", jf)
+
+    return msg_sources, cmt_sources
+
+
+def confidence_tier_of(score: int) -> str:
+    if score < 60:
+        return "low"
+    if score < 80:
+        return "medium"
+    return "high"
+
+
+def compute_confidence(
+    raw: Mapping[str, Any],
+    *,
+    escalated: bool = False,
+    silent_after_bot: bool = False,
+    turn_count: int = 0,
+    is_clean_closing: bool = False,
+) -> tuple[int, str, str]:
+    """Return `(confidence_score 0..100, confidence_tier, confidence_reason)`."""
+    raw_score = raw.get("confidence_score")
+    if raw_score is not None and not isinstance(raw_score, bool):
+        try:
+            score = max(0, min(100, int(round(float(raw_score)))))
+            reason = str(raw.get("confidence_reason") or "source_confidence_score").strip()[:120]
+            return score, confidence_tier_of(score), reason
+        except (TypeError, ValueError):
+            pass
+    if escalated:
+        return 38, "low", "escalated: needs_human"
+    if silent_after_bot:
+        return 54, "low", "silent_after_bot >= 4h"
+    if turn_count <= 1 and not is_clean_closing:
+        return 65, "medium", "short_or_ambiguous_fallback"
+    return 88, "high", "verified_clean_closing_or_reply"
+
+
+def _sanitize_media_ref(raw_ref: Any) -> str:
+    s = _TOKEN_QUERY_RE.sub(r"\1[REDACTED]", str(raw_ref or ""))
+    return redact_pii(s)[:240]
+
+
+def _extract_media_attachments(raw_media: Any, turn_index: int) -> list[dict[str, Any]]:
+    """Extract normalized inline media attachments without leaking raw secrets/tokens."""
+    if not raw_media:
+        return []
+    parsed: Any = raw_media
+    if isinstance(raw_media, str):
+        stripped = raw_media.strip()
+        if not stripped or stripped in ("[]", "{}", "null"):
+            return []
+        try:
+            parsed = json.loads(stripped)
+        except ValueError:
+            parsed = [stripped]
+    items = parsed if isinstance(parsed, list) else [parsed]
+    out: list[dict[str, Any]] = []
+    for item in items:
+        if isinstance(item, Mapping):
+            kind = str(item.get("kind") or item.get("type") or "image").strip().lower()
+            if kind not in ("image", "video", "clip"):
+                kind = "image"
+            ref = item.get("path_or_ref") or item.get("path") or item.get("url") or item.get("id") or ""
+            label = redact_pii(item.get("label") or item.get("caption") or kind)[:80]
+            if ref:
+                out.append({
+                    "turn_index": int(item.get("turn_index", turn_index)),
+                    "kind": kind,
+                    "label": label,
+                    "path_or_ref": _sanitize_media_ref(ref),
+                })
+        elif isinstance(item, str) and item.strip():
+            low = item.lower()
+            kind = "video" if low.endswith((".mp4", ".mov", ".webm")) else "image"
+            out.append({
+                "turn_index": turn_index,
+                "kind": kind,
+                "label": Path(item).name[:80],
+                "path_or_ref": _sanitize_media_ref(item),
+            })
+    return out
+
+
+def _enrich_turns_window(
+    bubbles: list[dict[str, Any]],
+    *,
+    extra_media: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], str, list[int], list[dict[str, Any]]]:
+    """Build adaptive 2..6 prior turn window + context_summary + target_turn_indices + media list."""
+    total = len(bubbles)
+    keep = min(total, 6)
+    if total > 2 and keep < 2:
+        keep = 2
+    window = bubbles[-keep:] if keep else []
+    older = bubbles[:-keep] if total > keep else []
+    context_summary = ""
+    if older:
+        older_text = " ".join(str(m.get("text") or "") for m in older)
+        broker_m = _BROKER_HINT_RE.search(older_text)
+        broker = broker_m.group(1).upper() if broker_m else "unknown"
+        has_mt = "yes" if _MT_HINT_RE.search(older_text) else "no"
+        context_summary = f"earlier {len(older)} turn(s); broker={broker}; mt5_mentioned={has_mt}"
+
+    # Group consecutive trailing bubbles of the same role as one multi-bubble target turn.
+    target_indices: list[int] = []
+    if window:
+        target_role = window[-1].get("role")
+        for idx in range(len(window) - 1, -1, -1):
+            if window[idx].get("role") == target_role:
+                target_indices.append(idx)
+            else:
+                break
+        target_indices.reverse()
+
+    media_out: list[dict[str, Any]] = []
+    offset = total - len(window)
+    for m in extra_media or ():
+        adj_idx = max(0, int(m.get("turn_index", 0)) - offset)
+        media_out.append({**m, "turn_index": adj_idx})
+    return window, context_summary, target_indices, media_out
+
+
 def load_bl_dm_threads(channel: str, db_path: Path, *, since: datetime, now: datetime) -> list[dict[str, Any]]:
     """Load recent 24h TikTok DM threads from a bl_dm ledger (read-only)."""
     if not db_path.is_file():
@@ -150,6 +434,14 @@ def load_bl_dm_threads(channel: str, db_path: Path, *, since: datetime, now: dat
         tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         if not {"conversations", "messages"} <= tables:
             return []
+        msg_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+        extra_sel = []
+        for col in ("media", "vision_media", "confidence_score", "confidence_reason"):
+            if col in msg_cols:
+                extra_sel.append(col)
+        sel_sql = "SELECT direction, text, ts, first_message" + (
+            (", " + ", ".join(extra_sel)) if extra_sel else ""
+        ) + " FROM messages WHERE conversation_id = ? ORDER BY ts ASC LIMIT 24"
         esc_users: set[str] = set()
         if "escalations" in tables:
             for er in conn.execute("SELECT DISTINCT user_handle FROM escalations").fetchall():
@@ -162,32 +454,59 @@ def load_bl_dm_threads(channel: str, db_path: Path, *, since: datetime, now: dat
         for c in convs:
             cid = int(c["id"])
             handle = str(c["user_handle"] or "")
-            msgs = conn.execute(
-                "SELECT direction, text, ts, first_message FROM messages "
-                "WHERE conversation_id = ? ORDER BY ts ASC LIMIT 24",
-                (cid,),
-            ).fetchall()
+            msgs = conn.execute(sel_sql, (cid,)).fetchall()
             if not msgs:
                 continue
-            bubbles = [
-                {"role": "customer" if str(m["direction"]) == "in" else "lunar", "text": redact_pii(m["text"]), "ts": str(m["ts"] or "")}
-                for m in msgs
-                if str(m["text"] or "").strip()
-            ]
+            bubbles: list[dict[str, Any]] = []
+            media_raw: list[dict[str, Any]] = []
+            msg_conf: dict[str, Any] = {}
+            for m in msgs:
+                txt = redact_pii(m["text"])
+                if txt:
+                    t_idx = len(bubbles)
+                    bubbles.append({
+                        "role": "customer" if str(m["direction"]) == "in" else "lunar",
+                        "text": txt,
+                        "ts": str(m["ts"] or ""),
+                    })
+                    for mcol in ("media", "vision_media"):
+                        if mcol in extra_sel and m[mcol]:
+                            media_raw.extend(_extract_media_attachments(m[mcol], t_idx))
+                if "confidence_score" in extra_sel and m["confidence_score"] is not None:
+                    msg_conf["confidence_score"] = m["confidence_score"]
+                    if "confidence_reason" in extra_sel and m["confidence_reason"]:
+                        msg_conf["confidence_reason"] = m["confidence_reason"]
             if not bubbles:
                 continue
             last_ts = _parse_ts(msgs[-1]["ts"]) or _parse_ts(c["updated_at"]) or now
+            escalated = bool(c["needs_human"]) or (handle in esc_users)
             silent_after_bot = str(msgs[-1]["direction"]) == "out" and (now - last_ts).total_seconds() >= 4 * 3600
+            stage_s = str(c["stage"] or "")
+            c_score, c_tier, c_reason = compute_confidence(
+                msg_conf,
+                escalated=escalated,
+                silent_after_bot=silent_after_bot,
+                turn_count=len(bubbles),
+                is_clean_closing=stage_s.lower() in _CLOSING_STAGES,
+            )
+            window, ctx_sum, tgt_idx, media_att = _enrich_turns_window(bubbles, extra_media=media_raw)
             out.append({
+                "item_kind": "message",
                 "channel": channel,
                 "thread_id": f"conv-{cid}",
-                "stage": str(c["stage"] or ""),
-                "escalated": bool(c["needs_human"]) or (handle in esc_users),
-                "low_confidence": False,
+                "stage": stage_s,
+                "escalated": escalated,
+                "low_confidence": c_tier == "low",
+                "confidence_score": c_score,
+                "confidence_tier": c_tier,
+                "confidence_reason": c_reason,
                 "silent_after_bot": silent_after_bot,
                 "has_first_message": any(int(m["first_message"] or 0) == 1 for m in msgs),
                 "updated_at": _iso_utc(last_ts),
-                "messages": bubbles[-10:],
+                "messages": window,
+                "context_summary": ctx_sum,
+                "target_turn_indices": tgt_idx,
+                "media_attachments": media_att,
                 "turn_count": len(bubbles),
             })
     except sqlite3.Error:
@@ -202,12 +521,27 @@ def _extract_outbox_text(payload_json: Any) -> str:
         obj = json.loads(str(payload_json or "{}"))
     except ValueError:
         return str(payload_json or "")
+    if isinstance(obj, list):
+        return "\n".join(str(m.get("text") or "") for m in obj if isinstance(m, Mapping) and m.get("text"))
     if isinstance(obj, Mapping):
         if isinstance(obj.get("messages"), list):
             return "\n".join(str(m.get("text") or "") for m in obj["messages"] if isinstance(m, Mapping) and m.get("text"))
         if obj.get("text"):
             return str(obj["text"])
     return ""
+
+
+def _extract_outbox_media(payload_json: Any, turn_index: int) -> list[dict[str, Any]]:
+    try:
+        obj = json.loads(str(payload_json or "{}"))
+    except ValueError:
+        return []
+    items = obj if isinstance(obj, list) else (obj.get("messages") if isinstance(obj, Mapping) else [])
+    out: list[dict[str, Any]] = []
+    for it in items or ():
+        if isinstance(it, Mapping) and str(it.get("type") or "").lower() in ("image", "video"):
+            out.extend(_extract_media_attachments(it, turn_index))
+    return out
 
 
 def load_care_threads(channel: str, db_path: Path, *, since: datetime, now: datetime) -> list[dict[str, Any]]:
@@ -222,45 +556,69 @@ def load_care_threads(channel: str, db_path: Path, *, since: datetime, now: date
     try:
         tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         by_cust: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        media_by_cust: dict[str, list[dict[str, Any]]] = defaultdict(list)
         esc_custs: set[str] = set()
         if "care_escalations" in tables:
             for er in conn.execute("SELECT DISTINCT customer_id FROM care_escalations").fetchall():
                 esc_custs.add(str(er["customer_id"] or ""))
         if "care_queue" in tables:
-            for r in conn.execute(
-                "SELECT customer_id, text, received_at FROM care_queue WHERE received_at >= ? ORDER BY received_at ASC LIMIT 200",
-                (_iso_utc(since),),
-            ).fetchall():
+            q_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(care_queue)").fetchall()}
+            q_sql = "SELECT customer_id, text, received_at" + (", media" if "media" in q_cols else "") + \
+                    " FROM care_queue WHERE received_at >= ? ORDER BY received_at ASC LIMIT 200"
+            for r in conn.execute(q_sql, (_iso_utc(since),)).fetchall():
+                cid_s = str(r["customer_id"])
                 txt = redact_pii(r["text"])
                 if txt:
-                    by_cust[str(r["customer_id"])].append({"role": "customer", "text": txt, "ts": str(r["received_at"] or "")})
+                    by_cust[cid_s].append({"role": "customer", "text": txt, "ts": str(r["received_at"] or "")})
+                if "media" in q_cols and r["media"]:
+                    media_by_cust[cid_s].extend(_extract_media_attachments(r["media"], max(0, len(by_cust[cid_s]) - 1)))
         if "care_outbox" in tables:
             for r in conn.execute(
                 "SELECT recipient_id, payload_json, sent_at, created_at FROM care_outbox "
                 "WHERE created_at >= ? ORDER BY created_at ASC LIMIT 200",
                 (_iso_utc(since),),
             ).fetchall():
+                cid_s = str(r["recipient_id"])
                 txt = redact_pii(_extract_outbox_text(r["payload_json"]))
                 if txt:
-                    by_cust[str(r["recipient_id"])].append({
+                    by_cust[cid_s].append({
                         "role": "lunar",
                         "text": txt,
                         "ts": str(r["sent_at"] or r["created_at"] or ""),
                     })
+                media_by_cust[cid_s].extend(
+                    _extract_outbox_media(r["payload_json"], max(0, len(by_cust[cid_s]) - 1))
+                )
         for cust_id, msgs in by_cust.items():
             msgs.sort(key=lambda m: str(m.get("ts") or ""))
             last_ts = _parse_ts(msgs[-1]["ts"]) or now
+            escalated = cust_id in esc_custs
             silent_after_bot = msgs[-1]["role"] == "lunar" and (now - last_ts).total_seconds() >= 4 * 3600
+            c_score, c_tier, c_reason = compute_confidence(
+                {},
+                escalated=escalated,
+                silent_after_bot=silent_after_bot,
+                turn_count=len(msgs),
+                is_clean_closing=len(msgs) >= 2 and not escalated and not silent_after_bot,
+            )
+            window, ctx_sum, tgt_idx, media_att = _enrich_turns_window(msgs, extra_media=media_by_cust.get(cust_id))
             out.append({
+                "item_kind": "message",
                 "channel": channel,
                 "thread_id": f"cust-{cust_id[:12]}",
                 "stage": "",
-                "escalated": cust_id in esc_custs,
-                "low_confidence": False,
+                "escalated": escalated,
+                "low_confidence": c_tier == "low",
+                "confidence_score": c_score,
+                "confidence_tier": c_tier,
+                "confidence_reason": c_reason,
                 "silent_after_bot": silent_after_bot,
                 "has_first_message": len(msgs) <= 2,
                 "updated_at": _iso_utc(last_ts),
-                "messages": msgs[-10:],
+                "messages": window,
+                "context_summary": ctx_sum,
+                "target_turn_indices": tgt_idx,
+                "media_attachments": media_att,
                 "turn_count": len(msgs),
             })
     except sqlite3.Error:
@@ -268,6 +626,193 @@ def load_care_threads(channel: str, db_path: Path, *, since: datetime, now: date
     finally:
         conn.close()
     return out
+
+
+def load_comment_ledger_replies(
+    channel: str,
+    db_path: Path,
+    *,
+    since: datetime,
+    now: datetime,
+) -> list[dict[str, Any]]:
+    """Load recent 24h bot comment replies from a `desktop_ops` `actions` SQLite ledger (read-only)."""
+    import hashlib
+
+    if not db_path.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    try:
+        conn = _open_ro(db_path)
+    except (sqlite3.Error, OSError):
+        return []
+    try:
+        tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "actions" not in tables:
+            return []
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(actions)").fetchall()}
+        if not {"kind", "status", "text"} <= cols:
+            return []
+        ts_col = "updated_at" if "updated_at" in cols else ("created_at" if "created_at" in cols else ("ts" if "ts" in cols else ""))
+        if not ts_col:
+            return []
+        sel = [c for c in ("subject", "author", "context", "comment_text", "post_title", "text", "confidence_score", "confidence_reason", ts_col) if c in cols]
+        ph_ok = ",".join("?" for _ in COMMENT_OK_STATUSES)
+        rows = conn.execute(
+            f"SELECT {', '.join(sel)} FROM actions "
+            f"WHERE kind = 'reply' AND status IN ({ph_ok}) AND {ts_col} >= ? "
+            f"ORDER BY {ts_col} DESC LIMIT 120",
+            (*COMMENT_OK_STATUSES, _iso_utc(since)),
+        ).fetchall()
+        for r in rows:
+            rd = dict(r)
+            viewer_raw = str(rd.get("comment_text") or rd.get("context") or "").strip()
+            reply_raw = str(rd.get("text") or "").strip()
+            if not viewer_raw or not reply_raw:
+                continue
+            ts_dt = _parse_ts(rd.get(ts_col)) or now
+            ts_iso = _iso_utc(ts_dt)
+            viewer_txt = redact_pii(viewer_raw)
+            reply_txt = redact_pii(reply_raw)
+            post_title = redact_pii(rd.get("post_title") or (rd.get("context") if rd.get("comment_text") else "") or "")[:120]
+            author = redact_pii(rd.get("author") or "")[:60]
+            subj = str(rd.get("subject") or "").strip()
+            if not subj:
+                subj = hashlib.sha1(f"{viewer_txt}|{reply_txt}|{ts_iso}".encode("utf-8")).hexdigest()[:12]
+            c_score, c_tier, c_reason = compute_confidence(
+                rd,
+                escalated=False,
+                silent_after_bot=False,
+                turn_count=2,
+                is_clean_closing=True,
+            )
+            out.append({
+                "item_kind": "comment",
+                "channel": channel,
+                "thread_id": f"cmt-{subj}",
+                "dedupe_key": f"comment:{channel}:{subj}",
+                "slot": "comment_public",
+                "post_title": post_title,
+                "author": author,
+                "comment_text": viewer_txt,
+                "reply_text": reply_txt,
+                "confidence_score": c_score,
+                "confidence_tier": c_tier,
+                "confidence_reason": c_reason,
+                "low_confidence": c_tier == "low",
+                "escalated": False,
+                "silent_after_bot": False,
+                "updated_at": ts_iso,
+                "messages": [
+                    {"role": "customer", "text": viewer_txt, "ts": ts_iso},
+                    {"role": "lunar", "text": reply_txt, "ts": ts_iso},
+                ],
+                "context_summary": post_title,
+                "target_turn_indices": [1],
+                "media_attachments": [],
+                "turn_count": 2,
+            })
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+    return out
+
+
+def load_comment_jsonl_replies(
+    jsonl_path: Path,
+    *,
+    default_channel: str = "@unknown",
+    since: datetime,
+    now: datetime,
+) -> list[dict[str, Any]]:
+    """Load recent 24h public comment replies from an external JSONL log (e.g., YT/FB)."""
+    import hashlib
+
+    if not jsonl_path.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    try:
+        lines = jsonl_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    for raw_line in lines:
+        if not raw_line.strip():
+            continue
+        try:
+            rec = json.loads(raw_line)
+        except ValueError:
+            continue
+        if not isinstance(rec, Mapping):
+            continue
+        viewer_raw = str(rec.get("comment_text") or "").strip()
+        reply_raw = str(rec.get("reply_text") or "").strip()
+        ts_dt = _parse_ts(rec.get("ts"))
+        if not viewer_raw or not reply_raw or ts_dt is None or ts_dt < since:
+            continue
+        ch = _norm_channel(str(rec.get("channel") or default_channel))
+        ts_iso = _iso_utc(ts_dt)
+        viewer_txt = redact_pii(viewer_raw)
+        reply_txt = redact_pii(reply_raw)
+        post_title = redact_pii(rec.get("post_title") or "")[:120]
+        author = redact_pii(rec.get("author") or "")[:60]
+        cid = str(rec.get("comment_id") or "").strip()
+        if not cid:
+            cid = hashlib.sha1(f"{viewer_txt}|{reply_txt}|{ts_iso}".encode("utf-8")).hexdigest()[:12]
+        c_score, c_tier, c_reason = compute_confidence(
+            rec,
+            escalated=False,
+            silent_after_bot=False,
+            turn_count=2,
+            is_clean_closing=True,
+        )
+        out.append({
+            "item_kind": "comment",
+            "channel": ch,
+            "thread_id": f"cmt-{cid}",
+            "dedupe_key": f"comment:{ch}:{cid}",
+            "slot": "comment_public",
+            "post_title": post_title,
+            "author": author,
+            "comment_text": viewer_txt,
+            "reply_text": reply_txt,
+            "confidence_score": c_score,
+            "confidence_tier": c_tier,
+            "confidence_reason": c_reason,
+            "low_confidence": c_tier == "low",
+            "escalated": False,
+            "silent_after_bot": False,
+            "updated_at": ts_iso,
+            "messages": [
+                {"role": "customer", "text": viewer_txt, "ts": ts_iso},
+                {"role": "lunar", "text": reply_txt, "ts": ts_iso},
+            ],
+            "context_summary": post_title,
+            "target_turn_indices": [1],
+            "media_attachments": _extract_media_attachments(rec.get("media_attachments"), 0),
+            "turn_count": 2,
+        })
+    return out
+
+
+def load_recent_comments(
+    *,
+    comment_sources: Sequence[Mapping[str, Any]] = DEFAULT_COMMENT_SOURCES,
+    now: datetime | None = None,
+    lookback_hours: int = 24,
+) -> list[dict[str, Any]]:
+    ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    since = ref_now - timedelta(hours=lookback_hours)
+    all_comments: list[dict[str, Any]] = []
+    for src in comment_sources:
+        ch = _norm_channel(str(src["channel"]))
+        db = Path(src["db"])
+        if src.get("kind") == "jsonl":
+            all_comments.extend(load_comment_jsonl_replies(db, default_channel=ch, since=since, now=ref_now))
+        else:
+            if not db.is_file() and src.get("fallback_db"):
+                db = Path(src["fallback_db"])
+            all_comments.extend(load_comment_ledger_replies(ch, db, since=since, now=ref_now))
+    return all_comments
 
 
 def load_recent_threads(
@@ -408,26 +953,161 @@ def _wrap_lines(draw, text: str, font, max_w: int) -> list[str]:
     return lines[:8]
 
 
+def sample_per_channel_items(
+    messages: Iterable[Mapping[str, Any]],
+    comments: Iterable[Mapping[str, Any]] = (),
+    *,
+    sampled_ids: set[str] | None = None,
+    slot_weights: Mapping[str, float] | None = None,
+    date_str: str = "",
+    max_uncertain: int = DEFAULT_MAX_UNCERTAIN,
+    max_total: int = GROUP_MAX_ITEMS,
+) -> list[dict[str, Any]]:
+    """Auto-scaling sampler: 1 message + 1 public comment per active channel + up to N uncertain items."""
+    seen = set(sampled_ids or ())
+    weights = {s: max(0.1, float((slot_weights or {}).get(s, 1.0))) for s in SLOTS}
+    dt_day = _parse_ts(f"{date_str}T00:00:00Z") if date_str else None
+    day_ord = dt_day.timetuple().tm_yday if dt_day else 0
+
+    msg_by_ch: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for raw in messages:
+        ch = _norm_channel(str(raw.get("channel") or "@unknown"))
+        key = str(raw.get("dedupe_key") or f"{ch}:{raw.get('thread_id')}")
+        if key in seen:
+            continue
+        item = dict(raw)
+        item["channel"] = ch
+        item["item_kind"] = "message"
+        item["messages"] = [{**m, "text": redact_pii(m.get("text"))} for m in (raw.get("messages") or ())]
+        if "confidence_score" not in item or "confidence_tier" not in item:
+            c_score, c_tier, c_reason = compute_confidence(
+                item,
+                escalated=bool(item.get("escalated")),
+                silent_after_bot=bool(item.get("silent_after_bot")),
+                turn_count=int(item.get("turn_count") or len(item["messages"])),
+            )
+            item["confidence_score"] = c_score
+            item["confidence_tier"] = c_tier
+            item["confidence_reason"] = c_reason
+        item["slot"] = classify_slot(item)
+        item["dedupe_key"] = key
+        msg_by_ch[ch].append(item)
+
+    cmt_by_ch: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for raw in comments:
+        ch = _norm_channel(str(raw.get("channel") or "@unknown"))
+        key = str(raw.get("dedupe_key") or f"comment:{ch}:{raw.get('thread_id')}")
+        if key in seen:
+            continue
+        item = dict(raw)
+        item["channel"] = ch
+        item["item_kind"] = "comment"
+        item["slot"] = "comment_public"
+        item["dedupe_key"] = key
+        item["comment_text"] = redact_pii(item.get("comment_text") or "")
+        item["reply_text"] = redact_pii(item.get("reply_text") or "")
+        item["messages"] = [{**m, "text": redact_pii(m.get("text"))} for m in (raw.get("messages") or ())]
+        if "confidence_score" not in item or "confidence_tier" not in item:
+            c_score, c_tier, c_reason = compute_confidence(item, turn_count=2, is_clean_closing=True)
+            item["confidence_score"] = c_score
+            item["confidence_tier"] = c_tier
+            item["confidence_reason"] = c_reason
+        cmt_by_ch[ch].append(item)
+
+    picked: list[dict[str, Any]] = []
+    used_keys: set[str] = set()
+    all_channels = sorted(set(msg_by_ch) | set(cmt_by_ch))
+
+    # Bucket 1 & 2: 1 Message + 1 Public Comment per active channel.
+    for ch_idx, ch in enumerate(all_channels):
+        if len(picked) >= max_total:
+            break
+        m_cands = msg_by_ch.get(ch, [])
+        if m_cands:
+            pref_slot = SLOTS[(day_ord + ch_idx) % len(SLOTS)]
+            m_cands.sort(
+                key=lambda t: (
+                    0 if t["slot"] == pref_slot else 1,
+                    -weights[t["slot"]],
+                    -_ts_sort_key(t.get("updated_at")),
+                )
+            )
+            chosen_m = m_cands[0]
+            picked.append(chosen_m)
+            used_keys.add(chosen_m["dedupe_key"])
+        if len(picked) >= max_total:
+            break
+        c_cands = cmt_by_ch.get(ch, [])
+        if c_cands:
+            c_cands.sort(key=lambda t: -_ts_sort_key(t.get("updated_at")))
+            chosen_c = c_cands[0]
+            picked.append(chosen_c)
+            used_keys.add(chosen_c["dedupe_key"])
+
+    # Bucket 3: up to `max_uncertain` low-confidence / escalated / silent cases across channels.
+    if max_uncertain > 0 and len(picked) < max_total:
+        uncertain_pool = [
+            dict(t, item_kind="uncertain")
+            for pool in (*msg_by_ch.values(), *cmt_by_ch.values())
+            for t in pool
+            if t["dedupe_key"] not in used_keys
+            and (
+                str(t.get("confidence_tier") or "") == "low"
+                or int(t.get("confidence_score") or 100) < 60
+                or bool(t.get("escalated"))
+                or bool(t.get("silent_after_bot"))
+            )
+        ]
+        uncertain_pool.sort(
+            key=lambda t: (
+                int(t.get("confidence_score") or 50),
+                -_ts_sort_key(t.get("updated_at")),
+            )
+        )
+        for item in uncertain_pool[: min(max_uncertain, max_total - len(picked))]:
+            picked.append(item)
+            used_keys.add(item["dedupe_key"])
+
+    return picked
+
+
 def render_chat_card_png(case: Mapping[str, Any], out_path: Path) -> Path:
-    """Render a 1080x1350 mobile Dark Chat PNG card (customer left, LuNar right)."""
+    """Render a 1080x1350 pluggable Dark Chat PNG card (customer left, LuNar right)."""
     from PIL import Image, ImageDraw
 
     img = Image.new("RGB", (CARD_WIDTH, CARD_HEIGHT), (14, 17, 22))
     draw = ImageDraw.Draw(img)
 
-    # Header bar
-    draw.rectangle([0, 0, CARD_WIDTH, 136], fill=(23, 28, 36))
-    font_title = _load_font(38)
-    font_sub = _load_font(24)
+    # Header bar (clean pluggable layout; final visual theme awaits CMO mockup choice).
+    draw.rectangle([0, 0, CARD_WIDTH, 152], fill=(23, 28, 36))
+    font_badge = _load_font(22)
+    font_title = _load_font(36)
+    font_sub = _load_font(23)
     font_msg = _load_font(30)
+
+    is_uncertain = str(case.get("item_kind") or "") == "uncertain"
+    badge_txt = "UNCERTAIN / LOW-CONF" if is_uncertain else "1:1 CHAT / DM"
+    badge_bg = (146, 76, 18) if is_uncertain else (21, 96, 72)
+    draw.rounded_rectangle([48, 22, 360 if is_uncertain else 270, 58], radius=12, fill=badge_bg)
+    draw.text((64, 27), badge_txt, fill=(242, 248, 245), font=font_badge)
+
+    c_score = case.get("confidence_score")
+    c_tier = str(case.get("confidence_tier") or "").upper()
+    if c_score is not None:
+        pill_bg = (146, 52, 42) if c_tier == "LOW" else ((128, 98, 24) if c_tier == "MEDIUM" else (24, 92, 68))
+        draw.rounded_rectangle([CARD_WIDTH - 250, 22, CARD_WIDTH - 48, 58], radius=12, fill=pill_bg)
+        draw.text((CARD_WIDTH - 230, 27), f"{c_tier} {int(c_score)}%", fill=(248, 250, 252), font=font_badge)
 
     channel = str(case.get("channel") or "unknown")
     slot = str(case.get("slot") or "")
     ts_label = str(case.get("updated_at") or "")[:16].replace("T", " ")
-    draw.text((48, 28), f"{channel}  ·  {slot}", fill=(240, 244, 248), font=font_title)
-    draw.text((48, 84), f"LuNar Daily Audit  ·  {ts_label} UTC", fill=(154, 167, 184), font=font_sub)
+    draw.text((48, 68), f"{channel}  ·  {slot}", fill=(240, 244, 248), font=font_title)
+    sub_line = f"LuNar Daily Audit  ·  {ts_label} UTC"
+    if case.get("context_summary"):
+        sub_line += f"  ·  {str(case['context_summary'])[:42]}"
+    draw.text((48, 114), sub_line, fill=(154, 167, 184), font=font_sub)
 
-    y = 172
+    y = 180
     max_bubble_w = 760
     pad_x, pad_y = 26, 18
     for msg in (case.get("messages") or ())[:8]:
@@ -464,6 +1144,75 @@ def render_chat_card_png(case: Mapping[str, Any], out_path: Path) -> Path:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     img.save(out_path, format="PNG")
     return out_path
+
+
+def render_comment_card_png(case: Mapping[str, Any], out_path: Path) -> Path:
+    """Render a 1080x1350 pluggable Dark PUBLIC COMMENT PNG card (viewer left, bot reply right)."""
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (CARD_WIDTH, CARD_HEIGHT), (14, 17, 22))
+    draw = ImageDraw.Draw(img)
+
+    draw.rectangle([0, 0, CARD_WIDTH, 168], fill=(23, 28, 36))
+    font_badge = _load_font(22)
+    font_title = _load_font(36)
+    font_sub = _load_font(23)
+    font_msg = _load_font(32)
+
+    draw.rounded_rectangle([48, 22, 310, 58], radius=12, fill=(36, 99, 178))
+    draw.text((66, 27), "PUBLIC COMMENT", fill=(238, 246, 255), font=font_badge)
+
+    c_score = case.get("confidence_score")
+    c_tier = str(case.get("confidence_tier") or "").upper()
+    if c_score is not None:
+        pill_bg = (146, 52, 42) if c_tier == "LOW" else ((128, 98, 24) if c_tier == "MEDIUM" else (24, 92, 68))
+        draw.rounded_rectangle([CARD_WIDTH - 250, 22, CARD_WIDTH - 48, 58], radius=12, fill=pill_bg)
+        draw.text((CARD_WIDTH - 230, 27), f"{c_tier} {int(c_score)}%", fill=(248, 250, 252), font=font_badge)
+
+    channel = str(case.get("channel") or "unknown")
+    ts_label = str(case.get("updated_at") or "")[:16].replace("T", " ")
+    post_ctx = redact_pii(case.get("post_title") or case.get("context_summary") or "")[:72]
+    draw.text((48, 68), f"{channel}  ·  {ts_label} UTC", fill=(240, 244, 248), font=font_title)
+    if post_ctx:
+        draw.text((48, 118), f"Post: {post_ctx}", fill=(162, 178, 198), font=font_sub)
+
+    y = 220
+    max_bubble_w = 820
+    pad_x, pad_y = 28, 22
+    viewer_txt = redact_pii(case.get("comment_text") or (case.get("messages") or [{}])[0].get("text") or "")
+    author = redact_pii(case.get("author") or "")
+    viewer_label = f"ผู้ชมคอมเมนต์ ({author})" if author else "ผู้ชมคอมเมนต์"
+    reply_txt = redact_pii(case.get("reply_text") or ((case.get("messages") or [{}, {}])[1].get("text") if len(case.get("messages") or ()) > 1 else ""))
+
+    for role, label, text, bg, fg in (
+        ("viewer", viewer_label, viewer_txt, (38, 46, 60), (236, 241, 247)),
+        ("bot", "บอทตอบคอมเมนต์", reply_txt, (24, 70, 118), (234, 244, 255)),
+    ):
+        lines = _wrap_lines(draw, text, font_msg, max_bubble_w - pad_x * 2)
+        line_h = 44
+        text_w = max((draw.textbbox((0, 0), ln, font=font_msg)[2] for ln in lines), default=220)
+        bw = min(max_bubble_w, max(240, text_w + pad_x * 2))
+        bh = len(lines) * line_h + pad_y * 2
+        x0 = (CARD_WIDTH - 48 - bw) if role == "bot" else 48
+        draw.text((x0, y), label, fill=(142, 158, 178), font=font_sub)
+        y += 36
+        draw.rounded_rectangle([x0, y, x0 + bw, y + bh], radius=24, fill=bg)
+        ty = y + pad_y
+        for ln in lines:
+            draw.text((x0 + pad_x, ty), ln, fill=fg, font=font_msg)
+            ty += line_h
+        y += bh + 54
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out_path, format="PNG")
+    return out_path
+
+
+def render_case_card_png(case: Mapping[str, Any], out_path: Path) -> Path:
+    """Pluggable card renderer adapter dispatching comment vs chat/uncertain items."""
+    if str(case.get("item_kind") or "") == "comment":
+        return render_comment_card_png(case, out_path)
+    return render_chat_card_png(case, out_path)
 
 
 def _default_wake_role(role: str, subject: str, body: str, *, kind: str) -> bool:
@@ -526,16 +1275,97 @@ def raise_audit_card(
     return {"ok": True, "card_id": resp.get("id") or resp.get("card_id"), "response": resp}
 
 
+def build_audit_group_items(
+    cases: Sequence[Mapping[str, Any]],
+    png_paths: Sequence[Path],
+    *,
+    date_str: str,
+) -> list[dict[str, Any]]:
+    """Build 1-item-per-case `QG-...` batch items (up to GROUP_MAX_ITEMS=20) with per-item media."""
+    items: list[dict[str, Any]] = []
+    for case, png in zip(cases[:GROUP_MAX_ITEMS], png_paths[:GROUP_MAX_ITEMS]):
+        ch = str(case.get("channel") or "@unknown")
+        kind = str(case.get("item_kind") or "message")
+        c_score = case.get("confidence_score")
+        c_tier = str(case.get("confidence_tier") or "medium")
+        c_reason = str(case.get("confidence_reason") or "")
+        kind_label = {"message": "Message", "comment": "Comment", "uncertain": "Uncertain"}.get(kind, kind)
+        conf_suffix = f" · {c_tier.upper()} {c_score}%" if c_score is not None else ""
+        items.append({
+            "question": f"{ch} [{kind_label}] Audit {date_str}{conf_suffix}"[:140],
+            "why": (f"Daily 08:35 TH audit (#162 v2) · {kind_label} · {c_reason}" if c_reason else f"Daily 08:35 TH audit (#162 v2) · {kind_label}")[:240],
+            "options": ["ผ่านดี", "ต้องปรับ"],
+            "recommended": 1,
+            "template": "review",
+            "fields": {
+                "title": f"{ch} {kind_label} ({date_str})"[:100],
+                "duration": "1 item",
+                "checks": [kind, f"conf={c_tier}" + (f":{c_score}" if c_score is not None else "")],
+            },
+            "media": [{"path": str(png), "caption": f"{ch} ({kind})"}],
+            "delivery": "quiet",
+        })
+    return items
+
+
+def raise_audit_group_card(
+    cases: Sequence[Mapping[str, Any]],
+    png_paths: Sequence[Path],
+    *,
+    date_str: str,
+    dry_run: bool = False,
+    runner: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Raise ONE `--quiet` `QG-...` multi-card batch (up to 20 items, 1 PNG per item)."""
+    import tempfile
+
+    batch_items = build_audit_group_items(cases, png_paths, date_str=date_str)
+    if dry_run:
+        return {
+            "dry_run": True,
+            "group_id": f"DRY-QG-{date_str}",
+            "questions": [{"id": f"DRY-Q-{date_str}-{i + 1:02d}"} for i in range(len(batch_items))],
+            "items": batch_items,
+            "cmd": [sys.executable, str(ROOT / "tools" / "ask_run.py"), "ask", "--batch", "<tmp.json>", "--quiet", "--json"],
+        }
+    run_fn = runner or subprocess.run
+    with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8", delete=True) as tf:
+        json.dump(batch_items, tf, ensure_ascii=False)
+        tf.flush()
+        cmd = [
+            sys.executable,
+            str(ROOT / "tools" / "ask_run.py"),
+            "ask",
+            "--batch", tf.name,
+            "--quiet",
+            "--json",
+        ]
+        cp = run_fn(cmd, capture_output=True, text=True, timeout=120, check=False)
+    if getattr(cp, "returncode", 1) != 0:
+        return {"ok": False, "group_id": None, "card_id": None, "questions": [], "error": str(getattr(cp, "stderr", "") or "")[:200]}
+    try:
+        resp = json.loads(str(getattr(cp, "stdout", "") or "{}"))
+    except ValueError:
+        resp = {}
+    gid = resp.get("group_id") or resp.get("id")
+    qs = resp.get("questions") if isinstance(resp.get("questions"), list) else []
+    return {"ok": True, "group_id": gid, "card_id": gid, "questions": qs, "response": resp}
+
+
 def run_daily(
     *,
     date_str: str | None = None,
     threads: Iterable[Mapping[str, Any]] | None = None,
-    sources: Sequence[Mapping[str, Any]] = DEFAULT_SOURCES,
+    comments: Iterable[Mapping[str, Any]] | None = None,
+    sources: Sequence[Mapping[str, Any]] | None = None,
+    comment_sources: Sequence[Mapping[str, Any]] | None = None,
     out_dir: Path | None = None,
     sampled_path: Path = DEFAULT_SAMPLED_IDS,
     weights_path: Path = DEFAULT_SLOT_WEIGHTS,
     cards_dir: Path = DEFAULT_CARDS_DIR,
-    max_cases: int = 5,
+    max_cases: int | None = None,
+    max_uncertain: int = DEFAULT_MAX_UNCERTAIN,
+    sampling_mode: str | None = None,
     dry_run: bool = False,
     no_raise: bool = False,
     now: datetime | None = None,
@@ -549,8 +1379,44 @@ def run_daily(
     if not isinstance(weights, dict):
         weights = {}
 
-    pool = list(threads) if threads is not None else load_recent_threads(sources=sources, now=ref_now)
-    picked = sample_threads(pool, sampled_ids=sampled_ids, slot_weights=weights, max_cases=max_cases)
+    if sampling_mode is None:
+        # Preserve legacy 4-slot stratified mode for callers passing sources=[single_db], max_cases=4 without comments.
+        if sources is not None and comment_sources is None and comments is None and max_cases is not None:
+            eff_mode = "stratified"
+        else:
+            eff_mode = "per_channel"
+    else:
+        eff_mode = sampling_mode
+
+    if sources is None and comment_sources is None and (threads is None or comments is None):
+        auto_msg_srcs, auto_cmt_srcs = discover_audit_sources()
+        eff_msg_srcs = auto_msg_srcs
+        eff_cmt_srcs = auto_cmt_srcs
+    else:
+        eff_msg_srcs = list(sources) if sources is not None else list(DEFAULT_SOURCES)
+        eff_cmt_srcs = list(comment_sources) if comment_sources is not None else []
+
+    msg_pool = list(threads) if threads is not None else load_recent_threads(sources=eff_msg_srcs, now=ref_now)
+    if eff_mode == "per_channel":
+        cmt_pool = list(comments) if comments is not None else (
+            load_recent_comments(comment_sources=eff_cmt_srcs, now=ref_now) if eff_cmt_srcs else []
+        )
+        picked = sample_per_channel_items(
+            msg_pool,
+            cmt_pool,
+            sampled_ids=sampled_ids,
+            slot_weights=weights,
+            date_str=eff_date,
+            max_uncertain=max_uncertain,
+            max_total=min(GROUP_MAX_ITEMS, int(max_cases)) if max_cases is not None else GROUP_MAX_ITEMS,
+        )
+    else:
+        picked = sample_threads(
+            msg_pool,
+            sampled_ids=sampled_ids,
+            slot_weights=weights,
+            max_cases=int(max_cases) if max_cases is not None else 5,
+        )
     if not picked:
         return {"status": "no_new_chats", "date": eff_date, "count": 0, "pngs": [], "card": None}
 
@@ -559,35 +1425,81 @@ def run_daily(
     manifest_cases: list[dict[str, Any]] = []
     for idx, case in enumerate(picked, start=1):
         ch_slug = re.sub(r"[^a-z0-9]+", "_", str(case.get("channel") or "ch").lower()).strip("_")
-        png = day_dir / f"case-{idx}-{ch_slug}.png"
+        item_kind = str(case.get("item_kind") or "message")
+        prefix = item_kind if eff_mode == "per_channel" else "case"
+        png = day_dir / f"{prefix}-{idx}-{ch_slug}.png"
         if not dry_run:
-            render_chat_card_png(case, png)
+            render_case_card_png(case, png)
         png_paths.append(png)
         manifest_cases.append({
             "index": idx,
+            "item_kind": item_kind,
             "channel": case.get("channel"),
             "thread_id": case.get("thread_id"),
             "slot": case.get("slot"),
             "dedupe_key": case.get("dedupe_key"),
             "updated_at": case.get("updated_at"),
+            "confidence_score": case.get("confidence_score"),
+            "confidence_tier": case.get("confidence_tier"),
+            "confidence_reason": case.get("confidence_reason"),
+            "context_summary": case.get("context_summary", ""),
+            "target_turn_indices": case.get("target_turn_indices", []),
+            "media_attachments": case.get("media_attachments", []),
+            "post_title": case.get("post_title", ""),
+            "author": case.get("author", ""),
+            "comment_text": case.get("comment_text", ""),
+            "reply_text": case.get("reply_text", ""),
             "png_path": str(png),
             "messages": case.get("messages"),
         })
 
     card_res: dict[str, Any] | None = None
     if not no_raise:
-        raiser = card_raiser or raise_audit_card
+        default_raiser = raise_audit_group_card if eff_mode == "per_channel" else raise_audit_card
+        raiser = card_raiser or default_raiser
         card_res = raiser(manifest_cases, png_paths, date_str=eff_date, dry_run=dry_run)
 
     if not dry_run:
         new_ids = sorted(sampled_ids | {c["dedupe_key"] for c in manifest_cases if c.get("dedupe_key")})
         _write_json_atomic(sampled_path, new_ids)
-        card_id = (card_res or {}).get("card_id")
-        if card_id:
-            _write_json_atomic(cards_dir / f"{card_id}.json", {"card_id": card_id, "date": eff_date, "cases": manifest_cases})
+        if card_res:
+            gid = card_res.get("group_id")
+            qs = card_res.get("questions") if isinstance(card_res.get("questions"), list) else []
+            if gid and qs:
+                q_ids: list[str] = []
+                for case_meta, q_obj in zip(manifest_cases, qs):
+                    qid = str((q_obj or {}).get("id") or "").strip()
+                    if not qid:
+                        continue
+                    q_ids.append(qid)
+                    _write_json_atomic(cards_dir / f"{qid}.json", {
+                        "card_id": qid,
+                        "group_id": gid,
+                        "date": eff_date,
+                        "channel": case_meta["channel"],
+                        "item_kind": case_meta["item_kind"],
+                        "confidence_score": case_meta.get("confidence_score"),
+                        "confidence_tier": case_meta.get("confidence_tier"),
+                        "confidence_reason": case_meta.get("confidence_reason"),
+                        "context_summary": case_meta.get("context_summary"),
+                        "target_turn_indices": case_meta.get("target_turn_indices"),
+                        "media_attachments": case_meta.get("media_attachments"),
+                        "cases": [case_meta],
+                    })
+                _write_json_atomic(cards_dir / f"{gid}.json", {
+                    "group_id": gid,
+                    "card_id": gid,
+                    "date": eff_date,
+                    "question_ids": q_ids,
+                    "cases": manifest_cases,
+                })
+            elif card_res.get("card_id"):
+                card_id = str(card_res["card_id"])
+                _write_json_atomic(cards_dir / f"{card_id}.json", {"card_id": card_id, "date": eff_date, "cases": manifest_cases})
 
     return {
         "status": "ok",
+        "mode": eff_mode,
         "date": eff_date,
         "count": len(manifest_cases),
         "pngs": [str(p) for p in png_paths],
@@ -596,42 +1508,132 @@ def run_daily(
     }
 
 
+def _meta_confidence(meta: Mapping[str, Any]) -> tuple[int | None, str | None, str]:
+    raw_score = meta.get("confidence_score")
+    raw_tier = meta.get("confidence_tier")
+    raw_reason = str(meta.get("confidence_reason") or "")
+    cases = list(meta.get("cases") or ())
+    if raw_score is None and cases and isinstance(cases[0], Mapping):
+        raw_score = cases[0].get("confidence_score")
+        raw_tier = raw_tier or cases[0].get("confidence_tier")
+        raw_reason = raw_reason or str(cases[0].get("confidence_reason") or "")
+    if raw_score is not None and not isinstance(raw_score, bool):
+        try:
+            score = max(0, min(100, int(round(float(raw_score)))))
+            return score, str(raw_tier or confidence_tier_of(score)).lower(), raw_reason
+        except (TypeError, ValueError):
+            pass
+    if raw_tier:
+        t = str(raw_tier).lower()
+        return None, t, raw_reason
+    return None, None, raw_reason
+
+
 def _route_star_feedback(
     stars: int,
     comment: str,
     meta: Mapping[str, Any],
     *,
     gold_bank_path: Path,
+    boost_bank_path: Path = DEFAULT_CONFIDENCE_BOOST_JSONL,
     weights_path: Path,
     sender_fn: Callable[[str, str, str, str], bool] | None = None,
 ) -> str:
     send = sender_fn or (lambda role, subj, body, kind: _default_wake_role(role, subj, body, kind=kind))
     card_id = str(meta.get("card_id") or "")
     cases = list(meta.get("cases") or ())
+    item_kind = str(meta.get("item_kind") or (cases[0].get("item_kind") if cases else "") or "message")
     channels = sorted({str(c.get("channel") or "unknown") for c in cases}) or ["unknown"]
     slots = sorted({str(c.get("slot") or "") for c in cases if c.get("slot")})
     note_clean = redact_pii(comment)
+    conf_score, conf_tier, conf_reason = _meta_confidence(meta)
 
-    if stars == 5:
+    def _append_gold() -> None:
         for c in cases:
             _append_jsonl(gold_bank_path, {
                 "recorded_at": _iso_utc(datetime.now(timezone.utc)),
                 "card_id": card_id,
                 "channel": c.get("channel"),
+                "item_kind": c.get("item_kind") or item_kind,
                 "slot": c.get("slot"),
-                "stars": 5,
+                "confidence_score": conf_score,
+                "confidence_tier": conf_tier,
+                "stars": stars,
                 "messages": [
                     {"role": m.get("role"), "text": redact_pii(m.get("text"))}
                     for m in (c.get("messages") or ())
                 ],
                 "voice_note": note_clean,
             })
+
+    # 2x2 Confidence x Star Calibration Matrix (#162 v2)
+    is_low = (conf_tier == "low") or (conf_score is not None and conf_score < 60)
+    is_high = (conf_tier == "high") or (conf_score is not None and conf_score >= 80)
+
+    if is_low and stars in (4, 5):
+        for c in cases:
+            _append_jsonl(boost_bank_path, {
+                "recorded_at": _iso_utc(datetime.now(timezone.utc)),
+                "card_id": card_id,
+                "channel": c.get("channel"),
+                "item_kind": c.get("item_kind") or item_kind,
+                "slot": c.get("slot"),
+                "confidence_score": conf_score,
+                "confidence_tier": "low",
+                "confidence_reason": conf_reason or c.get("confidence_reason") or "",
+                "stars": stars,
+                "messages": [
+                    {"role": m.get("role"), "text": redact_pii(m.get("text"))}
+                    for m in (c.get("messages") or ())
+                ],
+                "voice_note": note_clean,
+            })
+        if stars == 5:
+            _append_gold()
+        return "confidence_boost"
+
+    if is_low and stars in (1, 2, 3):
+        _bump_slot_weights(weights_path, slots, delta=0.25)
+        subj = f"LuNar audit [{item_kind}] {stars}/5 low-conf ({','.join(channels)}): coach & calibrate"
+        body = (
+            f"Card {card_id} ({item_kind}) rated {stars}/5 with low confidence ({conf_score}, {conf_reason}).\n"
+            f"Channels: {', '.join(channels)} ({', '.join(slots)})\n"
+            f"CEO note: {note_clean or '(none)'}"
+        )
+        send("coo", subj, body, "report")
+        return "coach_and_calibrate"
+
+    if is_high and stars in (1, 2):
+        _bump_slot_weights(weights_path, slots, delta=0.75)
+        subj = f"[OVERCONFIDENT CRITICAL] LuNar audit [{item_kind}] {stars}/5 ({','.join(channels)})"
+        body = (
+            f"P0 Overconfident Critical: card {card_id} ({item_kind}) had high confidence "
+            f"({conf_score}, {conf_reason}) but received {stars}/5.\n"
+            "Required: root-cause fix in SKILL.md or Code Gate AND run tools/lunar_replay_ab.py before shipping.\n"
+            f"CEO note: {note_clean or '(none)'}"
+        )
+        send("coo", subj, body, "blocker")
+        send("cto", subj, body, "blocker")
+        return "overconfident_critical"
+
+    if stars == 5:
+        _append_gold()
         return "gold_voice_bank"
+
+    if stars == 4 and conf_tier is not None:
+        if note_clean:
+            subj = f"LuNar audit [{item_kind}] 4/5 ({','.join(channels)}): healthy baseline note"
+            body = (
+                f"Card {card_id} ({item_kind}) rated 4/5 across {', '.join(channels)} ({', '.join(slots)}).\n"
+                f"CEO note: {note_clean}"
+            )
+            send("coo", subj, body, "report")
+        return "healthy_baseline"
 
     if stars in (3, 4):
         subj = f"LuNar audit {stars}/5 ({','.join(channels)}): soft voice distillation"
         body = (
-            f"Card {card_id} rated {stars}/5 across {', '.join(channels)} ({', '.join(slots)}).\n"
+            f"Card {card_id} [{item_kind}] rated {stars}/5 across {', '.join(channels)} ({', '.join(slots)}).\n"
             f"Distill into flexible voice principles in COS_Standard_LunarChatClosing (do NOT hardcode verbatim).\n"
             f"CEO voice note: {note_clean or '(none)'}"
         )
@@ -640,11 +1642,11 @@ def _route_star_feedback(
             _bump_slot_weights(weights_path, slots, delta=0.25)
         return "soft_voice_distillation"
 
-    # 1-2 stars: immediate blocker wake to coo + cto + replay gate requirement.
+    # Medium/unscored 1-2 stars: immediate blocker wake to coo + cto + replay gate requirement.
     _bump_slot_weights(weights_path, slots, delta=0.5)
     subj = f"URGENT LuNar audit {stars}/5 ({','.join(channels)}): root-cause fix + replay gate"
     body = (
-        f"Card {card_id} rated {stars}/5 across {', '.join(channels)} ({', '.join(slots)}).\n"
+        f"Card {card_id} [{item_kind}] rated {stars}/5 across {', '.join(channels)} ({', '.join(slots)}).\n"
         "Required: root-cause fix in SKILL.md or Code Gate AND run tools/lunar_replay_ab.py before shipping.\n"
         f"CEO note: {note_clean or '(none)'}"
     )
@@ -671,6 +1673,7 @@ def ingest_review(
     cards_dir: Path = DEFAULT_CARDS_DIR,
     reviews_path: Path = DEFAULT_REVIEWS_JSONL,
     gold_bank_path: Path = DEFAULT_GOLD_BANK_JSONL,
+    boost_bank_path: Path = DEFAULT_CONFIDENCE_BOOST_JSONL,
     weights_path: Path = DEFAULT_SLOT_WEIGHTS,
     sender_fn: Callable[[str, str, str, str], bool] | None = None,
     now: datetime | None = None,
@@ -698,17 +1701,24 @@ def ingest_review(
         comment,
         meta,
         gold_bank_path=gold_bank_path,
+        boost_bank_path=boost_bank_path,
         weights_path=weights_path,
         sender_fn=sender_fn,
     )
     ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    channels = sorted({str(c.get("channel") or "unknown") for c in (meta.get("cases") or ())}) or ["unknown"]
-    row = {
+    cases = list(meta.get("cases") or ())
+    item_kind = str(meta.get("item_kind") or (cases[0].get("item_kind") if cases else "") or "message")
+    conf_score, conf_tier, _conf_reason = _meta_confidence(meta)
+    channels = sorted({str(c.get("channel") or "unknown") for c in cases}) or ["unknown"]
+    row: dict[str, Any] = {
         "recorded_at": _iso_utc(ref_now),
         "card_id": card_id,
+        "item_kind": item_kind,
         "stars": stars,
+        "confidence_score": conf_score,
+        "confidence_tier": conf_tier,
         "channels": channels,
-        "slots": sorted({str(c.get("slot") or "") for c in (meta.get("cases") or ()) if c.get("slot")}),
+        "slots": sorted({str(c.get("slot") or "") for c in cases if c.get("slot")}),
         "voice_note": redact_pii(comment),
         "action": action,
     }
@@ -722,6 +1732,7 @@ def process_ratings(
     cards_dir: Path = DEFAULT_CARDS_DIR,
     reviews_path: Path = DEFAULT_REVIEWS_JSONL,
     gold_bank_path: Path = DEFAULT_GOLD_BANK_JSONL,
+    boost_bank_path: Path = DEFAULT_CONFIDENCE_BOOST_JSONL,
     weights_path: Path = DEFAULT_SLOT_WEIGHTS,
     sender_fn: Callable[[str, str, str, str], bool] | None = None,
 ) -> dict[str, Any]:
@@ -747,6 +1758,7 @@ def process_ratings(
             cards_dir=cards_dir,
             reviews_path=reviews_path,
             gold_bank_path=gold_bank_path,
+            boost_bank_path=boost_bank_path,
             weights_path=weights_path,
             sender_fn=sender_fn,
         )
@@ -757,6 +1769,18 @@ def process_ratings(
     return {"status": "ok", "processed": processed, "skipped": skipped}
 
 
+def _summarize_scores(vals: list[int]) -> dict[str, Any]:
+    if not vals:
+        return {"count": 0, "avg_stars": None, "low_star_pct": None, "meets_target": False}
+    avg = round(sum(vals) / len(vals), 2)
+    return {
+        "count": len(vals),
+        "avg_stars": avg,
+        "low_star_pct": round(sum(1 for v in vals if v <= 2) / len(vals) * 100.0, 2),
+        "meets_target": avg >= 4.2,
+    }
+
+
 def weekly_summary(
     *,
     reviews_path: Path = DEFAULT_REVIEWS_JSONL,
@@ -765,6 +1789,9 @@ def weekly_summary(
     ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     cutoff = ref_now - timedelta(days=7)
     by_ch: dict[str, list[int]] = defaultdict(list)
+    by_kind: dict[str, list[int]] = defaultdict(list)
+    by_tier: dict[str, list[int]] = defaultdict(list)
+    matrix_counts: dict[str, int] = defaultdict(int)
     overall: list[int] = []
     if reviews_path.is_file():
         for line in reviews_path.read_text(encoding="utf-8").splitlines():
@@ -777,17 +1804,14 @@ def weekly_summary(
             if ts is None or ts < cutoff or not isinstance(stars, int):
                 continue
             overall.append(stars)
+            by_kind[str(row.get("item_kind") or "message")].append(stars)
+            if row.get("confidence_tier"):
+                by_tier[str(row["confidence_tier"])].append(stars)
+            if row.get("action"):
+                matrix_counts[str(row["action"])] += 1
             for ch in (row.get("channels") or ["unknown"]):
                 by_ch[str(ch)].append(stars)
-    per_channel = {
-        ch: {
-            "count": len(vals),
-            "avg_stars": round(sum(vals) / len(vals), 2),
-            "low_star_pct": round(sum(1 for v in vals if v <= 2) / len(vals) * 100.0, 2),
-            "meets_target": (sum(vals) / len(vals)) >= 4.2,
-        }
-        for ch, vals in sorted(by_ch.items())
-    }
+    per_channel = {ch: _summarize_scores(vals) for ch, vals in sorted(by_ch.items())}
     avg_all = round(sum(overall) / len(overall), 2) if overall else None
     low_all = round(sum(1 for v in overall if v <= 2) / len(overall) * 100.0, 2) if overall else None
     return {
@@ -798,6 +1822,9 @@ def weekly_summary(
         "low_star_pct": low_all,
         "target_avg_stars": 4.2,
         "channels": per_channel,
+        "by_item_kind": {k: _summarize_scores(v) for k, v in sorted(by_kind.items())},
+        "by_confidence_tier": {k: _summarize_scores(v) for k, v in sorted(by_tier.items())},
+        "matrix_counts": dict(sorted(matrix_counts.items())),
     }
 
 
@@ -808,9 +1835,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--json", action="store_true")
     sub = ap.add_subparsers(dest="verb")
 
-    p_run = sub.add_parser("run", help="sample 24h chats, render Dark Chat PNGs, raise 1 --quiet /run v2 card")
+    p_run = sub.add_parser("run", help="sample 24h chats + comments per channel, render PNGs, raise 1 --quiet QG-... batch")
     p_run.add_argument("--date", default=None)
-    p_run.add_argument("--max-cases", type=int, default=5)
+    p_run.add_argument("--max-cases", type=int, default=None)
+    p_run.add_argument("--max-uncertain", type=int, default=DEFAULT_MAX_UNCERTAIN)
+    p_run.add_argument("--mode", choices=("per_channel", "stratified"), default="per_channel")
     p_run.add_argument("--out-dir", type=Path, default=None)
     p_run.add_argument("--dry-run", action="store_true")
     p_run.add_argument("--no-raise", action="store_true")
@@ -834,7 +1863,15 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(weekly_summary(reviews_path=args.reviews_path), ensure_ascii=False, indent=2))
         return 0
     if args.verb == "run":
-        out = run_daily(date_str=args.date, max_cases=args.max_cases, out_dir=args.out_dir, dry_run=args.dry_run, no_raise=args.no_raise)
+        out = run_daily(
+            date_str=args.date,
+            max_cases=args.max_cases,
+            max_uncertain=args.max_uncertain,
+            sampling_mode=args.mode,
+            out_dir=args.out_dir,
+            dry_run=args.dry_run,
+            no_raise=args.no_raise,
+        )
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
     if args.verb == "ingest-review":
