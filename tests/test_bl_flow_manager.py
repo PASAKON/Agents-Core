@@ -679,3 +679,128 @@ def test_stage2_upload_failure_logs_sanitized_500_char_tail(
     logged_tail = fail_line.split("retry_in=300s): ", 1)[1]
     assert len(logged_tail) <= 500
     assert len(logged_tail) > 300
+
+
+def test_raise_stage3_copy_post_card_always_passes_explicit_options_with_or_without_cover(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(bfm, "QUEUE_DIR", tmp_path)
+    captured: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kw: Any) -> Any:
+        captured.append(cmd)
+        return SimpleNamespace(returncode=0, stdout="Q-20261230-1100-beef\n", stderr="")
+
+    monkeypatch.setattr(bfm.subprocess, "run", fake_run)
+    cover = tmp_path / "mypasakon_EP10_cover.jpg"
+    cover.write_bytes(b"jpg-bytes")
+
+    base_row = {
+        "account": "mypasakon",
+        "ep": "EP10",
+        "project": "MyPasakon",
+        "channel_label": "MyPasakon",
+        "title": "Test Title",
+        "description": "Body\n\n#mypasakon #fx #gold #trade",
+        "cover_file": cover.name,
+    }
+    bfm.raise_stage3_copy_post_card(base_row, "v_inbox~v2.1", "ลง 19:00 น.")
+    bfm.raise_stage3_copy_post_card({**base_row, "cover_file": "missing.jpg"}, "v_inbox~v2.2", "ลง 19:00 น.")
+
+    assert len(captured) == 2
+    cmd_with_cover, cmd_no_cover = captured
+    assert "--media" in cmd_with_cover and cmd_with_cover[cmd_with_cover.index("--media") + 1] == str(cover)
+    assert "--media" not in cmd_no_cover
+
+    for cmd in captured:
+        opts = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--option"]
+        assert opts == ["ยืนยันโพสต์ลง TikTok แล้ว", "ขอแก้ข้อความ/ปกใหม่"]
+        assert "--recommended" in cmd and cmd[cmd.index("--recommended") + 1] == "1"
+
+
+def test_reconcile_missing_copy_post_cards_backfills_idempotently_and_skips_completed(
+    isolated_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now_dt = datetime(2026, 12, 30, 12, 0, 0, tzinfo=BANGKOK_TZ)
+    monkeypatch.setattr(bfm.time, "time", lambda: now_dt.timestamp())
+    monkeypatch.setattr(bfm, "now_bkk", lambda: now_dt)
+    bfm._RECONCILE_BACKOFF.clear()
+
+    # Add template/fields_json columns to offline console.db for lookup checks
+    ccon = sqlite3.connect(str(isolated_env["console_db"]))
+    ccon.execute("ALTER TABLE run_questions ADD COLUMN template TEXT")
+    ccon.execute("ALTER TABLE run_questions ADD COLUMN fields_json TEXT")
+    # 1. Existing pending copy_post card for EP96 (must be linked & NOT duplicated!)
+    ccon.execute(
+        "INSERT INTO run_questions (id, status, template, fields_json) VALUES (?, 'pending', 'copy_post', ?)",
+        ("Q-20261230-1100-aaaa", json.dumps({"publish_id": "pid_ep96_existing"})),
+    )
+    # 2. Expired copy_post card for EP97 (must backfill ONCE!)
+    ccon.execute(
+        "INSERT INTO run_questions (id, status, template, fields_json) VALUES (?, 'expired', 'copy_post', ?)",
+        ("Q-20261229-1100-dead", json.dumps({"publish_id": "pid_ep97_expired"})),
+    )
+    ccon.commit()
+    ccon.close()
+
+    # EP95: active AWAITING_YTFB_ONLY draft in SEND_TO_USER_INBOX with NO card -> MUST backfill ONCE
+    _seed_episode(isolated_env["queue_dir"], ep="EP95", state="AWAITING_YTFB_ONLY", publish_id="pid_ep95_missing", stamped_date="2026-12-30")
+    # EP96: active draft with NO stage3_card_id in bl_queue.db, but pending card already exists in console.db -> LINK ONLY
+    _seed_episode(isolated_env["queue_dir"], ep="EP96", state="AWAITING_YTFB_ONLY", publish_id="pid_ep96_existing", stamped_date="2026-12-30")
+    # EP97: completed row in SEND_TO_USER_INBOX with expired card -> MUST backfill ONCE
+    _seed_episode(isolated_env["queue_dir"], ep="EP97", state="AWAITING_YTFB_ONLY", publish_id="pid_ep97_expired", stamped_date="2026-12-30")
+    # EP98: PUBLISH_COMPLETE in ledger -> MUST SKIP
+    _seed_episode(isolated_env["queue_dir"], ep="EP98", state="AWAITING_YTFB_ONLY", publish_id="pid_ep98_done", stamped_date="2026-12-30")
+
+    qcon = bfm.get_db()
+    qcon.execute("UPDATE bl_episodes SET stage3_card_id='Q-20261229-1100-dead' WHERE ep='EP97'")
+    for pid, ep, st in (
+        ("pid_ep95_missing", "EP95", "SEND_TO_USER_INBOX"),
+        ("pid_ep96_existing", "EP96", "SEND_TO_USER_INBOX"),
+        ("pid_ep97_expired", "EP97", "SEND_TO_USER_INBOX"),
+        ("pid_ep98_done", "EP98", "PUBLISH_COMPLETE"),
+    ):
+        qcon.execute(
+            "INSERT INTO tiktok_slot_ledger (account, publish_id, ep, uploaded_ts, status, checked_ts, copy_post_card_id) VALUES ('black_liquidity', ?, ?, ?, ?, ?, '')",
+            (pid, ep, int(now_dt.timestamp()), st, now_dt.timestamp()),
+        )
+    # Also add one completed-log row sitting in SEND_TO_USER_INBOX with no card (and cover unlinked)
+    qcon.execute(
+        "INSERT INTO tiktok_slot_ledger (account, publish_id, ep, uploaded_ts, status, checked_ts, copy_post_card_id) VALUES ('black_liquidity', 'pid_ep99_comp', 'EP99', ?, 'SEND_TO_USER_INBOX', ?, '')",
+        (int(now_dt.timestamp()), now_dt.timestamp()),
+    )
+    qcon.execute(
+        "INSERT INTO bl_completed_log (account, ep, publish_id, cleaned_at, slot_date_bkk, slot_time_bkk, published_ts, copy_post_card_id) VALUES ('black_liquidity', 'EP99', 'pid_ep99_comp', ?, '2026-12-30', '16:00', ?, '')",
+        (bfm.now_iso(), now_dt.timestamp()),
+    )
+    qcon.commit()
+
+    # Override fake_stage3 to allow empty cover_file on the completed-log backfill case
+    created_calls: list[dict[str, Any]] = []
+    def fake_reconcile_card(row: dict[str, Any], pub_id: str, timing_post: str) -> str:
+        cid = f"Q-20261230-1200-{len(created_calls) + 1:04x}"
+        created_calls.append({"ep": row["ep"], "publish_id": pub_id, "card_id": cid, "timing_post": timing_post})
+        return cid
+
+    monkeypatch.setattr(bfm, "raise_stage3_copy_post_card", fake_reconcile_card)
+
+    con_ro = sqlite3.connect(isolated_env["console_db"].as_uri() + "?mode=ro", uri=True)
+    con_ro.row_factory = sqlite3.Row
+    first = bfm.reconcile_missing_copy_post_cards(qcon, con_ro, now_f=now_dt.timestamp())
+    second = bfm.reconcile_missing_copy_post_cards(qcon, con_ro, now_f=now_dt.timestamp())
+    con_ro.close()
+
+    assert {c["ep"] for c in created_calls} == {"EP95", "EP97", "EP99"}
+    assert len(first) == 3
+    assert second == []
+
+    # Verify idempotent persistence across both tables
+    row96 = dict(qcon.execute("SELECT stage3_card_id FROM bl_episodes WHERE ep='EP96'").fetchone())
+    assert row96["stage3_card_id"] == "Q-20261230-1100-aaaa"
+    l95 = dict(qcon.execute("SELECT copy_post_card_id FROM tiktok_slot_ledger WHERE publish_id='pid_ep95_missing'").fetchone())
+    assert l95["copy_post_card_id"]
+    c99 = dict(qcon.execute("SELECT copy_post_card_id FROM bl_completed_log WHERE publish_id='pid_ep99_comp'").fetchone())
+    assert c99["copy_post_card_id"]
+    qcon.close()

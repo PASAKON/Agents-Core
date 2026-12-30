@@ -113,6 +113,9 @@ TIKTOK_RETRY_BASE_S = 300.0
 TIKTOK_RETRY_MAX_S = 1800.0
 TIKTOK_BLOCKER_THRESHOLD = 3
 TIKTOK_BLOCKER_ROLES = ('cmo', 'cto')
+COPY_POST_OPTIONS = ('ยืนยันโพสต์ลง TikTok แล้ว', 'ขอแก้ข้อความ/ปกใหม่')
+_RECONCILE_BACKOFF: dict[str, float] = {}
+_RECONCILE_BACKOFF_S = 300.0
 POSTING_GUARD_CONFIG = AGENTS_CORE / 'config' / 'tiktok-posting-guard.yaml'
 _HHMM_WINDOW_RE = re.compile(r'^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$')
 
@@ -585,6 +588,7 @@ def get_db() -> sqlite3.Connection:
         ('slot_date_bkk', "TEXT DEFAULT ''"),
         ('slot_time_bkk', "TEXT DEFAULT ''"),
         ('published_ts', 'REAL DEFAULT 0'),
+        ('copy_post_card_id', "TEXT DEFAULT ''"),
     ):
         if c_name not in comp_cols:
             con.execute(f'ALTER TABLE bl_completed_log ADD COLUMN {c_name} {c_spec}')
@@ -596,11 +600,25 @@ def get_db() -> sqlite3.Connection:
             ep TEXT DEFAULT '',
             uploaded_ts INTEGER NOT NULL,
             status TEXT NOT NULL DEFAULT 'SEND_TO_USER_INBOX',
-            checked_ts REAL DEFAULT 0
+            checked_ts REAL DEFAULT 0,
+            copy_post_card_id TEXT DEFAULT ''
         )
     ''')
+    ledger_cols = {r[1] for r in con.execute('PRAGMA table_info(tiktok_slot_ledger)').fetchall()}
+    if 'copy_post_card_id' not in ledger_cols:
+        con.execute("ALTER TABLE tiktok_slot_ledger ADD COLUMN copy_post_card_id TEXT DEFAULT ''")
     con.commit()
     return con
+
+
+def record_tiktok_slot_copy_card(qcon: sqlite3.Connection, publish_id: str, card_id: str) -> None:
+    if not publish_id or not card_id:
+        return
+    qcon.execute(
+        'UPDATE tiktok_slot_ledger SET copy_post_card_id = ? WHERE publish_id = ?',
+        (str(card_id).strip(), str(publish_id).strip()),
+    )
+    qcon.commit()
 
 
 def record_tiktok_slot(qcon: sqlite3.Connection, account: str, publish_id: str, ep: str = '') -> None:
@@ -1067,16 +1085,18 @@ def raise_stage3_copy_post_card(row: dict, pub_id: str, timing_post: str) -> str
     project = re.sub(r'[^A-Za-z0-9_-]+', '', row.get('project') or 'BlackLiquidity') or 'BlackLiquidity'
     ch_name = channel_display_name(row)
     ep_disp = format_ep_label(ep)
-    cpath = QUEUE_DIR / row['cover_file']
+    cover_name = str(row.get('cover_file') or '').strip()
+    cpath = (QUEUE_DIR / cover_name) if cover_name else None
     cmo_box = resolve_cmo_active_box() or (row.get('wake_box') or '').strip() or session_for_ep(account, ep)
     req_role = 'cmo' if cmo_box.startswith('cmo-') else 'project_head'
 
+    title_txt = str(row.get('title') or f'{ch_name} {ep_disp}').strip()
     fields: dict[str, str] = {
-        'title': str(row['title'])[:120],
+        'title': title_txt[:120],
         'channel': ch_name,
         'episode': ep_disp,
         'timing_post': timing_post,
-        'caption_text': build_stage3_caption_text(row),
+        'caption_text': build_stage3_caption_text(row) or f'{title_txt}\n{BRAND_HASHTAGS.get(account.lower(), "#mooniex")}',
     }
     if pub_id:
         fields['publish_id'] = pub_id
@@ -1098,13 +1118,16 @@ def raise_stage3_copy_post_card(row: dict, pub_id: str, timing_post: str) -> str
         '--does', 'บันทึกรูปปก + คัดลอกข้อความโพสต์ TikTok แล้วกดยืนยัน'[:70],
         '--impact', 'ยืนยันโพสต์แล้วปิดการ์ดแบบเงียบ ไม่ปลุก CMO'[:70],
         '--question', f'พร้อมโพสต์ [{ch_name}] {ep_disp} ({timing_post})'[:88],
-        '--why', str(row['title'])[:85],
+        '--why', title_txt[:85],
         '--expires-h', '168',
     ]
-    if cpath.is_file():
+    if cpath is not None and cpath.is_file():
         cmd.extend(['--media', str(cpath)])
-    else:
-        cmd.extend(['--option', 'ยืนยันโพสต์แล้ว', '--option', 'ยังไม่โพสต์ตอนนี้', '--recommended', '1'])
+    cmd.extend([
+        '--option', COPY_POST_OPTIONS[0],
+        '--option', COPY_POST_OPTIONS[1],
+        '--recommended', '1',
+    ])
 
     with _STAGE1_LOCK:
         proc = subprocess.run(cmd, cwd=str(AGENTS_CORE), env=env, text=True, capture_output=True)
@@ -1411,13 +1434,16 @@ def finalize_clean_if_all_done(qcon: sqlite3.Connection, row: dict, pub_id: str)
     slot_dt = datetime.fromtimestamp(pub_ts, tz=BANGKOK_TZ)
     s_date = str(row.get('slot_date_bkk') or slot_dt.date().isoformat())
     s_time = str(row.get('slot_time_bkk') or slot_dt.strftime('%H:%M'))
+    s3_cid = str(row.get('stage3_card_id') or '').strip()
     qcon.execute(
         '''
-        INSERT INTO bl_completed_log (account, ep, publish_id, cleaned_at, yt_url, fb_url, slot_date_bkk, slot_time_bkk, published_ts)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO bl_completed_log (account, ep, publish_id, cleaned_at, yt_url, fb_url, slot_date_bkk, slot_time_bkk, published_ts, copy_post_card_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''',
-        (account, ep, pub_id, now_iso(), str(row.get('yt_url') or ''), str(row.get('fb_url') or ''), s_date, s_time, pub_ts),
+        (account, ep, pub_id, now_iso(), str(row.get('yt_url') or ''), str(row.get('fb_url') or ''), s_date, s_time, pub_ts, s3_cid),
     )
+    if s3_cid:
+        qcon.execute('UPDATE tiktok_slot_ledger SET copy_post_card_id = ? WHERE publish_id = ?', (s3_cid, pub_id))
     qcon.execute('DELETE FROM bl_episodes WHERE account = ? AND ep = ?', (account, ep))
     qcon.commit()
     drain_ep_inbox(account, ep)
@@ -1487,6 +1513,7 @@ def complete_delivery_and_clean(qcon: sqlite3.Connection, row: dict, pub_id: str
             )
             qcon.commit()
             row['stage3_card_id'] = stage3_card_id
+        record_tiktok_slot_copy_card(qcon, pub_id, stage3_card_id)
         print(
             f'[poster] {account}/{ep}: TikTok upload OK ({pub_id}) -> Stage 3 copy_post {stage3_card_id} + Gmail + wake CMO (Telegram retired)',
             flush=True,
@@ -1958,6 +1985,172 @@ def execute_due_scheduled_episode(qcon: sqlite3.Connection, row: dict) -> None:
                 )
 
 
+def find_copy_post_card_for_publish_id(con_ro: sqlite3.Connection, publish_id: str) -> dict | None:
+    """Return newest pending/answered copy_post card matching publish_id, or None."""
+    pid = str(publish_id or '').strip()
+    if not pid:
+        return None
+    cols = {r[1] for r in con_ro.execute('PRAGMA table_info(run_questions)').fetchall()}
+    if not {'id', 'status', 'template', 'fields_json'}.issubset(cols):
+        return None
+    rows = con_ro.execute(
+        '''
+        SELECT id, status, fields_json FROM run_questions
+        WHERE template = 'copy_post' AND status IN ('pending', 'answered') AND fields_json LIKE ?
+        ORDER BY rowid DESC
+        ''',
+        (f'%{pid}%',),
+    ).fetchall()
+    for r in rows:
+        try:
+            fields = json.loads(r['fields_json'] or '{}')
+        except Exception:
+            continue
+        if str(fields.get('publish_id') or '').strip() == pid:
+            return {'id': r['id'], 'status': r['status']}
+    return None
+
+
+def _persist_reconciled_card_id(
+    qcon: sqlite3.Connection,
+    *,
+    account: str,
+    ep: str,
+    publish_id: str,
+    card_id: str,
+    source: str,
+) -> None:
+    record_tiktok_slot(qcon, account, publish_id, ep)
+    record_tiktok_slot_copy_card(qcon, publish_id, card_id)
+    if source == 'bl_episodes':
+        qcon.execute(
+            'UPDATE bl_episodes SET stage3_card_id=?, tiktok_notified=1, updated_at=? WHERE account=? AND ep=?',
+            (card_id, now_iso(), account, ep),
+        )
+    elif source == 'bl_completed_log':
+        qcon.execute(
+            'UPDATE bl_completed_log SET copy_post_card_id=? WHERE account=? AND ep=? AND publish_id=?',
+            (card_id, account, ep, publish_id),
+        )
+    qcon.commit()
+
+
+def reconcile_missing_copy_post_cards(
+    qcon: sqlite3.Connection,
+    con_ro: sqlite3.Connection,
+    *,
+    now_f: float | None = None,
+) -> list[str]:
+    """Ensure every SEND_TO_USER_INBOX draft in bl_episodes/bl_completed_log has one active or answered copy_post card."""
+    cur_ts = time.time() if now_f is None else now_f
+    created: list[str] = []
+    seen_pids: set[str] = set()
+
+    ledger_by_pid = {
+        str(r['publish_id']).strip(): dict(r)
+        for r in qcon.execute('SELECT * FROM tiktok_slot_ledger').fetchall()
+        if str(r['publish_id'] or '').strip()
+    }
+
+    candidates: list[tuple[str, str, str, str, dict, str]] = []
+    for r in qcon.execute(
+        "SELECT * FROM bl_episodes WHERE TRIM(COALESCE(publish_id, '')) != '' AND state IN ('DELIVERED_CLEANING', 'AWAITING_YTFB_ONLY')"
+    ).fetchall():
+        d = dict(r)
+        pid = str(d.get('publish_id') or '').strip()
+        if pid in seen_pids:
+            continue
+        seen_pids.add(pid)
+        candidates.append((
+            str(d.get('account') or 'black_liquidity').strip().lower(),
+            str(d.get('ep') or '').strip(),
+            pid,
+            'bl_episodes',
+            d,
+            str(d.get('stage3_card_id') or '').strip(),
+        ))
+
+    for r in qcon.execute(
+        '''
+        SELECT c.* FROM bl_completed_log c
+        JOIN tiktok_slot_ledger l ON l.publish_id = c.publish_id
+        WHERE l.status = 'SEND_TO_USER_INBOX' AND TRIM(COALESCE(c.publish_id, '')) != ''
+        '''
+    ).fetchall():
+        d = dict(r)
+        pid = str(d.get('publish_id') or '').strip()
+        if pid in seen_pids:
+            continue
+        seen_pids.add(pid)
+        candidates.append((
+            str(d.get('account') or 'black_liquidity').strip().lower(),
+            str(d.get('ep') or '').strip(),
+            pid,
+            'bl_completed_log',
+            d,
+            str(d.get('copy_post_card_id') or '').strip(),
+        ))
+
+    for account, ep, pid, source, row_data, row_cid in candidates:
+        ledger = ledger_by_pid.get(pid)
+        if ledger and str(ledger.get('status') or '') in ('PUBLISH_COMPLETE', 'FAILED'):
+            continue
+
+        ledger_cid = str(ledger.get('copy_post_card_id') or '').strip() if ledger else ''
+        keep_cid = ''
+        for cid in (row_cid, ledger_cid):
+            if not cid:
+                continue
+            q_card = fetch_question_row(con_ro, cid)
+            if q_card is None or q_card.get('status') in ('pending', 'answered'):
+                keep_cid = cid
+                break
+        if keep_cid:
+            if keep_cid != row_cid or keep_cid != ledger_cid:
+                _persist_reconciled_card_id(qcon, account=account, ep=ep, publish_id=pid, card_id=keep_cid, source=source)
+            continue
+
+        found = find_copy_post_card_for_publish_id(con_ro, pid)
+        if found:
+            _persist_reconciled_card_id(qcon, account=account, ep=ep, publish_id=pid, card_id=found['id'], source=source)
+            continue
+
+        if cur_ts < _RECONCILE_BACKOFF.get(pid, 0.0):
+            continue
+
+        if source == 'bl_episodes':
+            card_row = row_data
+        else:
+            ch_name = CHANNEL_LABELS.get(account, account)
+            ep_disp = format_ep_label(ep)
+            tag = BRAND_HASHTAGS.get(account, '#mooniex')
+            card_row = {
+                'account': account,
+                'ep': ep,
+                'project': ch_name.replace(' ', ''),
+                'channel_label': ch_name,
+                'cover_file': '',
+                'title': f'{ch_name} {ep_disp} รอโพสต์ TikTok Draft',
+                'description': f'Draft ID: {pid}\nกรุณาตรวจสอบแคปชันใน TikTok Draft ก่อนกดยืนยัน\n{tag}',
+                'scheduled_slot_ts': float(row_data.get('published_ts') or 0.0),
+                'approval_mode': '',
+            }
+        timing_post = format_timing_post_th(card_row, datetime.fromtimestamp(cur_ts, tz=BANGKOK_TZ))
+        try:
+            new_cid = raise_stage3_copy_post_card(card_row, pid, timing_post)
+        except Exception as exc:
+            _RECONCILE_BACKOFF[pid] = cur_ts + _RECONCILE_BACKOFF_S
+            print(f'[poster] reconcile {account}/{ep}: copy_post backfill failed ({pid}): {exc}', flush=True)
+            continue
+
+        _RECONCILE_BACKOFF.pop(pid, None)
+        _persist_reconciled_card_id(qcon, account=account, ep=ep, publish_id=pid, card_id=new_cid, source=source)
+        created.append(new_cid)
+        print(f'[poster] reconcile {account}/{ep}: backfilled copy_post {new_cid} for {pid}', flush=True)
+
+    return created
+
+
 def fetch_question_row(con_ro: sqlite3.Connection, qid: str) -> dict | None:
     if not qid:
         return None
@@ -2418,6 +2611,8 @@ def tick_once() -> None:
                     )
                     qcon.commit()
                     break
+
+        reconcile_missing_copy_post_cards(qcon, con_ro)
     finally:
         con_ro.close()
         qcon.close()
