@@ -771,9 +771,58 @@ def _default_run_sweep(target: str, *, live_send: bool) -> dict[str, Any]:
         resp["error"] = (
             "home_lock_held_retry_needed"
             if lock_held
-            else (err_txt[-600:] or out_txt[-600:] or f"subprocess_exit_{proc.returncode}")
+            else _summarize_subprocess_error(parsed, out_txt, err_txt, proc.returncode)
         )
     return resp
+
+
+_ERR_HANDLE_RE = re.compile(r"@[\w.]+")
+_ERR_THAI_RE = re.compile(r"[\u0e00-\u0e7f]+")
+
+
+def _scrub_error_text(value: Any, limit: int = 240) -> str:
+    txt = " ".join(str(value or "").split())
+    txt = _ERR_HANDLE_RE.sub("@<redacted>", txt)
+    txt = _ERR_THAI_RE.sub("<text>", txt)
+    return txt[:limit]
+
+
+def _summarize_subprocess_error(parsed: Any, out_txt: str, err_txt: str, returncode: int) -> str:
+    """Build a concise, error-preserving diagnostic without raw customer text or trailing not_due rows."""
+    if isinstance(parsed, dict):
+        parts: list[str] = []
+        top_err = str(parsed.get("error") or "").strip()
+        if top_err:
+            parts.append(_scrub_error_text(top_err, 280))
+        stopped = str(parsed.get("stopped_reason") or "").strip()
+        if stopped:
+            parts.append(f"stopped_reason={_scrub_error_text(stopped, 80)}")
+        checked = parsed.get("checked")
+        if isinstance(checked, list):
+            reasons: list[str] = []
+            seen: set[str] = set()
+            for item in checked:
+                if not isinstance(item, dict):
+                    continue
+                reason = str(item.get("reason") or "").strip()
+                if not reason or reason.startswith("not_due"):
+                    continue
+                clean = _scrub_error_text(reason, 80)
+                if clean and clean not in seen:
+                    seen.add(clean)
+                    reasons.append(clean)
+                    if len(reasons) >= 5:
+                        break
+            if reasons:
+                parts.append("checked_reasons=" + ",".join(reasons))
+        if parts:
+            parts.append(f"exit_code={returncode}")
+            return " ".join(parts)[:600]
+    if err_txt:
+        return _scrub_error_text(err_txt[-600:], 600)
+    if out_txt:
+        return _scrub_error_text(out_txt[:300], 300)
+    return f"subprocess_exit_{returncode}"
 
 
 class LunarGatewayService:

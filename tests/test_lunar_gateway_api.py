@@ -901,6 +901,49 @@ def test_default_run_sweep_releases_home_lock_on_timeout_and_flags_lock_held_for
     assert body_disp["lock_held"] is True
 
 
+def test_followup_error_summary_preserves_page_error_and_scrubs_text(
+    monkeypatch: Any,
+) -> None:
+    import json as _json
+    from tools import lunar_gateway_api
+
+    monkeypatch.setattr(lunar_gateway_api, "_release_contabo_9282_owner", lambda _owner: None)
+    payload = {
+        "mode": "live",
+        "stopped_reason": "page_error",
+        "checked": [
+            {"user_handle": "@secret_user", "action": "skipped", "reason": "page_error:TimeoutError"},
+            *[
+                {
+                    "user_handle": f"@wait_{i}",
+                    "action": "skipped",
+                    "reason": f"not_due_yet:27.{i:02d}h<47h",
+                    "stage": "wait_followup_window",
+                    "text": "ข้อความลูกค้าที่ไม่ควรหลุด",
+                }
+                for i in range(12)
+            ],
+        ],
+    }
+
+    class _PageErrProc:
+        returncode = 1
+        stdout = _json.dumps(payload, ensure_ascii=False)
+        stderr = ""
+
+    monkeypatch.setattr(lunar_gateway_api.subprocess, "run", lambda cmd, **kw: _PageErrProc())
+    res = lunar_gateway_api._default_run_sweep("bl_tiktok_dm_followup", live_send=False)
+    assert res["ok"] is False
+    assert res["lock_held"] is False
+    assert "stopped_reason=page_error" in res["error"]
+    assert "page_error:TimeoutError" in res["error"]
+    assert "exit_code=1" in res["error"]
+    assert "not_due_yet" not in res["error"]
+    assert "@secret_user" not in res["error"]
+    assert "@wait_" not in res["error"]
+    assert "ข้อความลูกค้า" not in res["error"]
+
+
 
 def test_main_starts_and_logs_box_name(tmp_path, monkeypatch, capsys):
     """main() must reach serve_forever: a renamed argparse dest once crashed it on the log line."""
