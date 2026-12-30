@@ -189,6 +189,7 @@ DEFAULT_TIMEOUT_S = 300         # DESIGN §4: 300 s run timeout
 POLL_INTERVAL_S = 5.0           # brief: wait polls every 5 s
 MIN_INTERVAL_S = 1.0            # floor for --interval (tests lower it)
 HTTP_TIMEOUT_S = 20.0
+SCRIPT_CREATE_TIMEOUT_S = 150.0  # a --script card: the hub runs git fetch + ls-remote (twice each at worst) first
 MAX_POLL_FAILURES = 12          # consecutive transient errors `wait` rides out (~1 min)
 TAIL_LINES = 40
 USER_AGENT = "mooniex-ask-run/1"
@@ -2546,7 +2547,14 @@ def prepare_ask(args: argparse.Namespace, script_args: list[str], env: dict | No
 
 def submit(payload: dict, path: str = ASKS_PATH) -> dict:
     """POST the ask; the hub's answer plus the phone URL of the card."""
-    resp = _unwrap(_call("POST", path, body=payload))
+    timeout = SCRIPT_CREATE_TIMEOUT_S if payload.get("script") else HTTP_TIMEOUT_S
+    try:
+        resp = _unwrap(_call("POST", path, body=payload, timeout=timeout))
+    except HubError as e:
+        if e.transient and e.status is None:      # no answer: the hub may still have made the card
+            raise HubError(f"{e}\nThe card may exist all the same. Look before you raise it again: "
+                           "tools/ask_run.py list --status pending", code=e.code, transient=True) from None
+        raise
     ask_id = resp.get("id")
     if not isinstance(ask_id, str) or not ask_id:
         raise HubError(f"hub accepted the ask but returned no id: {json.dumps(resp)[:200]}")

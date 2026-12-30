@@ -27,6 +27,7 @@ import json
 import os
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -998,3 +999,37 @@ def test_review_lunar_audit_validation_and_batch_file_max():
     # Oversized (> 12288 UTF-8 bytes) rejected
     with pytest.raises(ask_run.Refused, match="invalid_template_field: lunar_audit"):
         ask_run.validate_card_template("review", {**base, "lunar_audit": {"blob": "ก" * 4200}})
+
+
+# ------------------------------------------------------------- a slow hub (31 Dec 2026)
+def _slow_post(hub, monkeypatch, seconds: float) -> None:
+    """The hub makes the card, but answers only after `seconds`: git fetch on a loaded box."""
+    real = FakeHub.answer
+
+    def answer(self, method, path):
+        if method == "POST" and path == "/api/run/asks":
+            time.sleep(seconds)
+        return real(self, method, path)
+    monkeypatch.setattr(FakeHub, "answer", answer)
+    hub.on("POST", "/api/run/asks", (201, {"id": "RUN-20261231-0200-abcd", "status": "pending"}))
+
+
+def test_a_script_card_waits_longer_than_the_ordinary_timeout(hub, monkeypatch, capsys):
+    monkeypatch.setattr(ask_run, "HTTP_TIMEOUT_S", 0.2)
+    _slow_post(hub, monkeypatch, 0.8)
+    assert ask_run.main(_create()) == 0
+    assert "RUN-20261231-0200-abcd" in capsys.readouterr().out
+
+
+def test_no_answer_to_a_create_says_the_card_may_exist(hub, monkeypatch, capsys):
+    monkeypatch.setattr(ask_run, "SCRIPT_CREATE_TIMEOUT_S", 0.2)
+    _slow_post(hub, monkeypatch, 0.8)
+    assert ask_run.main(_create()) == 3
+    err = capsys.readouterr().err
+    assert "The card may exist all the same" in err and "list --status pending" in err
+
+
+def test_a_refused_create_does_not_say_the_card_may_exist(hub, capsys):
+    hub.on("POST", "/api/run/asks", (400, {"error": "invalid_spend"}))
+    assert ask_run.main(_create()) == 3
+    assert "may exist" not in capsys.readouterr().err
