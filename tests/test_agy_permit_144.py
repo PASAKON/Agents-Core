@@ -120,7 +120,7 @@ def test_agy_permit_refuses_g2_queue_bad_role_subcommand_or_clip(role: str, cmd:
 
 def test_agy_permit_allows_coo_g2_queue_from_sompong_cwd() -> None:
     cmd = (
-        "bash /opt/MoonieXHQ/Agents/Core/scripts/hub/org-python.sh "
+        f"bash {agy_permit.ROOT}/scripts/hub/org-python.sh "
         "tools/g2_queue.py add --url https://vt.tiktok.com/ZSthyQtGS/ --name tiktok-ZSthyQtGS --by coo"
     )
-    assert agy_permit.refusal("run_command", {"CommandLine": cmd}, "/opt/MoonieXHQ/Projects/MoonieX/SomPong", "coo") is None
+    assert agy_permit.refusal("run_command", {"CommandLine": cmd}, str(agy_permit.SOMPONG), "coo") is None
