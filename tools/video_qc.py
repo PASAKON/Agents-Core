@@ -957,12 +957,12 @@ def scan_video_non_fullbleed_bars(
     with tempfile.TemporaryDirectory(prefix="vqc_fb_") as tmpd:
         out_pat = str(Path(tmpd) / "f_%05d.jpg")
         cmd = [
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
             "-i", str(video_path),
             "-vf", f"fps={sample_fps}",
             out_pat,
         ]
-        subprocess.run(cmd, check=True, timeout=180)
+        subprocess.run(cmd, check=True, timeout=180, stdin=subprocess.DEVNULL)
         frames = sorted(Path(tmpd).glob("f_*.jpg"))
         flagged_samples: list[tuple[float, str]] = []
         for idx, fp in enumerate(frames):
@@ -1255,6 +1255,351 @@ def check_presenter_wardrobe_rotation_gate(
             expected="verified raw 4K master MD5 + rotated wardrobe preset",
             actual=f"preset_id={pid}, prev={prev_pid or 'none'}, md5_ok=True",
             method="wardrobe_manifest_gate",
+            owner="cmo",
+        ))
+    return findings
+
+
+def _extract_pcm_16k_mono(media_path: Path, start_s: float = 0.0, duration_s: float = 5.5) -> list[float]:
+    """Decode a slice of audio to normalized 16kHz mono floats (stdlib wave + ffmpeg, stdin=DEVNULL)."""
+    import struct
+    import tempfile
+    import wave
+
+    with tempfile.TemporaryDirectory(prefix="vqc_pcm_") as tmpd:
+        wav_p = Path(tmpd) / "slice.wav"
+        cmd = [
+            "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+            "-ss", f"{max(0.0, float(start_s)):.3f}",
+            "-t", f"{max(0.2, float(duration_s)):.3f}",
+            "-i", str(media_path),
+            "-ac", "1", "-ar", "16000", "-sample_fmt", "s16",
+            str(wav_p),
+        ]
+        subprocess.run(cmd, check=True, timeout=60, stdin=subprocess.DEVNULL)
+        with wave.open(str(wav_p), "rb") as w:
+            raw = w.readframes(w.getnframes())
+    n = len(raw) // 2
+    if n <= 0:
+        return []
+    vals = struct.unpack(f"<{n}h", raw)
+    peak = max(1, max(abs(v) for v in vals))
+    return [v / peak for v in vals]
+
+
+def _extract_face_patch_gray(media_path: Path, ts_s: float, crop_frac: tuple[float, float, float, float] = (0.26, 0.28, 0.74, 0.62)) -> list[float]:
+    """Extract a single decoded frame at exact timestamp ts_s and return normalized grayscale face patch vector."""
+    import tempfile
+    from PIL import Image
+
+    with tempfile.TemporaryDirectory(prefix="vqc_fp_") as tmpd:
+        jpg_p = Path(tmpd) / "frame.jpg"
+        cmd = [
+            "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+            "-ss", f"{max(0.0, float(ts_s)):.3f}",
+            "-i", str(media_path),
+            "-frames:v", "1", "-q:v", "2",
+            str(jpg_p),
+        ]
+        subprocess.run(cmd, check=True, timeout=60, stdin=subprocess.DEVNULL)
+        if not jpg_p.is_file():
+            return []
+        with Image.open(jpg_p) as im:
+            g = im.convert("L")
+            w, h = g.size
+            x0, y0, x1, y1 = crop_frac
+            patch = g.crop((int(w * x0), int(h * y0), int(w * x1), int(h * y1))).resize((64, 64), Image.BILINEAR)
+            pixels = list(patch.getdata())
+    if not pixels:
+        return []
+    mean = sum(pixels) / len(pixels)
+    centered = [p - mean for p in pixels]
+    norm = math.sqrt(sum(c * c for c in centered)) or 1.0
+    return [c / norm for c in centered]
+
+
+def _dot_corr(a: list[float], b: list[float]) -> float:
+    n = min(len(a), len(b))
+    if n <= 0:
+        return 0.0
+    return float(sum(a[i] * b[i] for i in range(n)))
+
+
+def verify_lipsync_temporal_sync(
+    raw_lipsync_path: Path,
+    final_video_path: Path,
+    *,
+    slot_start_s: float = 0.0,
+    slot_end_s: float | None = None,
+    max_audio_lag_ms: float = 45.0,
+    min_audio_corr: float = 0.70,
+    min_face_corr: float = 0.65,
+) -> dict[str, Any]:
+    """Deterministic raw-vs-final lipsync temporal sync verifier (CEO Q-20261230-0905-da51).
+
+    Catches 24fps->30fps 1:1 speed-up (+1.25x), modulo frame wrap-around, and audio-vs-video
+    phase drift by verifying BOTH audio cross-correlation and multi-timestamp face-patch alignment.
+    """
+    raw_p = Path(raw_lipsync_path)
+    fin_p = Path(final_video_path)
+    raw_info = vcc.ffprobe_media(raw_p)
+    fin_info = vcc.ffprobe_media(fin_p)
+    raw_dur = float(raw_info.get("duration_s") or 0.0)
+    eff_end = float(slot_end_s) if slot_end_s is not None else (float(slot_start_s) + raw_dur)
+    slot_dur = max(0.0, eff_end - float(slot_start_s))
+    check_dur = min(raw_dur, slot_dur) if (raw_dur > 0 and slot_dur > 0) else max(raw_dur, slot_dur)
+
+    # 1) Fast 2-stage audio cross-correlation: coarse 500Hz (+-350ms) then fine 2000Hz (+-15ms) -> <1s runtime
+    pcm_raw = _extract_pcm_16k_mono(raw_p, 0.0, min(check_dur, 4.5))
+    pcm_fin = _extract_pcm_16k_mono(fin_p, float(slot_start_s), min(check_dur, 4.5))
+    audio_lag_ms = 0.0
+    audio_corr = 0.0
+    n_coarse = min(len(pcm_raw) // 32, len(pcm_fin) // 32)
+    if n_coarse >= 60:
+        ac = pcm_raw[::32][:n_coarse]
+        bc = pcm_fin[::32][:n_coarse]
+        mac = sum(ac) / n_coarse
+        mbc = sum(bc) / n_coarse
+        a0c = [x - mac for x in ac]
+        b0c = [x - mbc for x in bc]
+        nac = math.sqrt(sum(x * x for x in a0c)) or 1.0
+        nbc = math.sqrt(sum(x * x for x in b0c)) or 1.0
+        max_c = min(175, n_coarse // 4)  # +-350ms @ 500Hz
+        best_c = 0
+        best_val = -2.0
+        for lag in range(-max_c, max_c + 1):
+            if lag >= 0:
+                s = sum(a0c[i] * b0c[i + lag] for i in range(n_coarse - lag))
+            else:
+                s = sum(a0c[i - lag] * b0c[i] for i in range(n_coarse + lag))
+            val = s / (nac * nbc)
+            if val > best_val:
+                best_val = val
+                best_c = lag
+        # Fine stage @ 2000Hz around best_c (+-15ms = +-30 samples)
+        af = pcm_raw[::8]
+        bf = pcm_fin[::8]
+        nf = min(len(af), len(bf))
+        af = af[:nf]
+        bf = bf[:nf]
+        maf = sum(af) / nf
+        mbf = sum(bf) / nf
+        a0f = [x - maf for x in af]
+        b0f = [x - mbf for x in bf]
+        naf = math.sqrt(sum(x * x for x in a0f)) or 1.0
+        nbf = math.sqrt(sum(x * x for x in b0f)) or 1.0
+        center_f = best_c * 4
+        lo = max(-(nf // 4), center_f - 30)
+        hi = min(nf // 4, center_f + 30)
+        best_f = center_f
+        best_fval = -2.0
+        for lag in range(lo, hi + 1, 2):
+            if lag >= 0:
+                s = sum(a0f[i] * b0f[i + lag] for i in range(nf - lag))
+            else:
+                s = sum(a0f[i - lag] * b0f[i] for i in range(nf + lag))
+            val = s / (naf * nbf)
+            if val > best_fval:
+                best_fval = val
+                best_f = lag
+        audio_lag_ms = (best_f / 2000.0) * 1000.0
+        audio_corr = best_fval
+
+    # 2) Visual face-patch temporal match at 5 timestamps vs 1.25x-sped/wrapped wrong timestamps
+    sample_ts = [t for t in (0.35, 1.25, 2.33, 3.50, 4.90) if t < max(0.5, check_dur - 0.15)]
+    if not sample_ts and check_dur > 0.3:
+        sample_ts = [round(check_dur * 0.5, 2)]
+    same_corrs: list[float] = []
+    drift_corrs: list[float] = []
+    per_ts: list[dict[str, float]] = []
+    for t in sample_ts:
+        fp_fin = _extract_face_patch_gray(fin_p, float(slot_start_s) + t)
+        fp_raw_same = _extract_face_patch_gray(raw_p, t)
+        t_wrong = ((t * 1.25) % max(0.5, raw_dur)) if raw_dur > 0.6 else max(0.0, t - 0.4)
+        if abs(t_wrong - t) < 0.25 and raw_dur > 1.0:
+            t_wrong = (t + 0.65) % max(0.5, raw_dur - 0.1)
+        fp_raw_wrong = _extract_face_patch_gray(raw_p, t_wrong)
+        c_same = _dot_corr(fp_fin, fp_raw_same)
+        c_wrong = _dot_corr(fp_fin, fp_raw_wrong)
+        same_corrs.append(c_same)
+        drift_corrs.append(c_wrong)
+        per_ts.append({"t_s": round(t, 2), "same_t_corr": round(c_same, 4), "shifted_corr": round(c_wrong, 4)})
+
+    mean_same = sum(same_corrs) / len(same_corrs) if same_corrs else 0.0
+    mean_wrong = sum(drift_corrs) / len(drift_corrs) if drift_corrs else 0.0
+    audio_ok = (abs(audio_lag_ms) <= float(max_audio_lag_ms)) and (audio_corr >= float(min_audio_corr))
+    face_ok = (mean_same >= float(min_face_corr)) and (mean_same >= mean_wrong + 0.03)
+    return {
+        "ok": bool(audio_ok and face_ok),
+        "raw_fps": raw_info.get("fps"),
+        "final_fps": fin_info.get("fps"),
+        "raw_duration_s": round(raw_dur, 3),
+        "slot_duration_s": round(slot_dur, 3),
+        "audio_lag_ms": round(audio_lag_ms, 1),
+        "audio_corr": round(audio_corr, 4),
+        "mean_face_same_t_corr": round(mean_same, 4),
+        "mean_face_shifted_corr": round(mean_wrong, 4),
+        "samples": per_ts,
+    }
+
+
+def check_lipsync_temporal_sync_gate(
+    *,
+    spec: dict[str, Any] | None,
+    timeline: dict[str, Any] | None,
+    format_cfg: dict[str, Any],
+    rule_meta: dict[str, Any],
+    version: str,
+    video_path: Path | None = None,
+    run_media_probes: bool = True,
+) -> list[dict[str, Any]]:
+    """CEO Q-20261230-0905-da51 Gate: Block 24fps->30fps 1:1 speed-up, modulo wrap-around, and A/V lipsync drift."""
+    findings: list[dict[str, Any]] = []
+    target_fps = float(
+        (timeline.get("fps") if isinstance(timeline, dict) and timeline.get("fps") else None)
+        or (spec.get("fps") if isinstance(spec, dict) and spec.get("fps") else None)
+        or (format_cfg.get("fps") if isinstance(format_cfg, dict) and format_cfg.get("fps") else 30.0)
+    )
+    max_fps_diff = float(rule_meta.get("max_fps_diff_without_resample", 0.20))
+    max_dur_drift = float(rule_meta.get("max_duration_drift_s", 0.20))
+    max_audio_lag_ms = float(rule_meta.get("max_audio_lag_ms", 45.0))
+    min_audio_corr = float(rule_meta.get("min_audio_corr", 0.70))
+    min_face_corr = float(rule_meta.get("min_face_corr", 0.65))
+
+    slots: list[tuple[str, dict[str, Any]]] = []
+    for src in (spec, timeline):
+        if not isinstance(src, dict):
+            continue
+        for idx, item in enumerate(src.get("lipsync_slots") or []):
+            if isinstance(item, dict):
+                slots.append((str(item.get("id") or f"lipsync_slot_{idx}"), item))
+        pres = src.get("presenter")
+        if isinstance(pres, dict) and isinstance(pres.get("hot_swap_slots"), dict):
+            for k, v in pres["hot_swap_slots"].items():
+                if isinstance(v, dict) and not v.get("used_source"):
+                    slots.append((f"presenter.{k}", v))
+
+    if not slots:
+        return []
+
+    checked = 0
+    for label, slot in slots:
+        checked += 1
+        start_s = float(slot.get("start_s", 0.0))
+        end_s = float(slot.get("end_s", start_s))
+        slot_dur = max(0.0, end_s - start_s)
+        tr = [start_s, end_s] if end_s > start_s else None
+
+        raw_fps = slot.get("raw_fps")
+        resampled = slot.get("resampled_to_timeline_fps")
+        if raw_fps is not None:
+            rf = float(raw_fps)
+            if abs(rf - target_fps) > max_fps_diff and resampled is not True:
+                findings.append(make_finding(
+                    result="BLOCK",
+                    rule_id="LIPSYNC_TEMPORAL_SYNC_GATE",
+                    version=version,
+                    scope="channel",
+                    shot_or_layer=label,
+                    time_range=tr,
+                    expected=f"lipsync clip resampled to timeline {target_fps:.1f}fps CFR (ffmpeg -vf fps={int(round(target_fps))})",
+                    actual=f"raw_fps={rf}, timeline_fps={target_fps}, resampled_to_timeline_fps={resampled!r}",
+                    method="lipsync_fps_resample_gate",
+                    owner="cmo",
+                    fix_action=f"Run ffmpeg -y -i raw.mp4 -vf fps={int(round(target_fps))} -an -c:v libx264 -crf 14 BEFORE RVM die-cut/compositing; never index 24fps frames 1:1 on a 30fps timeline.",
+                ))
+
+        if bool(rule_meta.get("forbid_modulo_wrap", True)) and slot.get("modulo_wrap") is True:
+            findings.append(make_finding(
+                result="BLOCK",
+                rule_id="LIPSYNC_TEMPORAL_SYNC_GATE",
+                version=version,
+                scope="channel",
+                shot_or_layer=label,
+                time_range=tr,
+                expected="monotonic frame indexing (0 modulo wrap-around)",
+                actual="modulo_wrap=True",
+                method="lipsync_modulo_wrap_gate",
+                owner="cmo",
+                fix_action="Remove frame_idx % len(frames) wrap-around; resample source video to timeline FPS first.",
+            ))
+
+        src_frames = slot.get("source_frames")
+        if src_frames is not None and slot_dur > 0.0 and resampled is not True:
+            needed_frames = int(math.floor(slot_dur * target_fps)) - 2
+            if int(src_frames) < needed_frames:
+                findings.append(make_finding(
+                    result="BLOCK",
+                    rule_id="LIPSYNC_TEMPORAL_SYNC_GATE",
+                    version=version,
+                    scope="channel",
+                    shot_or_layer=label,
+                    time_range=tr,
+                    expected=f">= {needed_frames} frames at {target_fps:.1f}fps for {slot_dur:.2f}s slot",
+                    actual=f"source_frames={int(src_frames)} (causes 1.25x speed-up or premature wrap)",
+                    method="lipsync_frame_count_gate",
+                    owner="cmo",
+                    fix_action=f"Resample raw lipsync clip to {int(round(target_fps))}fps CFR before compositing so frame count matches slot duration.",
+                ))
+
+        raw_dur = slot.get("raw_duration_s")
+        if raw_dur is not None and slot_dur > 0.0 and abs(float(raw_dur) - slot_dur) > max_dur_drift:
+            findings.append(make_finding(
+                result="BLOCK",
+                rule_id="LIPSYNC_TEMPORAL_SYNC_GATE",
+                version=version,
+                scope="channel",
+                shot_or_layer=label,
+                time_range=tr,
+                expected=f"|raw_duration_s - slot_duration_s| <= {max_dur_drift:.2f}s",
+                actual=f"raw_duration_s={float(raw_dur):.3f}s vs slot_duration_s={slot_dur:.3f}s",
+                method="lipsync_duration_gate",
+                owner="cmo",
+                fix_action="Align lipsync audio slice duration strictly to the rendered timeline slot.",
+            ))
+
+        raw_path_str = slot.get("raw_lipsync_path") or slot.get("raw_path")
+        if run_media_probes and video_path is not None and raw_path_str:
+            raw_p = Path(str(raw_path_str))
+            if raw_p.is_file() and Path(video_path).is_file():
+                res = verify_lipsync_temporal_sync(
+                    raw_p,
+                    Path(video_path),
+                    slot_start_s=start_s,
+                    slot_end_s=end_s if end_s > start_s else None,
+                    max_audio_lag_ms=max_audio_lag_ms,
+                    min_audio_corr=min_audio_corr,
+                    min_face_corr=min_face_corr,
+                )
+                if not res["ok"]:
+                    findings.append(make_finding(
+                        result="BLOCK",
+                        rule_id="LIPSYNC_TEMPORAL_SYNC_GATE",
+                        version=version,
+                        scope="channel",
+                        shot_or_layer=label,
+                        time_range=tr,
+                        expected=f"|audio_lag|<={max_audio_lag_ms:.0f}ms, audio_corr>={min_audio_corr:.2f}, face_same_t_corr>={min_face_corr:.2f} & > shifted_corr",
+                        actual=(
+                            f"audio_lag={res['audio_lag_ms']}ms, audio_corr={res['audio_corr']}, "
+                            f"face_same_t={res['mean_face_same_t_corr']}, face_shifted={res['mean_face_shifted_corr']}"
+                        ),
+                        method="lipsync_raw_vs_final_media_gate",
+                        owner="cmo",
+                        fix_action="Resample raw lipsync clip to 30fps CFR before RVM die-cut/compositing and re-verify raw-vs-final alignment.",
+                    ))
+
+    if checked > 0 and not findings:
+        findings.append(make_finding(
+            result="PASS",
+            rule_id="LIPSYNC_TEMPORAL_SYNC_GATE",
+            version=version,
+            scope="channel",
+            shot_or_layer="lipsync_slots",
+            time_range=None,
+            expected="30fps CFR resampled lipsync with zero wrap-around and verified A/V sync",
+            actual=f"verified {checked} lipsync slot(s) at {target_fps:.1f}fps",
+            method="lipsync_temporal_sync_gate",
             owner="cmo",
         ))
     return findings
@@ -2523,6 +2868,18 @@ def evaluate_qc(
             channel_cfg=ch_cfg,
             rule_meta=wr_meta,
             version=ver,
+        ))
+
+    ls_meta = rules.get("LIPSYNC_TEMPORAL_SYNC_GATE") or {}
+    if ls_meta.get("enabled", False):
+        findings.extend(check_lipsync_temporal_sync_gate(
+            spec=sp,
+            timeline=tl_data,
+            format_cfg=fmt_cfg,
+            rule_meta=ls_meta,
+            version=ver,
+            video_path=Path(video_path) if video_path else None,
+            run_media_probes=run_media_probes,
         ))
 
     # Extra pluggable detectors (always wrapped fail-closed)

@@ -401,7 +401,7 @@ def test_human_voice_120_hollow_timeline_glyphs_pronouns_links_and_rollback(tmp_
         channel="mypasakon", fmt="short_9x16", platform="tiktok",
         timeline_path=hollow, run_media_probes=False,
     )
-    assert r_hollow["rules_version"] == "1.3.0"
+    assert r_hollow["rules_version"] == "1.3.1"
     assert r_hollow["overall_status"] == "BLOCK"
     assert any(f["rule_id"].startswith("HUMAN_VOICE_TEXT_GATE@") and "hollow timeline" in f["actual"] for f in r_hollow["findings"])
 
