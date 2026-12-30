@@ -113,26 +113,108 @@ def _is_hard_backpay_or_qr(text: str) -> bool:
     return bool(BACKPAY_OR_MISSING_REBATE_RE.search(s) or _MOONIEX_HARD_FINANCE_RE.search(s))
 
 
+def _mpk_lead_magnet_pdf_url(
+    keyword: str = "ชีททอง1",
+    *,
+    lead_magnets_path: Path | None = None,
+    clip_keywords_path: Path | None = None,
+) -> str:
+    """Resolve MYPASAKON E-Book Drive URL from `config/lead-magnets.yaml`, falling back safely."""
+    try:
+        from tools import lead_magnet_bind as lmb
+
+        lm_path = lead_magnets_path if lead_magnets_path is not None else lmb.DEFAULT_CONFIG
+        binding = lmb.resolve_binding(
+            "mypasakon",
+            keyword,
+            lead_magnets_path=lm_path,
+            clip_keywords_path=clip_keywords_path,
+        )
+        if binding and binding.get("drive_file_id"):
+            return lmb.drive_pdf_url(binding)
+    except Exception:  # noqa: BLE001 -- bad/missing YAML keeps default URL live
+        pass
+    return MPK_SHEET_GOLD1_PDF_URL
+
+
+def _resolve_mpk_ebook_trigger(
+    latest_text: str,
+    *,
+    clip_keywords_path: Path | None = None,
+    lead_magnets_path: Path | None = None,
+) -> dict[str, str] | None:
+    """Match `ชีททอง1` or a CMO-confirmed whole `unique_clip_keywords` E-Book keyword on MYPASAKON."""
+    raw = str(latest_text or "").strip()
+    if not raw:
+        return None
+    if SHEET_GOLD_1_RE.search(raw):
+        return {
+            "keyword": "ชีททอง1",
+            "pdf_url": _mpk_lead_magnet_pdf_url(
+                "ชีททอง1",
+                lead_magnets_path=lead_magnets_path,
+                clip_keywords_path=clip_keywords_path,
+            ),
+            "clip_id": "sheet_gold_1",
+        }
+    try:
+        from lib import clip_keywords
+
+        hit = clip_keywords.match_unique_clip_keyword(
+            raw,
+            channel="mypasakon",
+            config_path=clip_keywords_path,
+            whole_only=True,
+        )
+        if hit and clip_keywords.is_confirmed_ebook_entry(hit):
+            target_kw = str(hit.get("lead_magnet_keyword") or hit["keyword"])
+            return {
+                "keyword": str(hit["keyword"]),
+                "pdf_url": _mpk_lead_magnet_pdf_url(
+                    target_kw,
+                    lead_magnets_path=lead_magnets_path,
+                    clip_keywords_path=clip_keywords_path,
+                ),
+                "clip_id": str(hit.get("clip_id") or hit["keyword"]),
+            }
+    except Exception:  # noqa: BLE001 -- bad/missing YAML falls back cleanly to SHEET_GOLD_1_RE
+        pass
+    return None
+
+
 def _is_sheet_gold1_thread(
     latest_text: str,
     prior_in_joined: str,
     last_out_texts: Sequence[str] = (),
     history_data: Mapping[str, Any] | None = None,
+    *,
+    clip_keywords_path: Path | None = None,
+    lead_magnets_path: Path | None = None,
 ) -> bool:
     if SHEET_GOLD_1_RE.search(str(latest_text or "")) or SHEET_GOLD_1_RE.search(str(prior_in_joined or "")):
         return True
-    if any(MPK_SHEET_GOLD1_PDF_URL in str(t or "") for t in (last_out_texts or ())):
+    if _resolve_mpk_ebook_trigger(latest_text, clip_keywords_path=clip_keywords_path, lead_magnets_path=lead_magnets_path):
+        return True
+    for line in str(prior_in_joined or "").splitlines():
+        if _resolve_mpk_ebook_trigger(line, clip_keywords_path=clip_keywords_path, lead_magnets_path=lead_magnets_path):
+            return True
+    pdf_urls = {
+        MPK_SHEET_GOLD1_PDF_URL,
+        _mpk_lead_magnet_pdf_url("ชีททอง1", lead_magnets_path=lead_magnets_path, clip_keywords_path=clip_keywords_path),
+    }
+    if any(u in str(t or "") for t in (last_out_texts or ()) for u in pdf_urls):
         return True
     if isinstance(history_data, Mapping):
         for key in ("outbound_timed", "outbound"):
             for row in history_data.get(key) or ():
                 txt = str(row[0] if isinstance(row, (list, tuple)) and row else row or "")
-                if MPK_SHEET_GOLD1_PDF_URL in txt:
+                if any(u in txt for u in pdf_urls):
                     return True
         for key in ("messages", "oa_messages"):
             for msg in history_data.get(key) or ():
                 if isinstance(msg, Mapping) and str(msg.get("direction") or msg.get("side") or "") in ("out", "self"):
-                    if MPK_SHEET_GOLD1_PDF_URL in str(msg.get("text") or ""):
+                    txt = str(msg.get("text") or "")
+                    if any(u in txt for u in pdf_urls):
                         return True
     return False
 
@@ -1596,14 +1678,15 @@ def invoke_care_llm_turn(
                 ),
             ]
         ).strip()
-        is_sg1_now = bool(SHEET_GOLD_1_RE.search(latest_in_joined))
+        sg1_hit = _resolve_mpk_ebook_trigger(latest_in_joined)
         is_sg1_thread = _is_sheet_gold1_thread(latest_in_joined, prior_in_joined, prior_out_texts, history_data)
-        if is_sg1_now and not _is_hard_backpay_or_qr(latest_in_joined):
+        if sg1_hit is not None and not _is_hard_backpay_or_qr(latest_in_joined):
+            pdf_url = sg1_hit["pdf_url"]
             return {
                 "action": "reply",
                 "confidence": 1.0,
                 "bubbles": [
-                    f"ส่งไฟล์ E-Book 5 อันดับจุดพลาดเทรดทอง ให้เลยครับ {MPK_SHEET_GOLD1_PDF_URL}",
+                    f"ส่งไฟล์ E-Book 5 อันดับจุดพลาดเทรดทอง ให้เลยครับ {pdf_url}",
                     "ตอนนี้เทรดทองใช้โบรกไหนอยู่ครับ XM หรือ Exness ครับ ถ้าต้องการรับรีเบตคืนทุกออเดอร์ของช่อง MYPASAKON แจ้งชื่อโบรกได้เลยครับ",
                 ],
                 "reason": "mpk_sheet_gold1_ebook_delivered",

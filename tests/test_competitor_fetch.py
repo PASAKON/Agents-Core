@@ -80,9 +80,54 @@ def test_youtube_free_adapter_and_cap_yaml():
 
     targets = [{"channel_id": "jadetally", "platform": "yt_shorts", "handle": "@jadetally", "category": "drama"}]
     res = cf.fetch_youtube_uploads(targets, api_key="yt-dummy", http_get=fake_yt)
-    assert res["status"] == "ok" and res["calls"] == 3
+    assert res["status"] == "ok" and res["auth_mode"] == "api_key" and res["calls"] == 3
     item = res["items"][0]
     assert item["views"] == 8800 and item["shares"] is None and item["saves"] is None
+
+
+def test_youtube_oauth_readonly_fallback_and_missing_key_reason(monkeypatch):
+    import types
+
+    monkeypatch.delenv("YOUTUBE_API_KEY", raising=False)
+    for k in (
+        "YOUTUBE_JADETALLY_CLIENT_ID_RW",
+        "YOUTUBE_JADETALLY_CLIENT_SECRET_RW",
+        "YOUTUBE_JADETALLY_REFRESH_TOKEN_RW",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    fake_inf = types.SimpleNamespace(
+        Org=lambda host: {"host": host},
+        self_host=lambda: "contabo",
+        _project=lambda org, name: {"id": "p1"},
+        _get_secret=lambda *a, **k: None,
+    )
+    monkeypatch.setitem(sys.modules, "tools.infisical_setup", fake_inf)
+    key, reason = cf._resolve_youtube_api_key_with_reason()
+    assert key == "" and reason == "infisical_key_missing"
+
+    targets = [{"channel_id": "jadetally", "platform": "yt_shorts", "handle": "@jadetally", "category": "drama"}]
+    miss = cf.fetch_youtube_uploads(targets)
+    assert miss["status"] == "awaiting_api_key"
+    assert "infisical_key_missing" in miss["note"]
+    assert "oauth_env_missing" in miss["note"]
+
+    seen_auth: list[tuple[str, dict]] = []
+
+    def fake_yt_oauth(url, headers=None):
+        seen_auth.append((url, dict(headers or {})))
+        assert "key=" not in url
+        assert headers and headers["Authorization"] == "Bearer oauth-tok-123"
+        if "/channels?" in url:
+            return {"items": [{"contentDetails": {"relatedPlaylists": {"uploads": "UU123"}}, "statistics": {"subscriberCount": "50000"}}]}
+        if "/playlistItems?" in url:
+            return {"items": [{"contentDetails": {"videoId": "vid1"}}]}
+        return {"items": [{"id": "vid1", "snippet": {"publishedAt": "2026-12-30T10:00:00Z"}, "statistics": {"viewCount": "999", "likeCount": "10", "commentCount": "2"}}]}
+
+    res = cf.fetch_youtube_uploads(targets, http_get=fake_yt_oauth, bearer_fn=lambda: "oauth-tok-123")
+    assert res["status"] == "ok" and res["auth_mode"] == "oauth_readonly" and res["calls"] == 3
+    assert res["items"][0]["views"] == 999
+    assert len(seen_auth) == 3
 
 
 def test_cgo_daily_zero_penalty_dict_not_flagged_fyp_ineligible(tmp_path: Path):

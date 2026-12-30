@@ -127,8 +127,38 @@ def resolve_comment_channel(slug: str | None = None) -> dict[str, Any]:
     return dict(CHANNEL_PRESETS[key])
 
 
-def apply_channel_extra_keywords(reg: Registry, preset: dict[str, Any]) -> Registry:
-    """Ensure channel-specific registered keywords (e.g. MYPASAKON value-magnet terms) are live-matchable."""
+def apply_channel_extra_keywords(
+    reg: Registry,
+    preset: dict[str, Any],
+    *,
+    keywords_yaml: Path | None = None,
+) -> Registry:
+    """Prepend `unique_clip_keywords` for this channel (before generics) and append fallback `extra_keywords`."""
+    account = str(preset.get("account") or ACCOUNT).strip().lower()
+    try:
+        from lib import clip_keywords
+
+        clip_entries = clip_keywords.load_unique_clip_keywords(keywords_yaml, channel=account)
+    except Exception:  # noqa: BLE001 -- bad/missing YAML must keep bots on existing keywords
+        clip_entries = []
+
+    clip_intents: list[Intent] = []
+    seen_clip_norm: set[str] = set()
+    for entry in clip_entries:
+        raw_terms = (entry["keyword"], *entry.get("fuzzy_aliases", ()))
+        terms: list[str] = []
+        for t in raw_terms:
+            nt = normalize_th(t)
+            if nt and nt not in seen_clip_norm:
+                seen_clip_norm.add(nt)
+                terms.append(t)
+        if not terms:
+            continue
+        label = entry.get("clip_id") or entry["keyword"]
+        clip_intents.append(Intent(name=f"clip/{label}", terms=tuple(terms), status="live rule"))
+    if clip_intents:
+        reg.intents = [*clip_intents, *reg.intents]
+
     extras = tuple(str(t).strip() for t in (preset.get("extra_keywords") or ()) if str(t).strip())
     if not extras:
         return reg

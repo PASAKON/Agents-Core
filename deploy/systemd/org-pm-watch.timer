@@ -2,8 +2,9 @@
 Description=Run Project Manager zero-model watcher every 15 minutes
 
 [Timer]
-OnBootSec=2min
-OnUnitActiveSec=15min
+OnCalendar=*-*-* *:3/15:28
+RandomizedDelaySec=45s
+AccuracySec=15s
 Persistent=true
 
 [Install]

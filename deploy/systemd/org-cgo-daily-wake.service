@@ -1,8 +1,9 @@
-# Conditional 08:50 Asia/Bangkok wake for CGO based on state/cgo/daily-digest-YYYY-MM-DD.json.
+# Conditional 00:30+ Asia/Bangkok wake for CGO based on state/cgo/daily-digest-YYYY-MM-DD.json.
+# Waits for org-cgo-daily.service / state/cgo/pull.lock if the 00:05 pull is still running (up to 90m).
 # Sends at most 1 letter/day ONLY when new clips, D+3/7/30 due, anomalies, or pull failures exist.
 [Unit]
-Description=CGO Daily Conditional Wake (08:50 TH)
-After=network-online.target
+Description=CGO Daily Conditional Wake (00:30+ TH, after pull ends)
+After=network-online.target org-cgo-daily.service
 Wants=network-online.target
 
 [Service]
@@ -15,8 +16,8 @@ Environment=PYTHONUNBUFFERED=1
 Environment=ORG_HOST=contabo
 Environment=PYTHONPATH=/opt/MoonieXHQ/Agents/Core
 Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=/bin/bash /opt/MoonieXHQ/Agents/Core/scripts/hub/with-org-db-env.sh /opt/MoonieXHQ/Agents/Core/.venv/bin/python -m tools.cgo_daily wake --json
-TimeoutStartSec=2min
+ExecStart=/bin/bash /opt/MoonieXHQ/Agents/Core/scripts/hub/with-org-db-env.sh /opt/MoonieXHQ/Agents/Core/.venv/bin/python -m tools.cgo_daily wake --wait-for-pull --json
+TimeoutStartSec=110min
 Nice=10
 CPUQuota=25%
 MemoryMax=192M

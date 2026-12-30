@@ -1,9 +1,9 @@
 # Daily zero-model CGO viral-loop pipeline config (shared CGO + CMO pipeline).
-# Schedule: pull + digest at 00:05 Asia/Bangkok; wake CGO at 08:50 Asia/Bangkok.
+# Schedule: pull + digest at 00:05 Asia/Bangkok; wake CGO at 00:30 Asia/Bangkok (waits until pull ends).
 # Competitor channels stay out of scope until CEO/COS confirm; rebate_leads.json wired (#107).
 timezone: Asia/Bangkok
 pull_schedule: "00:05"
-wake_schedule: "08:50"
+wake_schedule: "00:30"
 cgo_target_role: cgo
 cgo_preferred_sid: a5da7403
 
@@ -52,3 +52,5 @@ thresholds:
   step_timeout_seconds: 2700
   term_grace_seconds: 30
   yt_timeout_seconds: 120
+  wake_poll_seconds: 30
+  wake_max_wait_seconds: 5400

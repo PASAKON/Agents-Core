@@ -757,6 +757,11 @@ def run_tick(
         except Exception:
             pass
         try:
+            from tools import claude_login_watch
+            claude_login_watch.tick(dry_run=dry_run)
+        except Exception:
+            pass
+        try:
             from tools import systemd_health
             systemd_health.tick(dry_run=dry_run)
         except Exception:

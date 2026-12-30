@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install, verify, or roll back daily zero-model CGO viral-loop timers (06:30 TH pull + 08:50 TH wake).
+# Install, verify, or roll back daily zero-model CGO viral-loop timers (00:05 TH pull + 00:30+ TH wake).
 #
 # Usage (CTO Run card):
 #   bash scripts/install-cgo-daily.sh --dry-run    # default: read-only preflight
@@ -90,7 +90,7 @@ case "$MODE" in
     "$SYSTEMCTL" is-active org-cgo-daily.timer >/dev/null
     "$SYSTEMCTL" is-enabled org-cgo-daily-wake.timer >/dev/null
     "$SYSTEMCTL" is-active org-cgo-daily-wake.timer >/dev/null
-    echo "[ok] installed and active: org-cgo-daily.timer (06:30 TH) + org-cgo-daily-wake.timer (08:50 TH)"
+    echo "[ok] installed and active: org-cgo-daily.timer (00:05 TH) + org-cgo-daily-wake.timer (00:30+ TH, after pull ends)"
     echo "[rollback] bash $REPO_ROOT/scripts/install-cgo-daily.sh --rollback"
     ;;
 

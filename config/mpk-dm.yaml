@@ -1,4 +1,5 @@
 # MYPASAKON (@mypasakon) TikTok DM configuration (#140A).
+# Unique per-clip keywords live in config/tiktok-keywords.yaml (`unique_clip_keywords`).
 # Human-Voice Thai admin scripts (CMO_Standard_HumanVoice_TH + COS_Standard_LunarChatClosing).
 # Rules:
 # - No customer names, no % or currency amounts, no real broker links, no real partner codes here.
