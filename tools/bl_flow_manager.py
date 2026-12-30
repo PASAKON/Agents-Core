@@ -116,6 +116,7 @@ TIKTOK_BLOCKER_ROLES = ('cmo', 'cto')
 COPY_POST_OPTIONS = ('ยืนยันโพสต์ลง TikTok แล้ว', 'ขอแก้ข้อความ/ปกใหม่')
 _RECONCILE_BACKOFF: dict[str, float] = {}
 _RECONCILE_BACKOFF_S = 300.0
+RECONCILE_MAX_AGE_S = 72 * 3600.0
 POSTING_GUARD_CONFIG = AGENTS_CORE / 'config' / 'tiktok-posting-guard.yaml'
 _HHMM_WINDOW_RE = re.compile(r'^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$')
 
@@ -1986,7 +1987,7 @@ def execute_due_scheduled_episode(qcon: sqlite3.Connection, row: dict) -> None:
 
 
 def find_copy_post_card_for_publish_id(con_ro: sqlite3.Connection, publish_id: str) -> dict | None:
-    """Return newest pending/answered copy_post card matching publish_id, or None."""
+    """Return newest pending/answered/cancelled copy_post card matching publish_id, or None."""
     pid = str(publish_id or '').strip()
     if not pid:
         return None
@@ -1996,7 +1997,7 @@ def find_copy_post_card_for_publish_id(con_ro: sqlite3.Connection, publish_id: s
     rows = con_ro.execute(
         '''
         SELECT id, status, fields_json FROM run_questions
-        WHERE template = 'copy_post' AND status IN ('pending', 'answered') AND fields_json LIKE ?
+        WHERE template = 'copy_post' AND status IN ('pending', 'answered', 'cancelled') AND fields_json LIKE ?
         ORDER BY rowid DESC
         ''',
         (f'%{pid}%',),
@@ -2043,6 +2044,7 @@ def reconcile_missing_copy_post_cards(
 ) -> list[str]:
     """Ensure every SEND_TO_USER_INBOX draft in bl_episodes/bl_completed_log has one active or answered copy_post card."""
     cur_ts = time.time() if now_f is None else now_f
+    min_uploaded_ts = cur_ts - RECONCILE_MAX_AGE_S
     created: list[str] = []
     seen_pids: set[str] = set()
 
@@ -2074,8 +2076,11 @@ def reconcile_missing_copy_post_cards(
         '''
         SELECT c.* FROM bl_completed_log c
         JOIN tiktok_slot_ledger l ON l.publish_id = c.publish_id
-        WHERE l.status = 'SEND_TO_USER_INBOX' AND TRIM(COALESCE(c.publish_id, '')) != ''
-        '''
+        WHERE l.status = 'SEND_TO_USER_INBOX'
+          AND TRIM(COALESCE(c.publish_id, '')) != ''
+          AND l.uploaded_ts >= ?
+        ''',
+        (min_uploaded_ts,),
     ).fetchall():
         d = dict(r)
         pid = str(d.get('publish_id') or '').strip()
@@ -2095,6 +2100,8 @@ def reconcile_missing_copy_post_cards(
         ledger = ledger_by_pid.get(pid)
         if ledger and str(ledger.get('status') or '') in ('PUBLISH_COMPLETE', 'FAILED'):
             continue
+        if ledger and float(ledger.get('uploaded_ts') or 0.0) > 0 and float(ledger['uploaded_ts']) < min_uploaded_ts:
+            continue
 
         ledger_cid = str(ledger.get('copy_post_card_id') or '').strip() if ledger else ''
         keep_cid = ''
@@ -2102,7 +2109,7 @@ def reconcile_missing_copy_post_cards(
             if not cid:
                 continue
             q_card = fetch_question_row(con_ro, cid)
-            if q_card is None or q_card.get('status') in ('pending', 'answered'):
+            if q_card is None or q_card.get('status') in ('pending', 'answered', 'cancelled'):
                 keep_cid = cid
                 break
         if keep_cid:

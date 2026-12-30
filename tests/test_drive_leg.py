@@ -671,3 +671,70 @@ def test_state_db_backs_up_a_consistent_copy_and_skips_unchanged(fake_relay, tmp
     calls = len(_calls(fake_relay))
     r4 = _dl.state_db(config_dir=cfg, db_path=db, dry_run=True, now=now + 2 * 86400)
     assert r4.get("dry_run") is not True or len(_calls(fake_relay)) == calls
+
+
+def test_closed_agy_keeps_open_rooms_and_archives_closed_rooms(tmp_path, monkeypatch, fake_relay, capsys):
+    home = tmp_path / "home"
+    cfg = tmp_path / "cfg"
+    now = time.time()
+    old_ts = now - 10 * 86400
+    recent_ts = now - 2 * 86400
+    monkeypatch.setenv("ORG_HOST", "mac")
+
+    def _put(p: Path, data: bytes, mtime: float) -> Path:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        os.utime(p, (mtime, mtime))
+        return p
+
+    # Open room in agy-app: has 1 old >10d attachment AND 1 recent <7d file -> MUST keep 100%!
+    app_root = home / ".gemini" / "antigravity"
+    open_old_att = _put(app_root / "brain" / UUID_A / "old_att.png", b"old-att", old_ts)
+    open_recent = _put(app_root / "brain" / UUID_A / "notes.md", b"active-note", recent_ts)
+    open_pb = _put(app_root / "conversations" / f"{UUID_A}.pb", b"pb-open", old_ts)
+
+    # Closed room in agy-app: ALL files >10d (brain/* + conversations/<uuid>.pb) -> archive + delete!
+    closed_app_f1 = _put(app_root / "brain" / UUID_B / "step.json", b'{"done":true}', old_ts)
+    closed_app_pb = _put(app_root / "conversations" / f"{UUID_B}.pb", b"pb-closed-app", old_ts)
+
+    # Closed room in agy-cli: ALL files >10d -> archive + delete!
+    cli_root = home / ".gemini" / "antigravity-cli"
+    closed_cli_f1 = _put(cli_root / "brain" / UUID_C / "sub" / "out.txt", b"cli-old", old_ts)
+    closed_cli_pb = _put(cli_root / "conversations" / f"{UUID_C}.pb", b"pb-closed-cli", old_ts)
+
+    # Dry-run touches nothing and calls relay zero times.
+    dry = drive_leg.closed_agy(config_dir=cfg, home=home, days=7, now=now, dry_run=True, print_df=True)
+    assert dry["failed"] == 0 and dry["closed_rooms"] == 2 and dry["open_rooms"] == 1
+    assert _calls(fake_relay) == []
+    assert closed_app_f1.exists() and closed_cli_f1.exists()
+
+    # Real run archives closed rooms per root, MD5-verifies via fake_relay, and deletes ONLY closed rooms.
+    res = drive_leg.closed_agy(config_dir=cfg, home=home, days=7, now=now, print_df=True)
+    out = capsys.readouterr().out
+    assert "df / [before]:" in out and "df / [after]:" in out
+    assert res["failed"] == 0 and res["closed_rooms"] == 2 and res["open_rooms"] == 1
+    assert res["deleted_files"] == 4
+
+    # Open room keeps 100% of its files including the >10d attachment and .pb.
+    assert open_old_att.exists() and open_recent.exists() and open_pb.exists()
+    # Closed rooms archived & removed (including empty brain/<uuid> dirs).
+    assert not closed_app_f1.exists() and not closed_app_pb.exists()
+    assert not (app_root / "brain" / UUID_B).exists()
+    assert not closed_cli_f1.exists() and not closed_cli_pb.exists()
+    assert not (cli_root / "brain" / UUID_C).exists()
+
+    manifests = sorted((fake_relay / "objects").rglob("*.manifest.json"))
+    assert len(manifests) == 2
+    archived_paths = set()
+    for mf in manifests:
+        data = json.loads(mf.read_text())
+        assert data["machine"] == "mac"
+        assert "Runner-State/mac/agy/" in data["drive"]["remote_path"]
+        for f in data["files"]:
+            archived_paths.add(f["path"])
+    assert archived_paths == {
+        f"brain/{UUID_B}/step.json",
+        f"conversations/{UUID_B}.pb",
+        f"brain/{UUID_C}/sub/out.txt",
+        f"conversations/{UUID_C}.pb",
+    }

@@ -804,3 +804,75 @@ def test_reconcile_missing_copy_post_cards_backfills_idempotently_and_skips_comp
     c99 = dict(qcon.execute("SELECT copy_post_card_id FROM bl_completed_log WHERE publish_id='pid_ep99_comp'").fetchone())
     assert c99["copy_post_card_id"]
     qcon.close()
+
+
+def test_reconcile_skips_ancient_and_cancelled_copy_post_cards(
+    isolated_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now_dt = datetime(2026, 12, 30, 12, 0, 0, tzinfo=BANGKOK_TZ)
+    now_ts = now_dt.timestamp()
+    ancient_ts = int(now_ts - (bfm.RECONCILE_MAX_AGE_S + 3600.0))
+    fresh_ts = int(now_ts - 3600.0)
+    monkeypatch.setattr(bfm.time, "time", lambda: now_ts)
+    monkeypatch.setattr(bfm, "now_bkk", lambda: now_dt)
+    bfm._RECONCILE_BACKOFF.clear()
+
+    ccon = sqlite3.connect(str(isolated_env["console_db"]))
+    ccon.execute("ALTER TABLE run_questions ADD COLUMN template TEXT")
+    ccon.execute("ALTER TABLE run_questions ADD COLUMN fields_json TEXT")
+    ccon.executemany(
+        "INSERT INTO run_questions (id, status, template, fields_json) VALUES (?, ?, 'copy_post', ?)",
+        [
+            ("Q-20261230-1100-c001", "cancelled", json.dumps({"publish_id": "pid_ep81_cancel_ref"})),
+            ("Q-20261230-1100-c002", "cancelled", json.dumps({"publish_id": "pid_ep82_cancel_lookup"})),
+            ("Q-20261230-1100-e001", "expired", json.dumps({"publish_id": "pid_ep83_expired"})),
+        ],
+    )
+    ccon.commit()
+    ccon.close()
+
+    _seed_episode(isolated_env["queue_dir"], ep="EP80", state="AWAITING_YTFB_ONLY", publish_id="pid_ep80_ancient_ep", stamped_date="2026-12-26")
+    _seed_episode(isolated_env["queue_dir"], ep="EP81", state="AWAITING_YTFB_ONLY", publish_id="pid_ep81_cancel_ref", stamped_date="2026-12-30")
+    _seed_episode(isolated_env["queue_dir"], ep="EP82", state="AWAITING_YTFB_ONLY", publish_id="pid_ep82_cancel_lookup", stamped_date="2026-12-30")
+    _seed_episode(isolated_env["queue_dir"], ep="EP83", state="AWAITING_YTFB_ONLY", publish_id="pid_ep83_expired", stamped_date="2026-12-30")
+
+    qcon = bfm.get_db()
+    qcon.execute("UPDATE bl_episodes SET stage3_card_id='Q-20261230-1100-c001' WHERE ep='EP81'")
+    qcon.execute("UPDATE bl_episodes SET stage3_card_id='Q-20261230-1100-e001' WHERE ep='EP83'")
+    for pid, ep, up_ts in (
+        ("pid_ep80_ancient_ep", "EP80", ancient_ts),
+        ("pid_ep84_ancient_comp", "EP84", ancient_ts),
+        ("pid_ep81_cancel_ref", "EP81", fresh_ts),
+        ("pid_ep82_cancel_lookup", "EP82", fresh_ts),
+        ("pid_ep83_expired", "EP83", fresh_ts),
+    ):
+        qcon.execute(
+            "INSERT INTO tiktok_slot_ledger (account, publish_id, ep, uploaded_ts, status, checked_ts, copy_post_card_id) VALUES ('black_liquidity', ?, ?, ?, 'SEND_TO_USER_INBOX', ?, '')",
+            (pid, ep, up_ts, now_ts),
+        )
+    qcon.execute(
+        "INSERT INTO bl_completed_log (account, ep, publish_id, cleaned_at, slot_date_bkk, slot_time_bkk, published_ts, copy_post_card_id) VALUES ('black_liquidity', 'EP84', 'pid_ep84_ancient_comp', ?, '2026-12-26', '16:00', ?, '')",
+        (bfm.now_iso(), float(ancient_ts)),
+    )
+    qcon.commit()
+
+    created_eps: list[str] = []
+
+    def fake_card(row: dict[str, Any], pub_id: str, timing_post: str) -> str:
+        created_eps.append(row["ep"])
+        return f"Q-20261230-1200-f{len(created_eps):03x}"
+
+    monkeypatch.setattr(bfm, "raise_stage3_copy_post_card", fake_card)
+
+    con_ro = sqlite3.connect(isolated_env["console_db"].as_uri() + "?mode=ro", uri=True)
+    con_ro.row_factory = sqlite3.Row
+    res = bfm.reconcile_missing_copy_post_cards(qcon, con_ro, now_f=now_ts)
+    con_ro.close()
+
+    # Ancient (>72h) and cancelled cards stay skipped/settled; expired card still recreates once.
+    assert created_eps == ["EP83"]
+    assert res == ["Q-20261230-1200-f001"]
+    row82 = dict(qcon.execute("SELECT stage3_card_id FROM bl_episodes WHERE ep='EP82'").fetchone())
+    assert row82["stage3_card_id"] == "Q-20261230-1100-c002"
+    qcon.close()

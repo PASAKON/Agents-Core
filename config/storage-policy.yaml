@@ -30,6 +30,8 @@ runners:
   agy-gemini: &agy_state
     retention_days: 7
     paths:
+      - {path: "$HOME/.gemini/antigravity/conversations", action: drive}
+      - {path: "$HOME/.gemini/antigravity/brain", action: drive}
       - {path: "$HOME/.gemini/antigravity-cli/conversations", action: drive}
       - {path: "$HOME/.gemini/antigravity-cli/brain", action: drive}
       - {path: "$HOME/.gemini/antigravity-cli/log", action: delete}
