@@ -811,6 +811,7 @@ def classify(
     context: str = "",
     approved: frozenset[str] = frozenset(),
     live: bool = False,
+    keyword_only: bool = False,
 ) -> Decision:
     def skip(reason: str, unsure: bool = False) -> Decision:
         return Decision(c, "skipped", reason, unsure=unsure)
@@ -860,6 +861,8 @@ def classify(
         return Decision(c, "keyword", f"matched {term!r} (edits={edits})" + (f"; argues:{argues}" if argues else ""),
                         intent=it.name, term=term, edits=edits, would_dm=not argues,
                         dm_reason=f"no_dm_argumentative:{argues}" if argues else f"keyword:{term}")
+    if keyword_only:
+        return skip("keyword_only")
     phrase = shows_interest(c.text)
     if phrase:
         return Decision(c, "general", "no keyword; clear interest", would_dm=True, dm_reason=f"interest:{phrase}")
@@ -5169,6 +5172,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--keywords", type=Path, default=DEFAULT_KEYWORDS)
     p.add_argument("--inbox-replies", type=Path, default=DEFAULT_INBOX)
     p.add_argument("--no-model", action="store_true", help="templates only; spend nothing")
+    p.add_argument("--keyword-only", action="store_true",
+                   help="reply only to matched keyword comments using fixed templates; skip general and interest-only "
+                        "comments (no first DM on interest words) and never call a model writer")
     p.add_argument("--no-dm-probe", action="store_true", help="dry-run: skip visiting user profiles to probe DM state")
     p.add_argument("--max-usd", type=float, default=DEFAULT_MAX_USD, help="spend cap for the writer model")
     p.add_argument("--model", default=MODEL)
@@ -5311,8 +5317,8 @@ def main(argv: list[str] | None = None) -> int:
     clip = match_clip(args.clip_title, reg)
 
     writer: Any
-    writer_name = "template (--no-model)"
-    if args.no_model:
+    writer_name = "template (--keyword-only)" if getattr(args, "keyword_only", False) else "template (--no-model)"
+    if args.no_model or getattr(args, "keyword_only", False):
         writer = TemplateWriter()
     else:
         gkey = load_gemini_api_key()
@@ -5613,6 +5619,7 @@ def main(argv: list[str] | None = None) -> int:
                                     d_pre = classify(
                                         c_pre, reg=reg, clip=g_clip_pre, ledger=ledger_pre,
                                         account=args.account, context=ctx_pre, approved=approved_pre, live=True,
+                                        keyword_only=bool(getattr(args, "keyword_only", False)),
                                     )
                                     if d_pre.category in ("keyword", "general"):
                                         scanned_candidates += 1
@@ -5808,7 +5815,8 @@ def main(argv: list[str] | None = None) -> int:
                         if (ledger.get(args.account, c.comment_id, "reply") or {}).get("status") == STATUS_SENT
                     }
                 decisions = [classify(c, reg=reg, clip=g_clip, ledger=ledger, account=args.account, context=context,
-                                      approved=approved, live=live) for c in expanded_group]
+                                      approved=approved, live=live,
+                                      keyword_only=bool(getattr(args, "keyword_only", False))) for c in expanded_group]
                 g_props = propose(
                     decisions, writer=writer, ledger=ledger, account=args.account, blocks=blocks,
                     clip=g_clip, clip_title=g_title, extra_avoid=run_proposed_texts,
@@ -5917,7 +5925,7 @@ def main(argv: list[str] | None = None) -> int:
                                     comment_text=c_obj.text,
                                     source_comment_id=c_obj.comment_id,
                                     context=ctx_id,
-                                    use_llm=not bool(args.no_model),
+                                    use_llm=not bool(args.no_model or getattr(args, "keyword_only", False)),
                                     extra_avoid_openers=seen_dm_openers,
                                 )
                                 if out_dm.get("opener_text"):
