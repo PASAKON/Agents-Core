@@ -1057,15 +1057,33 @@ def _mpk_sheet_gold1_decision(
     typed_peer_text: str,
     *,
     facts_summary: dict[str, Any] | None = None,
+    clip_keywords_path: Any = None,
 ) -> LunarDecision | None:
-    """Deterministic `#156` keyword `ชีททอง1` handoff for `@mypasakon` TikTok DM (0 domains, `@mooniex` bubble)."""
+    """Deterministic `#156` keyword `ชีททอง1` (or CMO-confirmed clip keyword) handoff for `@mypasakon` TikTok DM."""
     ch = _channel_defaults(channel_slug)
-    if ch.get("self_handle") != "mypasakon":
+    if ch.get("self_handle") != "mypasakon" or not typed_peer_text:
         return None
-    if not typed_peer_text or not SHEET_GOLD_1_RE.search(typed_peer_text):
+    matched_kw = ""
+    if SHEET_GOLD_1_RE.search(typed_peer_text):
+        matched_kw = "ชีททอง1"
+    else:
+        try:
+            from lib import clip_keywords
+
+            hit = clip_keywords.match_unique_clip_keyword(
+                typed_peer_text,
+                channel="mypasakon",
+                config_path=clip_keywords_path,
+                whole_only=True,
+            )
+            if hit and clip_keywords.is_confirmed_ebook_entry(hit):
+                matched_kw = str(hit["keyword"])
+        except Exception:  # noqa: BLE001 -- bad/missing YAML falls back cleanly to SHEET_GOLD_1_RE
+            matched_kw = ""
+    if not matched_kw:
         return None
     bubbles = (
-        "รับอีบุ๊ก 5 อันดับจุดพลาดเทรดทอง กดลิงก์หน้าโปรไฟล์ช่อง หรือทักไลน์ไอดีด้านล่างแล้วพิมพ์ ชีททอง1 ระบบส่งไฟล์ PDF ให้ทันทีครับ",
+        f"รับอีบุ๊ก 5 อันดับจุดพลาดเทรดทอง กดลิงก์หน้าโปรไฟล์ช่อง หรือทักไลน์ไอดีด้านล่างแล้วพิมพ์ {matched_kw} ระบบส่งไฟล์ PDF ให้ทันทีครับ",
         "@mooniex",
     )
     return LunarDecision(
@@ -1078,7 +1096,12 @@ def _mpk_sheet_gold1_decision(
     )
 
 
-def extract_conversation_facts(turns: Sequence[Turn]) -> ConversationFacts:
+def extract_conversation_facts(
+    turns: Sequence[Turn],
+    *,
+    channel_slug: str = "black_liquidity",
+    clip_keywords_path: Any = None,
+) -> ConversationFacts:
     """Derive cumulative conversation state across all turns (never re-ask answered facts)."""
     facts = ConversationFacts()
     prev_admin_text = ""
@@ -1130,7 +1153,20 @@ def extract_conversation_facts(turns: Sequence[Turn]) -> ConversationFacts:
             or PAST_TRADES_BEFORE_PARTNER_RE.search(t)
         )
 
-        has_rebate = bool(REBATE_RE.search(t))
+        clip_hit = None
+        try:
+            from lib import clip_keywords
+
+            clip_hit = clip_keywords.match_unique_clip_keyword(
+                t,
+                channel=channel_slug,
+                config_path=clip_keywords_path,
+                whole_only=False,
+            )
+        except Exception:  # noqa: BLE001 -- bad/missing YAML falls back cleanly to built-in regexes
+            clip_hit = None
+
+        has_rebate = bool(REBATE_RE.search(t)) or bool(clip_hit and clip_hit.get("intent") == "rebate")
         has_vip = bool(VIP_RE.search(t))
         has_ea = bool(EA_RE.search(t))
         has_open = bool(OPEN_ACCOUNT_RE.search(t))
@@ -1141,6 +1177,8 @@ def extract_conversation_facts(turns: Sequence[Turn]) -> ConversationFacts:
             if has_rebate:
                 facts.intent = "rebate"
                 facts.colliding_intents = False
+            elif clip_hit and clip_hit.get("intent") == "value_magnet" and facts.intent is None:
+                facts.intent = "value_magnet"
             elif has_vip:
                 facts.intent = "vip"
                 facts.colliding_intents = False
@@ -1899,7 +1937,7 @@ def _plan_lunar_turn_inner(
         )
 
     v = _resolve_vars(private_vars)
-    facts = extract_conversation_facts(turns)
+    facts = extract_conversation_facts(turns, channel_slug=channel_slug)
     had_admin_turn = any(t.direction == "out" for t in turns)
     greet = "" if had_admin_turn else "สวัสดีครับ "
 
