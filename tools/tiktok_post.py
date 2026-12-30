@@ -972,6 +972,9 @@ def emit_copy_post_card(
         "--impact", "ยืนยันโพสต์แล้วปิดการ์ดแบบเงียบ ไม่ปลุก CMO"[:70],
         "--question", f"พร้อมโพสต์ [{ch_name}] {ep_disp} ({fields['timing_post']})"[:88],
         "--why", card_title[:85],
+        "--option", "ยืนยันโพสต์ลง TikTok แล้ว (กดหลังโพสต์จริง)",
+        "--option", "ขอแก้ไขแคปชันหรือปก",
+        "--recommended", "1",
         "--expires-h", "168",
         "--media", str(cover_path),
     ]
@@ -1035,18 +1038,24 @@ def _record_draft_event(
     *,
     kind: str,
     publish_id: str,
+    copy_post_card_id: str = "",
+    ep: str = "",
     state_dir: Path | None = None,
 ) -> None:
-    """Append a zero-PII draft submission record so shared 24h draft counts can include clips."""
+    """Append a zero-PII draft submission record so shared 24h draft counts and copy_post reconciliation stay linked."""
     try:
         path = _resolve_state_dir(state_dir) / "drafts.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
-        row = {
+        row: dict[str, Any] = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "account": str(account or "").strip().lower(),
             "kind": kind,
             "publish_id": str(publish_id or ""),
         }
+        if copy_post_card_id:
+            row["copy_post_card_id"] = str(copy_post_card_id)
+        if ep:
+            row["ep"] = str(ep)
         with path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
     except OSError:
@@ -1805,6 +1814,14 @@ def cmd_post(args: argparse.Namespace) -> int:
             timing_post=getattr(args, "timing_post", DEFAULT_TIMING_POST) or DEFAULT_TIMING_POST,
             requester_session=getattr(args, "requester_session", None),
         )
+        _record_draft_event(
+            args.account,
+            kind="video",
+            publish_id=publish_id,
+            copy_post_card_id=card_id,
+            ep=getattr(args, "ep", "") or "",
+            state_dir=args.state_dir,
+        )
         print(f"copy_post_card_id: {card_id}")
     return 0
 
@@ -1864,6 +1881,14 @@ def cmd_post_photo(args: argparse.Namespace) -> int:
             ep=getattr(args, "ep", "") or "",
             timing_post=getattr(args, "timing_post", DEFAULT_TIMING_POST) or DEFAULT_TIMING_POST,
             requester_session=getattr(args, "requester_session", None),
+        )
+        _record_draft_event(
+            args.account,
+            kind="photo",
+            publish_id=publish_id,
+            copy_post_card_id=card_id,
+            ep=getattr(args, "ep", "") or "",
+            state_dir=args.state_dir,
         )
         out_obj["copy_post_card_id"] = card_id
     print(json.dumps(out_obj, ensure_ascii=False))

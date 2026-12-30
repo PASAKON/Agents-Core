@@ -655,6 +655,14 @@ def test_emit_copy_post_card_forwards_requester_session_and_parser_flags(
     assert card_id == "Q-20261230-0101-abcd"
     idx = seen_cmds[0].index("--session")
     assert seen_cmds[0][idx + 1] == "cmo-e785343f"
+    # Anti-miss regression guard (CEO 2026-12-30): always pass explicit post-confirm options
+    # alongside --media so questions.js never injects DEFAULT_VERDICTS ("ใช้ได้ / แก้ / ไม่เอา").
+    cmd0 = seen_cmds[0]
+    assert "--media" in cmd0
+    options = [cmd0[i + 1] for i, tok in enumerate(cmd0) if tok == "--option"]
+    assert options == ["ยืนยันโพสต์ลง TikTok แล้ว (กดหลังโพสต์จริง)", "ขอแก้ไขแคปชันหรือปก"]
+    rec_idx = cmd0.index("--recommended")
+    assert cmd0[rec_idx + 1] == "1"
 
     parser = tp.build_parser()
     post_args = parser.parse_args(["post", "--file", "a.mp4", "--requester-session", "e785343f"])
