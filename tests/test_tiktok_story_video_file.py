@@ -275,34 +275,53 @@ def test_cmd_review_raises_card_and_does_not_consume_daily_cap(tmp_path: Path, m
 
 
 def test_default_review_card_passes_ask_run_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify `_default_review_card` invokes ask_run with valid `--template review` + `--fields` + `--media`."""
+    """Verify `_default_review_card` invokes ask_run with single `--media` for both 1 and 2+ images."""
     import subprocess as sp
 
-    img = _make_real_png(tmp_path)
+    img1 = _make_real_png(tmp_path, "r1.png")
+    img2 = _make_real_png(tmp_path, "r2.png", color="darkgreen")
     captured: list[list[str]] = []
+    render_calls: list[list[str]] = []
 
     def fake_run(cmd, **_kw):
         captured.append(cmd)
         return sp.CompletedProcess(cmd, 0, stdout='{"id": "Q-20261230-1930-beef"}\n', stderr="")
 
+    def fake_render(images, out_mp4: Path, *, duration_per_image_s: float = 5.0) -> Path:
+        render_calls.append(list(images))
+        return _stub_render(images, out_mp4, duration_per_image_s=duration_per_image_s)
+
     monkeypatch.setattr(ts.subprocess, "run", fake_run)
+    monkeypatch.setattr(ts, "render_story_images_to_mp4", fake_render)
     monkeypatch.setenv("CXO_ROLE", "cmo")
     monkeypatch.setenv("CXO_SESSION_ID", "12345678")
 
-    res = ts._default_review_card("black_liquidity", [img], "story-20261230-abc123", title="T", description="D")
-    assert res["id"] == "Q-20261230-1930-beef"
-    cmd = captured[0]
-    assert "--template" in cmd and cmd[cmd.index("--template") + 1] == "review"
-    fields = json.loads(cmd[cmd.index("--fields") + 1])
-    assert set(fields.keys()) == {"title", "duration", "checks"}
-    assert "--media" in cmd and img in cmd
-    assert "--recommended" in cmd and cmd[cmd.index("--recommended") + 1] == "1"
-
-    # Also validate payload against real ask_run.prepare_question (no network).
     from tools import ask_run
 
-    argv = cmd[2:]  # strip python executable & script path
-    args = ask_run._parser().parse_args(argv)
-    body = ask_run.prepare_question(args, env={"CXO_ROLE": "cmo", "CXO_SESSION_ID": "12345678"})
-    assert body["template"] == "review"
-    assert len(body["media"]) == 1
+    # Single image -> passes image directly as one --media item.
+    res1 = ts._default_review_card("black_liquidity", [img1], "story-20261230-abc123", title="T1", description="D1")
+    assert res1["id"] == "Q-20261230-1930-beef"
+    assert render_calls == []
+    cmd1 = captured[-1]
+    assert cmd1.count("--media") == 1
+    assert cmd1[cmd1.index("--media") + 1] == img1
+    fields1 = json.loads(cmd1[cmd1.index("--fields") + 1])
+    assert set(fields1.keys()) == {"title", "duration", "checks"}
+    assert "--recommended" in cmd1 and cmd1[cmd1.index("--recommended") + 1] == "1"
+    args1 = ask_run._parser().parse_args(cmd1[2:])
+    body1 = ask_run.prepare_question(args1, env={"CXO_ROLE": "cmo", "CXO_SESSION_ID": "12345678"})
+    assert body1["template"] == "review"
+    assert len(body1["media"]) == 1
+
+    # 2 images -> renders concatenated MP4 preview and passes ONE --media item (no argparse/picker conflict).
+    res2 = ts._default_review_card("black_liquidity", [img1, img2], "story-20261230-def456", title="T2", description="D2")
+    assert res2["id"] == "Q-20261230-1930-beef"
+    assert render_calls == [[img1, img2]]
+    cmd2 = captured[-1]
+    assert cmd2.count("--media") == 1
+    assert cmd2[cmd2.index("--media") + 1].endswith("story-20261230-def456.mp4")
+    args2 = ask_run._parser().parse_args(cmd2[2:])
+    body2 = ask_run.prepare_question(args2, env={"CXO_ROLE": "cmo", "CXO_SESSION_ID": "12345678"})
+    assert body2["template"] == "review"
+    assert len(body2["media"]) == 1
+    assert len(body2["options"]) == 2

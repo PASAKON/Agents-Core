@@ -329,13 +329,12 @@ def _default_review_card(
         "duration": f"{int(round(DEFAULT_DURATION_S * n))}s",
         "checks": [f"{n} image(s)", "1080x1920 30fps MP4 Inbox Draft"],
     }
-    cmd = [
+    base_cmd = [
         sys.executable, str(ROOT / "tools" / "ask_run.py"), "ask",
         "--role", role,
         "--session", session,
         "--template", "review",
         "--fields", json.dumps(fields, ensure_ascii=False),
-        "--media", *[str(Path(x)) for x in images],
         "--what", what,
         "--does", does,
         "--impact", impact,
@@ -346,7 +345,18 @@ def _default_review_card(
         "--recommended", "1",
         "--json",
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+    if n == 1:
+        cmd = [*base_cmd, "--media", str(Path(images[0]))]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+    else:
+        with tempfile.TemporaryDirectory(prefix="tiktok_story_review_") as td:
+            mp4_preview = render_story_images_to_mp4(
+                images,
+                Path(td) / f"{entry_id}.mp4",
+                duration_per_image_s=DEFAULT_DURATION_S,
+            )
+            cmd = [*base_cmd, "--media", str(mp4_preview)]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"ask_run review failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
     return json.loads(proc.stdout)
