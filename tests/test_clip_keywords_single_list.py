@@ -25,12 +25,12 @@ from tools import bl_comment_reply, care_runner, lead_magnet_bind as lmb, rebate
 from tools.bl_dm import lunar as bl_lunar  # noqa: E402
 
 
-def _write_confirmed_mpk_yaml(tmp_path: Path) -> Path:
+def _write_mpk_yaml(tmp_path: Path, *, ebook_confirmed: bool) -> Path:
     data = yaml.safe_load((ROOT / "config" / "tiktok-keywords.yaml").read_text(encoding="utf-8"))
     for entry in data["unique_clip_keywords"]:
         if entry["channel"] == "mypasakon" and entry["keyword"] == "ทองตรุษจีน":
-            entry["ebook_confirmed"] = True
-    out = tmp_path / "tiktok-keywords.yaml"
+            entry["ebook_confirmed"] = ebook_confirmed
+    out = tmp_path / f"tiktok-keywords-{ebook_confirmed}.yaml"
     out.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
     return out
 
@@ -45,7 +45,7 @@ def test_seeded_yaml_and_fail_safe_loader(tmp_path: Path) -> None:
     assert [e["keyword"] for e in mpk] == ["ทองตรุษจีน"]
     assert mpk[0]["clip_id"] == "K-20261230-008"
     assert mpk[0]["intent"] == "value_magnet"
-    assert mpk[0]["ebook_confirmed"] is False
+    assert mpk[0]["ebook_confirmed"] is True
 
     # Missing, empty, and malformed YAML return [] without raising.
     assert clip_keywords.load_unique_clip_keywords(tmp_path / "missing.yaml") == []
@@ -108,12 +108,12 @@ def test_dm_lunar_bl_rebate_and_mpk_ebook_confirmation_gate(tmp_path: Path) -> N
     assert dec_bl.action == "reply"
     assert "http" not in dec_bl.reply_text and ".com" not in dec_bl.reply_text
 
-    # MPK before CMO confirms: ทองตรุษจีน does NOT trigger E-Book handoff yet.
-    assert bl_lunar._mpk_sheet_gold1_decision("mypasakon", "ทองตรุษจีน") is None
+    # Unconfirmed YAML fixture must NOT trigger E-Book handoff.
+    unconfirmed_yaml = _write_mpk_yaml(tmp_path, ebook_confirmed=False)
+    assert bl_lunar._mpk_sheet_gold1_decision("mypasakon", "ทองตรุษจีน", clip_keywords_path=unconfirmed_yaml) is None
 
-    # MPK after CMO confirms: whole ทองตรุษจีน triggers 2-bubble @mooniex handoff with zero raw URLs/codes.
-    confirmed_yaml = _write_confirmed_mpk_yaml(tmp_path)
-    dec_mpk = bl_lunar._mpk_sheet_gold1_decision("mypasakon", "ทองตรุษจีน", clip_keywords_path=confirmed_yaml)
+    # Live config (CMO confirmed yes): whole ทองตรุษจีน triggers 2-bubble @mooniex handoff with zero raw URLs/codes.
+    dec_mpk = bl_lunar._mpk_sheet_gold1_decision("mypasakon", "ทองตรุษจีน")
     assert dec_mpk is not None
     assert dec_mpk.stage == "mpk_sheet_gold1_handoff"
     assert dec_mpk.intent == "value_magnet"
@@ -125,32 +125,30 @@ def test_dm_lunar_bl_rebate_and_mpk_ebook_confirmation_gate(tmp_path: Path) -> N
     assert bl_lunar._mpk_sheet_gold1_decision(
         "mypasakon",
         "ทองตรุษจีน สลิปโอนไม่เข้า ขอเช็กรีเบตย้อนหลังครับ",
-        clip_keywords_path=confirmed_yaml,
     ) is None
 
 
 def test_care_runner_and_lead_magnet_bind_respect_confirmation_and_whole_only(tmp_path: Path) -> None:
-    # Live config currently has ebook_confirmed=false -> no E-Book PDF trigger for ทองตรุษจีน yet.
-    assert care_runner._resolve_mpk_ebook_trigger("ทองตรุษจีน") is None
-    assert lmb.resolve_binding("mypasakon", "ทองตรุษจีน") is None
+    # Unconfirmed YAML fixture must NOT trigger E-Book PDF delivery or lead-magnet resolution.
+    unconfirmed_yaml = _write_mpk_yaml(tmp_path, ebook_confirmed=False)
+    assert care_runner._resolve_mpk_ebook_trigger("ทองตรุษจีน", clip_keywords_path=unconfirmed_yaml) is None
+    assert lmb.resolve_binding("mypasakon", "ทองตรุษจีน", clip_keywords_path=unconfirmed_yaml) is None
 
     # ชีททอง1 still resolves cleanly via config/lead-magnets.yaml.
     sg1 = care_runner._resolve_mpk_ebook_trigger("ชีททอง1")
     assert sg1 is not None and sg1["pdf_url"] == care_runner.MPK_SHEET_GOLD1_PDF_URL
 
-    # Once CMO flips ebook_confirmed=true, whole ทองตรุษจีน resolves the same E-Book binding & URL.
-    confirmed_yaml = _write_confirmed_mpk_yaml(tmp_path)
-    binding = lmb.resolve_binding("mypasakon", "ทองตรุษจีน", clip_keywords_path=confirmed_yaml)
+    # Live config (CMO confirmed ebook_confirmed=true): whole ทองตรุษจีน resolves the same E-Book binding & URL.
+    binding = lmb.resolve_binding("mypasakon", "ทองตรุษจีน")
     assert binding is not None and binding["drive_file_id"] == "1ioOTJUXGZWfKJVc1RDdmacuQd8S81IsZ"
 
-    hit = care_runner._resolve_mpk_ebook_trigger("ทองตรุษจีน", clip_keywords_path=confirmed_yaml)
+    hit = care_runner._resolve_mpk_ebook_trigger("ทองตรุษจีน")
     assert hit is not None and hit["keyword"] == "ทองตรุษจีน" and hit["clip_id"] == "K-20261230-008"
     assert hit["pdf_url"] == care_runner.MPK_SHEET_GOLD1_PDF_URL
 
     # Longer message about a slip or missing rebate must NOT match whole-only clip keyword.
     assert care_runner._resolve_mpk_ebook_trigger(
         "ทองตรุษจีน สลิปไม่เข้าครับ ขอเช็กรีเบตย้อนหลัง",
-        clip_keywords_path=confirmed_yaml,
     ) is None
 
 

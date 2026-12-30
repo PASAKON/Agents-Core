@@ -54,11 +54,10 @@ unique_clip_keywords:
     keyword: "ทองตรุษจีน"
     intent: value_magnet
     fuzzy_aliases: []
-    # Pending CMO confirmation that this clip promises the same E-Book (`ชีททอง1`).
-    # Flip `ebook_confirmed: true` once CMO confirms; zero code edits needed.
+    # CMO confirmed 2026-12-31 that K-20261230-008 promises the same E-Book as ชีททอง1.
     route: sheet_gold_1
     lead_magnet_keyword: "ชีททอง1"
-    ebook_confirmed: false
+    ebook_confirmed: true
     enabled: true
 
 # Generic overlapping keywords mapped to clip_id "unattributed_generic".
