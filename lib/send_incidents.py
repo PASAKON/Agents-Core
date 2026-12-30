@@ -33,6 +33,8 @@ VALID_KINDS = frozenset({
 LINE_ROOM_ALLOWLIST: dict[str, tuple[str, ...]] = {
     "mooniex_vip": ("MoonieX VIP",),
     "mooniex_tradetech": ("MoonieX TradeTech",),
+    "black_liquidity": ("BLACK LIQUIDITY",),
+    "keep_memo": ("Keep Memo",),
     "tttm": ("TTTM", "TradeToTheMoon"),
 }
 

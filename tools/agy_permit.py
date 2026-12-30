@@ -999,6 +999,8 @@ _G2_QUEUE_ROLES = frozenset(CLEVELS)
 _G2_QUEUE_SUBCMDS = frozenset({"add", "status"})
 _LEAD_MAGNET_BIND_ROLES = frozenset(r for r in CLEVELS if r not in ("cgo", "cfo"))
 _LEAD_MAGNET_BIND_SUBCMDS = frozenset({"list", "check", "bind"})
+_LINE_GROUP_POST_ROLES = frozenset({"coo", "cmo", "cto"})
+_LINE_GROUP_POST_SUBCMDS = frozenset({"preflight", "card", "raise", "card-unsend", "raise-unsend", "posts", "queue"})
 _CGO_PIPE_ROLES = frozenset({"cgo", "cto"})
 _EA_LINE_PROXY_PH_SESSION = "d2edb2cf"
 _EA_LINE_PROXY_SUBCMDS = frozenset({"status", "bot-info", "validate-flex", "richmenu-tester", "mock-reset", "logs"})
@@ -1081,6 +1083,25 @@ def org_python(words: list[str], cwd: str, role: str, *, session_id: str = "") -
         for w in rest:
             if w.startswith(("/", "~")) and " " not in w or w.startswith("--") and "=/" in w:
                 readable(w.split("=", 1)[-1] if w.startswith("--") else w, cwd, role)
+        return
+    if name == "line_group_post":
+        if role not in _LINE_GROUP_POST_ROLES:
+            raise No("line_group_post runs only as coo, cmo, or cto")
+        if not rest or rest[0] not in (_LINE_GROUP_POST_SUBCMDS | {"--help", "-h"}):
+            raise No(f"line_group_post {rest[0] if rest else ''} is not on the list for rooms (send/unsend/open-relay run only on a /run card)")
+        sub = rest[0]
+        if sub not in {"--help", "-h"}:
+            for k, w in enumerate(rest[1:], start=1):
+                opt, eq, value = w.partition("=")
+                if opt in {"--text-file", "--image"} or (
+                    opt.startswith("--") and len(opt) > 3 and ("--text-file".startswith(opt) or "--image".startswith(opt))
+                ):
+                    target = value if eq else (rest[k + 1] if k + 1 < len(rest) else "/")
+                    readable(target, cwd, role, session_id=session_id)
+        words_readable(rest, cwd, files_only=True, role=role)
+        for w in rest:
+            if w.startswith(("/", "~")) and " " not in w or w.startswith("--") and "=/" in w:
+                readable(w.split("=", 1)[-1] if w.startswith("--") else w, cwd, role, session_id=session_id)
         return
     if name == "lead_magnet_bind":
         if role not in _LEAD_MAGNET_BIND_ROLES:
