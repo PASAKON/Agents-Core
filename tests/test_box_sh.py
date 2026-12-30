@@ -91,3 +91,71 @@ def test_box_sh_ancestor_filter_skips_foreign_uid_without_world_exec(monkeypatch
 
     kept = {p.decode() for p in stdout_buf.written.split(b"\0") if p}
     assert kept == {"/hq/PublicApp/.env", "/hq/OwnPrivate/.env"}
+
+
+def _extract_secrets_fn() -> str:
+    text = BOX_SH.read_text(encoding="utf-8")
+    m = re.search(r"^(secrets\(\) \{\n.*?\n\})", text, re.MULTILINE | re.DOTALL)
+    assert m, "expected secrets() function in scripts/paseo/box.sh"
+    return m.group(1)
+
+
+def test_secrets_skips_only_real_venv_and_hides_every_remaining_place(tmp_path: Path) -> None:
+    hq = tmp_path / "hq"
+    hq.mkdir()
+    secret_name = ".e" + "nv"
+
+    must_hide = [
+        hq / secret_name,
+        hq / "Agents" / secret_name,
+        hq / "Agents" / "Core" / "worktrees" / "w1" / secret_name,
+        hq / "Projects" / "Console" / secret_name,
+        hq / "Work" / secret_name,
+        hq / "Work" / "task-x" / "tmp" / secret_name,
+        hq / "Work" / "task-x" / "__pycache__" / secret_name,
+        hq / "Work" / "task-x" / ".pytest_cache" / secret_name,
+        hq / "Work" / "task-x" / ".mypy_cache" / secret_name,
+        hq / "Work" / "task-x" / ".ruff_cache" / secret_name,
+        hq / "Assets" / secret_name,
+        hq / "Work" / "plain_venv_dir" / "venv" / secret_name,
+        hq / "Work" / "symlink_cfg_venv" / "venv" / secret_name,
+    ]
+    for p in must_hide:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("DUMMY=1\n", encoding="utf-8")
+
+    # Symlinked pyvenv.cfg must NOT cause venv to be skipped.
+    cfg_target = tmp_path / "real_cfg"
+    cfg_target.write_text("home = /usr/bin\n", encoding="utf-8")
+    (hq / "Work" / "symlink_cfg_venv" / "venv" / "pyvenv.cfg").symlink_to(cfg_target)
+
+    # Real venv (regular pyvenv.cfg file), .venv, node_modules, Archive are pruned.
+    real_venv = hq / "Work" / "real_app" / "venv"
+    real_venv.mkdir(parents=True)
+    (real_venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    must_skip = [
+        real_venv / "cert.pem",
+        hq / "Work" / "dotvenv" / ".venv" / "cert.pem",
+        hq / "Projects" / "web" / "node_modules" / "pkg" / "test.key",
+        hq / "Archive" / secret_name,
+    ]
+    for p in must_skip:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("DUMMY=1\n", encoding="utf-8")
+
+    fn = _extract_secrets_fn()
+    res = subprocess.run(
+        ["bash", "-c", f'HQ="$1"\n{fn}\nsecrets "$HQ"', "_", str(hq)],
+        capture_output=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr.decode(errors="replace")
+    found = {p.decode() for p in res.stdout.split(b"\0") if p}
+    assert found == {str(p) for p in must_hide}
+
+
+def test_secrets_cache_dirs_are_not_pruned() -> None:
+    fn = _extract_secrets_fn()
+    for forbidden in ("__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"):
+        assert forbidden not in fn
+
