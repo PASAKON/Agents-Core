@@ -19,6 +19,11 @@ palette:
 fonts:
   allowed_families: ["Kanit", "Sacramento", "Sarabun"]
   forbid_fallback: ["NotoSansThai", "Arial", "DejaVuSans"]
+  pill_font_rel_paths:
+    - "assets/fonts/Kanit-Bold.ttf"
+    - "assets/fonts/mypasakon/Kanit-Bold.ttf"
+    - "/usr/share/fonts/truetype/kanit/Kanit-Bold.ttf"
+    - "/opt/MoonieXHQ/Work/mpk-ebook-30dec/fonts/Kanit-Bold.ttf"
   signature_font_measure:
     text: "MYPASAKON"
     size_px: 36
@@ -27,6 +32,14 @@ fonts:
     rel_paths:
       - "assets/fonts/mypasakon/Sacramento-Regular.ttf"
       - "/opt/MoonieXHQ/Work/_shared_mypasakon/signature_fonts/Sacramento-Regular.ttf"
+
+wardrobe_presets:
+  approved_raw_4k_md5:
+    "01": "c33ee76cfaeb17b30248caa10edee93e"
+    "02": "4d541612c97e0683177f4b0efacf3965"
+    "03": "025e29f95fb7dcc3b39aea8ada1a2218"
+    "04": "32311457364a07bd81e18ddf9e2ceb9d"
+  primary_rotation_order: ["01", "02", "03", "04"]
 
 brand_mark:
   signature_pos: {x: 108, y: 248}

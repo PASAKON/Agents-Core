@@ -1,7 +1,7 @@
 # Unified Video QC Rule Registry (VQC-1228)
 # Zero-churn owner config: separate rule versions allow deterministic replay & 1-flag rollback.
 schema_version: "video_qc_rules.v1"
-default_rules_version: "1.2.1"
+default_rules_version: "1.3.0"
 
 versions:
   "1.0.0":
@@ -60,3 +60,35 @@ versions:
       HUMAN_VOICE_TEXT_GATE:
         require_manifest_coverage: true
         extract_all_fields: true
+  "1.3.0":
+    description: "CEO Q-20261230-0328-0c03: 100% full-bleed real footage (manifest + MP4 frame border bar scan), pre-box char count + ink width overflow gate + auto-fit box helper, and 4-preset raw 4K wardrobe rotation gate."
+    inherits: "1.2.1"
+    rules:
+      REAL_FOOTAGE_FULLBLEED_GATE:
+        scope: channel
+        severity: BLOCK
+        enabled: true
+        owner: cmo
+        sample_fps: 2.0
+        edge_strip_px: 54
+        top_strip_px: 180
+        bottom_strip_px: 180
+        max_flat_bar_std: 8.5
+        max_flat_bar_luma: 38.0
+        min_center_activity_std: 35.0
+        min_flagged_span_s: 1.0
+      TEXT_BOX_OVERFLOW_GATE:
+        scope: core
+        severity: BLOCK
+        enabled: true
+        owner: cmo
+        min_pad_x_px: 18
+        default_font_size_px: 34
+        fallback_px_per_base_char_ratio: 0.62
+      PRESENTER_WARDROBE_ROTATION_GATE:
+        scope: channel
+        severity: BLOCK
+        enabled: true
+        owner: cmo
+        require_raw_master_md5: true
+        forbid_consecutive_same_preset: true

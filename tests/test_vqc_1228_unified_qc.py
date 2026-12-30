@@ -401,9 +401,9 @@ def test_human_voice_120_hollow_timeline_glyphs_pronouns_links_and_rollback(tmp_
         channel="mypasakon", fmt="short_9x16", platform="tiktok",
         timeline_path=hollow, run_media_probes=False,
     )
-    assert r_hollow["rules_version"] == "1.2.1"
+    assert r_hollow["rules_version"] == "1.3.0"
     assert r_hollow["overall_status"] == "BLOCK"
-    assert any(f["rule_id"] == "HUMAN_VOICE_TEXT_GATE@1.2.1" and "hollow timeline" in f["actual"] for f in r_hollow["findings"])
+    assert any(f["rule_id"].startswith("HUMAN_VOICE_TEXT_GATE@") and "hollow timeline" in f["actual"] for f in r_hollow["findings"])
 
     # 2. Real V3 FixProof strings including JSON-escaped \u00b7, \u2192, \u2013 -> decoded & BLOCKED
     bad_tl = tmp_path / "v3_bad.json"
@@ -416,7 +416,7 @@ def test_human_voice_120_hollow_timeline_glyphs_pronouns_links_and_rollback(tmp_
         timeline_path=bad_tl, run_media_probes=False,
     )
     assert r_bad["overall_status"] == "BLOCK"
-    hv_msgs = " ".join(f["actual"] for f in r_bad["findings"] if f["rule_id"] == "HUMAN_VOICE_TEXT_GATE@1.2.1")
+    hv_msgs = " ".join(f["actual"] for f in r_bad["findings"] if f["rule_id"].startswith("HUMAN_VOICE_TEXT_GATE@"))
     assert "·" in hv_msgs and "→" in hv_msgs and "–" in hv_msgs
 
     # Clean replacements pass!
