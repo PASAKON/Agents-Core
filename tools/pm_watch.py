@@ -748,7 +748,7 @@ def run_tick(
     if locks_dir is None and not os.environ.get("PYTEST_CURRENT_TEST"):
         try:
             from tools import ph_cortex_guard
-            ph_cortex_guard.auto_heal_or_rotate_all(dry_run=dry_run)
+            ph_cortex_guard.tick(dry_run=dry_run)
         except Exception:
             pass
     sync_res = sync_hub_orders(reg, conn=hub_conn, now=now_dt) if not dry_run else {"imported": 0, "skipped": 0, "source_missing": False, "pm_ids": []}

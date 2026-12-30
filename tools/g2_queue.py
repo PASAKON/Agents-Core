@@ -15,6 +15,8 @@ import fcntl
 import json
 import os
 import re
+import secrets
+import stat
 import subprocess
 import sys
 import time
@@ -42,15 +44,58 @@ NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,59}")
 JOB_TIMEOUT_S = 7200
 
 
+def _ensure_dir_mode(path: Path, mode: int) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path, mode)
+    except PermissionError:
+        pass
+
+
 def _read(p: Path) -> dict:
-    return json.loads(p.read_text(encoding="utf-8"))
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(str(p), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"not a regular file: {p}")
+    except Exception:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        return json.loads(fh.read())
 
 
 def _write(p: Path, data: dict) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(f".{p.name}.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(p)
+    payload = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    tmp_name = f".{p.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    dir_fd = os.open(str(p.parent), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    replaced = False
+    try:
+        fd = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o644,
+            dir_fd=dir_fd,
+        )
+        try:
+            os.fchmod(fd, 0o644)
+        except Exception:
+            os.close(fd)
+            raise
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+        os.replace(tmp_name, p.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        replaced = True
+    finally:
+        if not replaced:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        os.close(dir_fd)
 
 
 def _name_from_url(url: str) -> str:
@@ -147,7 +192,7 @@ def run_one(path: Path, send=notify, runner=subprocess.run) -> bool:
     raw: dict = {}
     t0 = time.monotonic()
     log = WORK / "queue" / "logs" / f"{path.stem}.log"
-    log.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_dir_mode(log.parent, 0o2755)
     try:
         raw = _read(path)
         job = check(raw)
@@ -157,7 +202,9 @@ def run_one(path: Path, send=notify, runner=subprocess.run) -> bool:
     except (ValueError, OSError, AttributeError, subprocess.TimeoutExpired) as e:
         job, error = raw if isinstance(raw, dict) else {}, str(e)
     mins = round((time.monotonic() - t0) / 60, 1)
-    _write(WORK / "queue" / ("failed" if error else "done") / path.name, {**job, "minutes": mins, "error": error[:1500]})
+    dest_dir = WORK / "queue" / ("failed" if error else "done")
+    _ensure_dir_mode(dest_dir, 0o2755)
+    _write(dest_dir / path.name, {**job, "minutes": mins, "error": error[:1500]})
     path.unlink()
     if job.get("by") in ROLES:
         if job.get("type") == "transcribe":
@@ -201,7 +248,9 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--max-minutes", type=float, default=110)
     args = ap.parse_args(argv)
     inbox = WORK / "queue" / "inbox"
-    inbox.mkdir(parents=True, exist_ok=True)
+    _ensure_dir_mode(inbox, 0o3775)
+    for sub_name in ("done", "failed", "logs"):
+        _ensure_dir_mode(WORK / "queue" / sub_name, 0o2755)
 
     if args.cmd == "add":
         try:

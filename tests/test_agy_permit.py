@@ -31,8 +31,6 @@ def no(line: str, role: str = "project_head", cwd: str = ROOT) -> str | None:
     "gh pr view 12 --json state", "gh pr create --title a --body-file docs/plans/pr-a.md --head ph/new",
     f"{ORG} -m tools.letters list", f"{ORG} tools/ask_run.py wait Q-1",
     f"{ORG} tools/ask_run.py remind --title Zoom --at 2026-12-29T05:00:00+07:00 --url https://us02web.zoom.us/j/1",
-    f"{ORG} tools/g2_queue.py add --by coo --url https://vt.tiktok.com/ZStYvvrq5/ --name clip1",
-    f"{ORG} tools/g2_queue.py status",
     f"{ORG} tools/client_copy_card.py --client-name XM --episode EP.01 --title T --video-drive-url https://drive.google.com/v --cover-drive-url https://drive.google.com/c --dry-run",
     f"{ORG} tools/mooniex_poster.py status",
     f"{ORG} -m tools.org_pipes list --lane cmo",

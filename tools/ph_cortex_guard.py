@@ -41,8 +41,21 @@ from lib.roles import PH_ROLE  # noqa: E402
 from tools import paseo_ph, ph_fresh  # noqa: E402
 
 PROACTIVE_STEP_THRESHOLD = 2800
+DEFAULT_EPHEMERAL_MAX_IDLE_S = 24 * 3600.0
+STANDING_PH_SIDS = frozenset({"19240a71", "42d94121", "9981093b", "30807fdd", "7d219706"})
+STANDING_PH_PROJECTS = frozenset({
+    "ctodesk",
+    "ctotools",
+    "blackliquidity",
+    "mypasakon",
+    "expertadvisor",
+    "cookierun",
+    "projectmanager",
+    "project_manager",
+})
 TAIL_READ_BYTES = 65536
 SID_FILE_RE = re.compile(rf"^{re.escape(PH_ROLE)}-([0-9a-f]{{8}})\.paseo$")
+REMOTE_FILE_RE = re.compile(rf"^{re.escape(PH_ROLE)}-([0-9a-f]{{8}})\.remote$")
 STEP_INDEX_RE = re.compile(r'"step_index"\s*:\s*(\d+)')
 CORTEX_ERROR_RE = re.compile(
     r"(?:expected tool step at index \d+,\s*got CORTEX_STEP_TYPE_ERROR_MESSAGE"
@@ -361,6 +374,230 @@ def auto_heal_or_rotate_all(
     }
 
 
+def _norm_project_name(name: str) -> str:
+    return re.sub(r"[\s_-]+", "", str(name or "").strip().lower())
+
+
+_STANDING_PROJECTS_NORM = frozenset(_norm_project_name(p) for p in STANDING_PH_PROJECTS)
+
+
+def _parse_any_ts(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        val = float(value)
+        if val <= 0:
+            return None
+        return val / 1000.0 if val > 1e12 else val
+    s = str(value).strip()
+    if not s:
+        return None
+    if s.isdigit():
+        return _parse_any_ts(int(s))
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _last_activity_ts(
+    sid: str,
+    locks: Path,
+    brain_dir: Path,
+    info: dict[str, Any] | None,
+) -> float | None:
+    candidates: list[float] = []
+    for ext in (".paseo", ".remote", ".agy_conv", ".host", ".uuid"):
+        p = locks / f"{PH_ROLE}-{sid}{ext}"
+        try:
+            if p.is_file():
+                candidates.append(p.stat().st_mtime)
+        except OSError:
+            continue
+    conv_file = locks / f"{PH_ROLE}-{sid}.agy_conv"
+    if conv_file.is_file():
+        try:
+            rec = json.loads(conv_file.read_text(encoding="utf-8"))
+            conv_id = str(rec.get("conversation_id") or "").strip() if isinstance(rec, dict) else ""
+            if conv_id:
+                tpath = brain_dir / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+                if tpath.is_file():
+                    candidates.append(tpath.stat().st_mtime)
+        except (OSError, ValueError):
+            pass
+    if isinstance(info, dict):
+        for key in (
+            "lastActivityAt",
+            "LastActivityAt",
+            "updatedAt",
+            "UpdatedAt",
+            "lastMessageAt",
+            "LastMessageAt",
+        ):
+            ts = _parse_any_ts(info.get(key))
+            if ts is not None:
+                candidates.append(ts)
+    return max(candidates) if candidates else None
+
+
+def sweep_idle_ephemeral_phs(
+    *,
+    max_idle_s: float = DEFAULT_EPHEMERAL_MAX_IDLE_S,
+    locks_dir: Path | None = None,
+    brain_dir: Path | None = None,
+    dry_run: bool = False,
+    inspect_fn: Callable[[str], dict[str, Any] | None] | None = None,
+    closer_fn: Callable[[str], dict[str, Any]] | None = None,
+    now_ts: float | None = None,
+) -> list[dict[str, Any]]:
+    """Auto-close non-standing ephemeral Shadow Tabs idle > max_idle_s (default 24h) and prune orphan .remote locks."""
+    locks = Path(locks_dir) if locks_dir is not None else paseo_ph.LOCKS_DIR
+    if not locks.is_dir():
+        return []
+    bdir = Path(brain_dir) if brain_dir is not None else _default_brain_dir()
+    inspector = inspect_fn or _default_inspect
+    closer = closer_fn or paseo_ph.close_shadow_ph
+    now = float(now_ts if now_ts is not None else datetime.now(timezone.utc).timestamp())
+
+    sids: set[str] = set()
+    for p in locks.iterdir():
+        m = SID_FILE_RE.match(p.name) or REMOTE_FILE_RE.match(p.name)
+        if m:
+            sids.add(m.group(1))
+
+    actions: list[dict[str, Any]] = []
+    for sid in sorted(sids):
+        if sid in STANDING_PH_SIDS:
+            continue
+        proj_file = locks / f"{PH_ROLE}-{sid}.project"
+        project = proj_file.read_text(encoding="utf-8").strip() if proj_file.is_file() else ""
+        if project and _norm_project_name(project) in _STANDING_PROJECTS_NORM:
+            continue
+
+        paseo_file = locks / f"{PH_ROLE}-{sid}.paseo"
+        remote_file = locks / f"{PH_ROLE}-{sid}.remote"
+        host_file = locks / f"{PH_ROLE}-{sid}.host"
+        uuid_file = locks / f"{PH_ROLE}-{sid}.uuid"
+
+        # Case 1: orphan .remote lock with no .paseo and no .uuid lockfile
+        if remote_file.is_file() and not paseo_file.is_file() and not uuid_file.is_file():
+            try:
+                idle_s = max(0.0, now - remote_file.stat().st_mtime)
+            except OSError:
+                continue
+            if idle_s > max_idle_s:
+                if not dry_run:
+                    remote_file.unlink(missing_ok=True)
+                    host_file.unlink(missing_ok=True)
+                actions.append({
+                    "action": "cleaned_orphan_remote",
+                    "sid": sid,
+                    "project": project,
+                    "idle_hours": round(idle_s / 3600.0, 2),
+                    "dry_run": bool(dry_run),
+                })
+            continue
+
+        # Case 2: active/parked ephemeral PH lock -> inspect status & last activity
+        agent_id = paseo_ph.read_claim(sid, locks, PH_ROLE) or ""
+        info = inspector(agent_id) if (agent_id and paseo_ph._ID_RE.fullmatch(agent_id)) else None
+        status = str((info or {}).get("Status") or (info or {}).get("status") or "").strip().lower()
+        if status in ("running", "permission"):
+            continue
+        last_ts = _last_activity_ts(sid, locks, bdir, info)
+        if last_ts is None:
+            continue
+        idle_s = max(0.0, now - last_ts)
+        if idle_s <= max_idle_s:
+            continue
+
+        idle_h = round(idle_s / 3600.0, 2)
+        if dry_run:
+            actions.append({
+                "action": "would_close_idle_ephemeral",
+                "sid": sid,
+                "project": project,
+                "idle_hours": idle_h,
+                "dry_run": True,
+            })
+            continue
+
+        try:
+            res = closer(sid)
+        except Exception as exc:  # noqa: BLE001 -- keep loop resilient
+            actions.append({
+                "action": "close_failed",
+                "sid": sid,
+                "project": project,
+                "idle_hours": idle_h,
+                "error": f"{type(exc).__name__}: {exc}",
+            })
+            continue
+        if isinstance(res, dict) and res.get("closed") is True:
+            remote_file.unlink(missing_ok=True)
+            host_file.unlink(missing_ok=True)
+            paseo_file.unlink(missing_ok=True)
+            actions.append({
+                "action": "closed_idle_ephemeral",
+                "sid": sid,
+                "project": project,
+                "idle_hours": idle_h,
+                "result": res,
+            })
+        else:
+            actions.append({
+                "action": "close_unverified",
+                "sid": sid,
+                "project": project,
+                "idle_hours": idle_h,
+                "result": res,
+            })
+    return actions
+
+
+def tick(
+    *,
+    locks_dir: Path | None = None,
+    brain_dir: Path | None = None,
+    root: Path = ROOT,
+    threshold: int = PROACTIVE_STEP_THRESHOLD,
+    max_idle_s: float = DEFAULT_EPHEMERAL_MAX_IDLE_S,
+    dry_run: bool = False,
+    inspect_fn: Callable[[str], dict[str, Any] | None] | None = None,
+    fresh_fn: Callable[..., dict[str, Any]] | None = None,
+    closer_fn: Callable[[str], dict[str, Any]] | None = None,
+    notify_fn: Callable[[str, Path, dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Combined zero-model guard tick: Cortex auto-heal/rotate + >24h ephemeral Shadow Tab TTL sweep."""
+    heal_res = auto_heal_or_rotate_all(
+        locks_dir=locks_dir,
+        brain_dir=brain_dir,
+        root=root,
+        threshold=threshold,
+        dry_run=dry_run,
+        inspect_fn=inspect_fn,
+        fresh_fn=fresh_fn,
+        notify_fn=notify_fn,
+    )
+    swept: list[dict[str, Any]] = []
+    sweep_error = ""
+    try:
+        swept = sweep_idle_ephemeral_phs(
+            max_idle_s=max_idle_s,
+            locks_dir=locks_dir,
+            brain_dir=brain_dir,
+            dry_run=dry_run,
+            inspect_fn=inspect_fn,
+            closer_fn=closer_fn,
+        )
+    except Exception as exc:  # noqa: BLE001 -- never crash pm_watch
+        sweep_error = f"{type(exc).__name__}: {exc}"
+    return {**heal_res, "swept": swept, "sweep_error": sweep_error}
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m tools.ph_cortex_guard")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -374,7 +611,23 @@ def main(argv: list[str] | None = None) -> int:
     ph.add_argument("--dry-run", action="store_true")
     ph.add_argument("--json", action="store_true")
 
+    sw = sub.add_parser("sweep", help="auto-close non-standing ephemeral Shadow Tabs idle > max-idle-hours")
+    sw.add_argument("--max-idle-hours", type=float, default=24.0)
+    sw.add_argument("--dry-run", action="store_true")
+    sw.add_argument("--json", action="store_true")
+
     args = ap.parse_args(argv)
+    if args.cmd == "sweep":
+        actions = sweep_idle_ephemeral_phs(
+            max_idle_s=float(args.max_idle_hours) * 3600.0,
+            dry_run=bool(args.dry_run),
+        )
+        if args.json:
+            print(json.dumps({"swept": actions}, ensure_ascii=False, indent=2))
+        else:
+            for row in actions:
+                print(f"{row['action']} {PH_ROLE}-{row['sid']} ({row.get('project') or '?'}) idle={row.get('idle_hours')}h")
+        return 0
     if args.cmd == "scan":
         res = auto_heal_or_rotate_all(threshold=args.threshold, dry_run=True)
     else:

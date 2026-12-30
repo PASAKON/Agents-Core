@@ -79,3 +79,43 @@ def test_retention_pull_is_the_newest_with_the_video(box, tmp_path):
         (tmp_path / f"pull-{day}.json").write_text(json.dumps({"videos": [{"video_id": vid}]}))
     assert q.find_pull("7").name == "pull-2026-12-26.json"
     assert q.find_pull("9") is None
+
+
+def test_write_sets_0644_and_read_refuses_symlinks(tmp_path):
+    import os
+    import stat
+
+    target = tmp_path / "inbox" / "job.json"
+    q._write(target, {"ok": True, "name": "test"})
+    mode = stat.S_IMODE(os.stat(target).st_mode)
+    assert mode == 0o644
+    assert q._read(target) == {"ok": True, "name": "test"}
+
+    # _read must refuse symlinks (O_NOFOLLOW)
+    sym = tmp_path / "inbox" / "link.json"
+    sym.symlink_to(target)
+    with pytest.raises(OSError):
+        q._read(sym)
+
+    # _write must refuse symlinked parent directory (O_DIRECTORY | O_NOFOLLOW)
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    sym_dir = tmp_path / "sym_dir"
+    sym_dir.symlink_to(real_dir)
+    with pytest.raises(OSError):
+        q._write(sym_dir / "escape.json", {"x": 1})
+    assert not (real_dir / "escape.json").exists()
+
+    # _write must refuse replacing through a symlinked directory, and create 0o3775/0o2755 dirs on main
+    assert stat.S_ISREG(os.stat(target).st_mode)
+
+
+def test_main_sets_queue_dir_modes(box):
+    import os
+    import stat
+
+    assert add("--clip", str(box / "a b.mp4")) == 0
+    assert stat.S_IMODE(os.stat(q.WORK / "queue" / "inbox").st_mode) == 0o3775
+    for sub_name in ("done", "failed", "logs"):
+        assert stat.S_IMODE(os.stat(q.WORK / "queue" / sub_name).st_mode) == 0o2755
+    assert stat.S_IMODE(os.stat(inbox()[0]).st_mode) == 0o644

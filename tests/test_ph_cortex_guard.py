@@ -179,3 +179,127 @@ def test_agy_permit_allows_clevel_ph_fresh_and_ph_cortex_guard_only():
         )
         is not None
     )
+
+
+def _age_file(path: Path, hours_ago: float, now_ts: float) -> None:
+    import os
+    ts = now_ts - (hours_ago * 3600.0)
+    os.utime(path, (ts, ts))
+
+
+def test_sweep_idle_ephemeral_phs_closes_only_stale_non_standing(tmp_path: Path):
+    locks = tmp_path / "state" / "locks"
+    brain = tmp_path / "brain"
+    now_ts = 1_800_000_000.0
+
+    # 1. Idle >24h ephemeral PH (4beb44a4 CmoFlowBroll) -> MUST close + clean remnants
+    _seed_ph_locks(
+        locks,
+        brain,
+        sid="4beb44a4",
+        project="CmoFlowBroll",
+        agent_id="11111111-2222-3333-4444-555555555555",
+        conv_id="aaaa1111-2222-3333-4444-555555555555",
+        transcript_lines=[{"step_index": 100, "type": "PLANNER_RESPONSE"}],
+    )
+    (locks / "project_head-4beb44a4.remote").write_text("winbox\n", encoding="utf-8")
+    (locks / "project_head-4beb44a4.host").write_text("winbox\n", encoding="utf-8")
+    for p in locks.glob("project_head-4beb44a4.*"):
+        _age_file(p, 30.0, now_ts)
+    _age_file(
+        brain / "aaaa1111-2222-3333-4444-555555555555" / ".system_generated" / "logs" / "transcript.jsonl",
+        30.0,
+        now_ts,
+    )
+
+    # 2. All 5 standing PH SIDs idle >48h -> MUST NEVER close
+    for standing_sid in ("19240a71", "42d94121", "9981093b", "30807fdd", "7d219706"):
+        _seed_ph_locks(
+            locks,
+            brain,
+            sid=standing_sid,
+            project=f"Stand{standing_sid}",
+            agent_id=f"{standing_sid}-2222-3333-4444-555555555555",
+            conv_id=f"conv{standing_sid[:4]}-2222-3333-4444-555555555555",
+            transcript_lines=[{"step_index": 10, "type": "PLANNER_RESPONSE"}],
+        )
+        for p in locks.glob(f"project_head-{standing_sid}.*"):
+            _age_file(p, 60.0, now_ts)
+        _age_file(
+            brain / f"conv{standing_sid[:4]}-2222-3333-4444-555555555555" / ".system_generated" / "logs" / "transcript.jsonl",
+            60.0,
+            now_ts,
+        )
+
+    # 3. Standing project name idle >48h -> MUST NEVER close
+    _seed_ph_locks(
+        locks,
+        brain,
+        sid="deadbeef",
+        project="ProjectManager",
+        agent_id="22222222-2222-3333-4444-555555555555",
+        conv_id="bbbb1111-2222-3333-4444-555555555555",
+        transcript_lines=[{"step_index": 10, "type": "PLANNER_RESPONSE"}],
+    )
+    for p in locks.glob("project_head-deadbeef.*"):
+        _age_file(p, 60.0, now_ts)
+    _age_file(
+        brain / "bbbb1111-2222-3333-4444-555555555555" / ".system_generated" / "logs" / "transcript.jsonl",
+        60.0,
+        now_ts,
+    )
+
+    # 4. Running ephemeral PH idle >48h -> MUST NEVER close
+    _seed_ph_locks(
+        locks,
+        brain,
+        sid="cafebabe",
+        project="EphemeralBusy",
+        agent_id="33333333-2222-3333-4444-555555555555",
+        conv_id="cccc1111-2222-3333-4444-555555555555",
+        transcript_lines=[{"step_index": 10, "type": "PLANNER_RESPONSE"}],
+    )
+    for p in locks.glob("project_head-cafebabe.*"):
+        _age_file(p, 60.0, now_ts)
+    _age_file(
+        brain / "cccc1111-2222-3333-4444-555555555555" / ".system_generated" / "logs" / "transcript.jsonl",
+        60.0,
+        now_ts,
+    )
+
+    # 5. Orphan .remote >24h with no .paseo/.uuid -> cleaned
+    orphan_rem = locks / "project_head-f00dbabe.remote"
+    orphan_host = locks / "project_head-f00dbabe.host"
+    orphan_rem.write_text("mac\n", encoding="utf-8")
+    orphan_host.write_text("mac\n", encoding="utf-8")
+    _age_file(orphan_rem, 30.0, now_ts)
+
+    closed: list[str] = []
+
+    def fake_inspect(aid: str) -> dict:
+        if aid.startswith("33333333"):
+            return {"id": aid, "status": "running", "archived": False}
+        return {"id": aid, "status": "idle", "archived": False}
+
+    def fake_close(s: str) -> dict:
+        closed.append(s)
+        return {"closed": True, "verified": True, "ph_sid": s}
+
+    actions = ph_cortex_guard.sweep_idle_ephemeral_phs(
+        locks_dir=locks,
+        brain_dir=brain,
+        now_ts=now_ts,
+        inspect_fn=fake_inspect,
+        closer_fn=fake_close,
+    )
+    assert closed == ["4beb44a4"]
+    assert not (locks / "project_head-4beb44a4.remote").exists()
+    assert not (locks / "project_head-4beb44a4.host").exists()
+    assert not (locks / "project_head-4beb44a4.paseo").exists()
+    assert not orphan_rem.exists()
+    assert not orphan_host.exists()
+    by_sid = {a["sid"]: a["action"] for a in actions}
+    assert by_sid == {
+        "4beb44a4": "closed_idle_ephemeral",
+        "f00dbabe": "cleaned_orphan_remote",
+    }
