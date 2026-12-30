@@ -191,3 +191,48 @@ def test_account_switch_cancels_pending_command_on_previous_account():
     sw = sim.router.switch_user_account(user_id="U_TESTER_A", target_account_ref=acc2)
     assert p["command_id"] in sw["cancelled_command_ids"]
     assert sim.router.get_command(p["command_id"]).state == CommandState.CANCELLED
+
+
+def test_premature_ack_before_confirmation_is_ignored_without_mutation():
+    sim = OfflineSimulator()
+    acc_ref = _setup_verified_user(sim)
+    params = _issue_pause(sim, acc_ref, "before-confirm")
+    cmd_id = params["command_id"]
+
+    # Account starts running; command is issued but NOT confirmed/dispatched yet.
+    acct_before = sim.router.get_account_for_user("U_TESTER_A", acc_ref)
+    assert acct_before.snapshot.ea_state == "running"
+    cmd_before = sim.router.get_command(cmd_id)
+    assert cmd_before is not None
+    assert cmd_before.confirmed is False
+    assert cmd_before.executed_count == 0
+
+    # Premature ACK (accepted=True and accepted=False) MUST be ignored with zero mutation.
+    cmd_after, changed, flex = sim.router.receive_ea_ack(cmd_id, accepted=True)
+    assert changed is False
+    assert cmd_after.state == CommandState.PENDING
+    assert cmd_after.acked_at is None
+    assert cmd_after.can_report_success() is False
+    assert "ยังไม่สำเร็จจนกว่าจะได้รับ ACK" in json.dumps(flex, ensure_ascii=False)
+    assert sim.router.get_account_for_user("U_TESTER_A", acc_ref).snapshot.ea_state == "running"
+
+    cmd_nack, changed_nack, _ = sim.router.receive_ea_ack(cmd_id, accepted=False)
+    assert changed_nack is False
+    assert cmd_nack.state == CommandState.PENDING
+
+    # Normal flow still works once the user confirms & dispatches, then ACK arrives.
+    dec_confirm = sim.send_webhook(
+        [{
+            "type": "postback",
+            "webhookEventId": "ev-confirm-after-premature-ack",
+            "timestamp": 2,
+            "replyToken": "rt-ok",
+            "source": {"type": "user", "userId": "U_TESTER_A"},
+            "postback": {"data": urllib.parse.urlencode(params)},
+        }]
+    )
+    assert dec_confirm.ea_commands_triggered == 1
+    cmd_ack, changed_ok, _ = sim.router.receive_ea_ack(cmd_id, accepted=True)
+    assert changed_ok is True
+    assert cmd_ack.state == CommandState.ACKNOWLEDGED
+    assert sim.router.get_account_for_user("U_TESTER_A", acc_ref).snapshot.ea_state == "paused"

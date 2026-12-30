@@ -367,6 +367,17 @@ class WebhookRouter:
             if cmd.is_expired(now_ts):
                 cmd.transition(CommandState.EXPIRED, now_ts=now_ts, reason="ack_after_expiry")
                 return cmd, True, build_execution_result_flex(command=cmd, now_ts=now_ts)
+            if not cmd.confirmed or command_id not in self._executed_command_ids or cmd.executed_count < 1:
+                # Reject premature ACK before user confirmation & dispatch; zero state or account mutation.
+                self._log(
+                    "ea_ack_rejected_unconfirmed",
+                    user_id=cmd.user_id,
+                    masked_account=cmd.account_key.masked,
+                    command_id=cmd.command_id,
+                    state=cmd.state.value,
+                    reason="ack_before_confirm",
+                )
+                return cmd, False, build_execution_result_flex(command=cmd, now_ts=now_ts)
             if accepted:
                 cmd.transition(CommandState.ACKNOWLEDGED, now_ts=now_ts, reason=reason)
                 acct = self._accounts_by_ref.get(cmd.account_ref)

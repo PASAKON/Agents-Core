@@ -1036,7 +1036,7 @@
       var okBtn = el.querySelector('[data-ack="ok"]');
       if (okBtn) {
         okBtn.addEventListener("click", function () {
-          if (cmd.state !== "pending") return;
+          if (cmd.state !== "pending" || !cmd.confirmed) return;
           cmd.state = "acknowledged";
           cmd.reason = "ea_ack";
           cmd.updatedAt = nowTH();
@@ -1054,7 +1054,7 @@
       var rejBtn = el.querySelector('[data-ack="rej"]');
       if (rejBtn) {
         rejBtn.addEventListener("click", function () {
-          if (cmd.state !== "pending") return;
+          if (cmd.state !== "pending" || !cmd.confirmed) return;
           cmd.state = "rejected";
           cmd.reason = "ea_rejected";
           cmd.updatedAt = nowTH();
