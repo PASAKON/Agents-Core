@@ -971,3 +971,30 @@ def test_copy_post_pinned_comment_validation_and_numbered_wrapper_gate():
             ask_run.validate_card_template("copy_post", {**base, "caption_text": bad})
         with pytest.raises(ask_run.Refused, match="numbered_wrapper_not_allowed"):
             ask_run.validate_card_template("copy_post", {**base, "pinned_comment_text": bad})
+
+
+def test_review_lunar_audit_validation_and_batch_file_max():
+    assert ask_run.BATCH_FILE_MAX == 256 * 1024
+    la = {
+        "v": 2,
+        "style": "A",
+        "channel": "@black_liquidity",
+        "item_kind": "uncertain",
+        "confidence_score": 42,
+        "turns": [{"role": "customer", "text": "hello", "target": True, "is_code": False, "attachments": []}],
+    }
+    base = {"title": "BL Uncertain", "duration": "1 item", "checks": ["uncertain"]}
+    tpl, out = ask_run.validate_card_template("review", {**base, "lunar_audit": la})
+    assert tpl == "review" and out["lunar_audit"] == la
+
+    # None is allowed (optional field omitted/null)
+    _, out_none = ask_run.validate_card_template("review", {**base, "lunar_audit": None})
+    assert out_none["lunar_audit"] is None
+
+    # Non-dict rejected
+    with pytest.raises(ask_run.Refused, match="invalid_template_field: lunar_audit"):
+        ask_run.validate_card_template("review", {**base, "lunar_audit": ["not", "a", "dict"]})
+
+    # Oversized (> 12288 UTF-8 bytes) rejected
+    with pytest.raises(ask_run.Refused, match="invalid_template_field: lunar_audit"):
+        ask_run.validate_card_template("review", {**base, "lunar_audit": {"blob": "ก" * 4200}})

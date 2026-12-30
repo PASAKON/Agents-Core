@@ -182,7 +182,7 @@ GROUP_ITEM_KEYS = (
     "question", "why", "options", "recommended", "free_text",
     "what", "does", "impact", "template", "fields", "media", "delivery",
 )
-BATCH_FILE_MAX = 64 * 1024
+BATCH_FILE_MAX = 256 * 1024
 
 DEFAULT_RISK = "amber"          # DESIGN §6 signature: risk="amber"
 DEFAULT_TIMEOUT_S = 300         # DESIGN §4: 300 s run timeout
@@ -1001,7 +1001,7 @@ CARD_TEMPLATES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "post": (("title", "channel", "when", "hashtags"), ("duration", "media_url")),
     "copy_post": (("title", "channel", "episode", "timing_post", "caption_text"), ("publish_id", "media_url", "pinned_comment_text")),
     "client_copy": (("title", "client_name", "episode", "video_drive_url", "cover_drive_url", "copy_text"), ("media_url",)),
-    "review": (("title", "duration", "checks"), ("media_url", "round")),
+    "review": (("title", "duration", "checks"), ("media_url", "round", "lunar_audit")),
     "pick": (("options",), ("recommended", "note", "title")),
     "ask": (("title", "options"), ("recommended", "note")),
     "deploy": (("title", "before", "after", "checks"), ("downtime",)),
@@ -1015,6 +1015,7 @@ CARD_TEMPLATES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "custom": (("title", "pieces", "reason"), ()),
 }
 DELIVERY_MODES = ("wake", "quiet")
+REVIEW_LUNAR_AUDIT_MAX_BYTES = 12288
 COPY_POST_CAPTION_MAX = 2200
 COPY_POST_PINNED_COMMENT_MAX = 1000
 _NUMBERED_WRAPPER_RE = re.compile(r"(?:^|\n)\s*\[(?:1|2)\]")
@@ -1132,6 +1133,12 @@ def validate_card_template(template: Any, fields: Any) -> tuple[str | None, dict
                 )
     if template == "client_copy":
         check_client_copy_fields(fields)
+    if template == "review" and fields.get("lunar_audit") is not None:
+        la = fields["lunar_audit"]
+        if not isinstance(la, dict) or len(json.dumps(la, ensure_ascii=False).encode("utf-8")) > REVIEW_LUNAR_AUDIT_MAX_BYTES:
+            raise Refused(
+                f"invalid_template_field: lunar_audit must be an object <= {REVIEW_LUNAR_AUDIT_MAX_BYTES} bytes"
+            )
     if template == "custom":
         if not isinstance(fields.get("reason"), str) or not fields["reason"].strip():
             raise Refused("missing_template_field: reason (required for custom)")

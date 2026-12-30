@@ -482,3 +482,107 @@ def test_v2_2x2_confidence_matrix_and_weekly_breakdown(tmp_path: Path) -> None:
     assert ws["by_item_kind"]["uncertain"]["count"] == 2
     assert ws["matrix_counts"]["overconfident_critical"] == 1
     assert ws["matrix_counts"]["confidence_boost"] == 1
+
+
+def test_style_a_payload_across_dm_uncertain_comment_and_prepare_group(tmp_path: Path) -> None:
+    from tools import ask_run
+
+    png = tmp_path / "card.png"
+    png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
+    cases = [
+        {
+            "channel": "@mooniex",
+            "item_kind": "message",
+            "confidence_score": 88,
+            "confidence_tier": "high",
+            "confidence_reason": "clean closing",
+            "context_summary": "เปิดพอร์ตไว้แล้ว",
+            "updated_at": "2026-12-30T12:42:00Z",
+            "target_turn_indices": [1, 2],
+            "messages": [
+                {"role": "customer", "text": "ขอโค้ดหน่อย โทร 081-234-5678"},
+                {"role": "assistant", "text": "ใช้โค้ดนี้ได้เลยครับ"},
+                {"role": "lunar", "text": "QPHQ7"},
+            ],
+            "media_attachments": [],
+        },
+        {
+            "channel": "@black_liquidity",
+            "item_kind": "uncertain",
+            "confidence_score": 42,
+            "confidence_tier": "low",
+            "confidence_reason": "ลูกค้าแชร์คลิปมาถาม",
+            "context_summary": "บริบทก่อนหน้า",
+            "updated_at": "2026-12-30T12:45:00Z",
+            "target_turn_indices": [1],
+            "messages": [
+                {"role": "customer", "text": "สวัสดีครับ"},
+                {"role": "customer", "text": "คลิปนี้จริงไหมครับ"},
+                {"role": "lunar", "text": "ขอเช็คสักครู่นะครับ"},
+            ],
+            "media_attachments": [{"kind": "video", "label": "คลิป TikTok", "summary": "เทรดทองแม่นขึ้น 70%"}],
+        },
+        {
+            "channel": "@mypasakon",
+            "item_kind": "comment",
+            "confidence_score": 86,
+            "confidence_tier": "high",
+            "confidence_reason": "comment reply sent",
+            "post_title": "เทรดทองแม่นขึ้นตั้ง 70% แต่พอร์ตโตช้ากว่าเดิม",
+            "author": "@user_123491",
+            "comment_text": "มือใหม่อยากได้ชีททอง1 ติดต่อ 089-111-2222",
+            "reply_text": "ทักแชทช่องได้เลยครับ",
+            "updated_at": "2026-12-30T13:00:00Z",
+            "messages": [
+                {"role": "customer", "text": "มือใหม่อยากได้ชีททอง1 ติดต่อ 089-111-2222"},
+                {"role": "lunar", "text": "ทักแชทช่องได้เลยครับ"},
+            ],
+            "media_attachments": [],
+        },
+    ]
+
+    items = audit.build_audit_group_items(cases, [png, png, png], date_str="2026-12-30")
+    assert len(items) == 3
+
+    args = ask_run._parser().parse_args(
+        ["ask", "--batch", "-", "--quiet", "--session", "coo-t", "--role", "coo", "--host", "contabo"]
+    )
+    payload = ask_run.prepare_question_group(items, args)
+    assert payload["delivery"] == "quiet"
+    assert len(payload["questions"]) == 3
+
+    # 1. LINE OA DM message with standalone code bubble + PII redaction
+    la0 = payload["questions"][0]["fields"]["lunar_audit"]
+    assert la0["v"] == 2 and la0["style"] == "A"
+    assert la0["index"] == 1 and la0["total"] == 3
+    assert la0["tab_label"] == "MX LINE"
+    assert la0["surface_label"] == "LINE OA"
+    assert la0["bucket_label"] == "สุ่มประจำวัน"
+    assert la0["confidence_tier_th"] == "สูง"
+    assert la0["action_hint"] == "ถ้าตอบผิด 1-2★ = แก้ด่วน CRITICAL"
+    assert la0["spotlight_time"] == "19:42"
+    assert "081-234-5678" not in la0["turns"][0]["text"] and "[PHONE]" in la0["turns"][0]["text"]
+    assert la0["turns"][2]["is_code"] is True and la0["turns"][2]["target"] is True
+
+    # 2. Uncertain TikTok DM with media attachment on first target customer turn
+    la1 = payload["questions"][1]["fields"]["lunar_audit"]
+    assert la1["tab_label"] == "น่าสงสัย 42%"
+    assert la1["surface_label"] == "TikTok DM"
+    assert la1["bucket_label"] == "เคสน่าสงสัย"
+    assert la1["confidence_tier_th"] == "ต่ำ"
+    assert la1["action_hint"] == "4-5★ เสริมมั่นใจ / 1-3★ ปรับสอน"
+    assert len(la1["turns"][1]["attachments"]) == 1
+    assert la1["turns"][1]["attachments"][0]["kind"] == "video"
+
+    # 3. Public comment reply with masked author, source_video, auto_gate_summary, PII redaction
+    la2 = payload["questions"][2]["fields"]["lunar_audit"]
+    assert la2["tab_label"] == "MPK เมนต์"
+    assert la2["surface_label"] == "คอมเมนต์สาธารณะ"
+    assert la2["source_video"]["title"].startswith("เทรดทองแม่นขึ้น")
+    assert "***" in la2["comment_author"] and "123491" not in la2["comment_author"]
+    assert "089-111-2222" not in la2["comment_text"] and "[PHONE]" in la2["comment_text"]
+    assert la2["reply_author"] == "LuNar ตอบกลับในนาม @mypasakon"
+    assert la2["auto_gate_summary"] == "ตรวจอัตโนมัติผ่าน: ปลอดลิงก์ดิบ, ปลอด % รีเบต"
+    for q in payload["questions"]:
+        raw_bytes = len(json.dumps(q["fields"]["lunar_audit"], ensure_ascii=False).encode("utf-8"))
+        assert raw_bytes <= 12288
