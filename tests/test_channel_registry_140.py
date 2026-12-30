@@ -183,9 +183,11 @@ def test_mypasakon_dm_channel_isolation_and_keywords() -> None:
     cfg = load_dm_config(mpk.config_path)
     assert cfg["browser"]["cdp_url"] == "http://127.0.0.1:9292"
     assert cfg["browser"]["home_lock_key"] == "home:contabo:9292"
-    for kw in ("mypasakoncta", "ชีททอง1", "อินดิเคเตอร์", "อีบุ๊ก", "คอร์สฟรี"):
+    for kw in ("mypasakoncta", "อินดิเคเตอร์", "อีบุ๊ก", "คอร์สฟรี"):
         hit = match_intent(kw, cfg)
         assert hit.matched and hit.intent == "value_magnet", f"expected value_magnet for {kw}, got {hit}"
+    sg1_hit = match_intent("ชีททอง1", cfg)
+    assert sg1_hit.matched and sg1_hit.intent == "sheet_gold_1", f"expected sheet_gold_1, got {sg1_hit}"
 
 
 def test_mypasakon_lunar_and_offense_have_zero_bl_bleed() -> None:

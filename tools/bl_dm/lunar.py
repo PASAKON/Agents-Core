@@ -727,13 +727,46 @@ MIGRATION_FAILED_RE = re.compile(
 
 MT5_ID_RE = re.compile(r"(?<!\d)(\d{6,10})(?!\d)")
 KNOWN_NON_ACCOUNT_NUMBERS = {"769658"}
+SHEET_GOLD_1_RE = re.compile(r"ชีททอง\s*1", re.IGNORECASE)
+VISION_READ_PREFIX_RE = re.compile(r"^\s*\[GEMINI_VISION_SCREEN_READ\]", re.IGNORECASE)
+THIRD_PARTY_MT5_SERVER_RE = re.compile(
+    r"\b(?:HFMarkets[A-Za-z0-9_-]*|HFM(?:arkets)?[-A-Za-z0-9_]*|ICMarkets[A-Za-z0-9_-]*|"
+    r"FBS[-A-Za-z0-9_]*|OctaFX[A-Za-z0-9_-]*|Pepperstone[A-Za-z0-9_-]*|Vantage[A-Za-z0-9_-]*|"
+    r"Tickmill[A-Za-z0-9_-]*|FXTM[-A-Za-z0-9_]*|OANDA[-A-Za-z0-9_]*|Eightcap[A-Za-z0-9_-]*|"
+    r"ThinkMarkets[A-Za-z0-9_-]*|IUX(?:Markets)?[A-Za-z0-9_-]*|GMI(?:Markets)?[A-Za-z0-9_-]*|"
+    r"RoboForex[A-Za-z0-9_-]*|JustMarkets[A-Za-z0-9_-]*|LiteFinance[A-Za-z0-9_-]*|"
+    r"Weltrade[A-Za-z0-9_-]*|Connext(?:FX)?[A-Za-z0-9_-]*)\b",
+    re.IGNORECASE,
+)
+SUPPORTED_MT5_SERVER_RE = re.compile(
+    r"\b(?:Exness(?:-MT[45][A-Za-z0-9_-]*)?|XM(?:Global(?:-MT[45][A-Za-z0-9_-]*)?)?)\b",
+    re.IGNORECASE,
+)
 
 EXNESS_PENDING_3D_RE = re.compile(
     r"(?:เพิ่ง(?:กด|ส่ง|แจ้ง)?ย้าย|ย้ายเมื่อกี้|รออนุมัติ|รอ\s*3\s*วัน|ภายใน\s*3\s*วัน|1-3\s*วันทำการ|ส่งคำขอย้ายแล้ว|กำลังรออนุมัติ)",
     re.IGNORECASE,
 )
+EXNESS_EMAIL_DENIED_OR_WAITING_RE = re.compile(
+    r"(?:ยังไม่ได้รับ|ไม่ได้รับ(?:อีเมล|เมล)?|ยังไม่มา|ยังไม่อนุมัติ|ให้รออีก|รออีก\s*\d+\s*วัน|ยังต้องรอ|กำลังรออนุมัติ)",
+    re.IGNORECASE,
+)
 EXNESS_EMAIL_APPROVED_RE = re.compile(
-    r"(?:ได้รับอีเมล|ได้รับเมล|เมลยืนยันมาแล้ว|อีเมลอนุมัติ|อนุมัติแล้ว|ย้ายสำเร็จแล้ว|ย้ายผ่านแล้ว)",
+    r"(?<!ยังไม่)(?<!ยังมิได้)(?<!ไม่ได้)(?<!ไม่)(?<!ถ้า)(?<!หาก)(?<!เมื่อ)(?<!พอ)(?<!รอให้)"
+    r"(?:ได้รับอีเมล|ได้รับเมล|เมลยืนยันมาแล้ว|อีเมลอนุมัติ|อนุมัติแล้ว|ย้ายสำเร็จแล้ว|ย้ายผ่านแล้ว)"
+    r"(?!\s*(?:แล้ว)?\s*(?:หรือยัง|ไหม|มั้ย|มั๊ย))",
+    re.IGNORECASE,
+)
+_EXNESS_COND_OR_NEG_PREFIX_RE = re.compile(
+    r"(?:ยังไม่|ไม่ได้|ยังมิได้|ไม่เคย|ถ้า|หาก|เมื่อ|พอ|รอให้|รอก่อน|ต้องรอ|เผื่อ)\s*$",
+    re.IGNORECASE,
+)
+_EXNESS_QUESTION_SUFFIX_RE = re.compile(
+    r"^\s*(?:แล้ว)?\s*(?:หรือยัง|ไหม|มั้ย|มั๊ย|หรือเปล่า|รึเปล่า|\?|？)",
+    re.IGNORECASE,
+)
+_EXNESS_PARTNER_CHANGE_APPROVAL_RE = re.compile(
+    r"(?:เปลี่ยน\s*partner|ย้าย\s*partner|ย้ายพาร์ทเนอร์|เปลี่ยนพาร์ทเนอร์|partner\s*change|เปลี่ยน\s*ib|ย้าย\s*ib)",
     re.IGNORECASE,
 )
 ADMIN_ASKED_EXNESS_EMAIL_CONFIRM_RE = re.compile(
@@ -906,13 +939,138 @@ def _detect_broker_in_text(text: str) -> str | None:
     return None
 
 
-def _extract_mt5_id(text: str) -> str | None:
-    for match in MT5_ID_RE.finditer(text):
-        candidate = match.group(1)
-        if candidate in KNOWN_NON_ACCOUNT_NUMBERS:
+def _has_positive_exness_email_approval(text: str) -> bool:
+    """True only when `text` contains a non-negated, non-conditional, non-question Exness approval phrase."""
+    if not text:
+        return False
+    for m in EXNESS_EMAIL_APPROVED_RE.finditer(text):
+        prefix = text[max(0, m.start() - 24):m.start()]
+        suffix = text[m.end():m.end() + 20]
+        if _EXNESS_COND_OR_NEG_PREFIX_RE.search(prefix):
             continue
-        return candidate
-    return None
+        if _EXNESS_QUESTION_SUFFIX_RE.search(suffix):
+            continue
+        return True
+    return False
+
+
+def _vision_confirms_exness_approval(vision_text: str, channel_partner_ids: Sequence[str]) -> bool:
+    """A `[GEMINI_VISION_SCREEN_READ]` confirms Exness approval ONLY with explicit approval phrasing,
+    zero denial/waiting text, AND this channel's Exness Partner ID/code present."""
+    if not vision_text or EXNESS_EMAIL_DENIED_OR_WAITING_RE.search(vision_text):
+        return False
+    if not _has_positive_exness_email_approval(vision_text):
+        return False
+    if not _EXNESS_PARTNER_CHANGE_APPROVAL_RE.search(vision_text):
+        return False
+    ids = [str(pid).strip() for pid in channel_partner_ids if str(pid or "").strip()]
+    return bool(ids) and any(pid in vision_text for pid in ids)
+
+
+def _segment_nearest_server_is_third_party(segment: str, start: int, end: int) -> bool | None:
+    """Return True if a third-party server binds closest to `[start, end]`, False if supported, else None."""
+    third_hits = list(THIRD_PARTY_MT5_SERVER_RE.finditer(segment))
+    sup_hits = list(SUPPORTED_MT5_SERVER_RE.finditer(segment))
+    if not third_hits and not sup_hits:
+        return None
+    if third_hits and not sup_hits:
+        return True
+    if sup_hits and not third_hits:
+        return False
+
+    def _dist(m: re.Match[str]) -> int:
+        if m.end() <= start:
+            return start - m.end()
+        if m.start() >= end:
+            return m.start() - end
+        return 0
+
+    best_third = min(_dist(m) for m in third_hits)
+    best_sup = min(_dist(m) for m in sup_hits)
+    return best_third <= best_sup
+
+
+def extract_supported_mt5_ids(text: str, *, extra_skip: Sequence[str] = ()) -> list[str]:
+    """Extract candidate 6-10 digit MT5 account IDs, filtering out third-party broker servers
+    (e.g. `186234303 — HFMarketsGlobal-Live12`) while preserving Exness/XM IDs."""
+    scrubbed = re.sub(r"https?://\S+", " ", text or "")
+    skip = KNOWN_NON_ACCOUNT_NUMBERS | {str(x) for x in extra_skip if x}
+    lines = scrubbed.splitlines()
+    found: list[str] = []
+    seen: set[str] = set()
+    for idx, line in enumerate(lines):
+        if not line.strip():
+            continue
+        for match in MT5_ID_RE.finditer(line):
+            cand = match.group(1)
+            if cand in skip or cand in seen:
+                continue
+            # Segment strictly around this ID on the same line (bounded by `;`, `|`, `•`, or non-numeric `,`)
+            left_bound = 0
+            right_bound = len(line)
+            for sep in re.finditer(r"[;|•]|,(?!\d)", line):
+                if sep.end() <= match.start():
+                    left_bound = sep.end()
+                elif sep.start() >= match.end() and sep.start() < right_bound:
+                    right_bound = sep.start()
+                    break
+            seg = line[left_bound:right_bound]
+            rel_start = match.start() - left_bound
+            rel_end = match.end() - left_bound
+            # Narrow to +/-60 chars around the ID inside the segment.
+            win_lo = max(0, rel_start - 60)
+            win_hi = min(len(seg), rel_end + 60)
+            win = seg[win_lo:win_hi]
+            verdict = _segment_nearest_server_is_third_party(win, rel_start - win_lo, rel_end - win_lo)
+            if verdict is None:
+                # Handle multi-line mobile cards where server label sits on an adjacent line without its own ID.
+                adj_parts: list[str] = []
+                for step in (-1, 1):
+                    j = idx + step
+                    while 0 <= j < len(lines) and not lines[j].strip():
+                        j += step
+                    if 0 <= j < len(lines) and not MT5_ID_RE.search(lines[j]):
+                        adj_parts.append(lines[j])
+                if adj_parts:
+                    adj_joined = " ".join(adj_parts)
+                    if THIRD_PARTY_MT5_SERVER_RE.search(adj_joined) and not SUPPORTED_MT5_SERVER_RE.search(adj_joined):
+                        verdict = True
+            if verdict is True:
+                continue
+            seen.add(cand)
+            found.append(cand)
+    return found
+
+
+def _extract_mt5_id(text: str) -> str | None:
+    ids = extract_supported_mt5_ids(text)
+    return ids[0] if ids else None
+
+
+def _mpk_sheet_gold1_decision(
+    channel_slug: str,
+    typed_peer_text: str,
+    *,
+    facts_summary: dict[str, Any] | None = None,
+) -> LunarDecision | None:
+    """Deterministic `#156` keyword `ชีททอง1` handoff for `@mypasakon` TikTok DM (0 domains, `@mooniex` bubble)."""
+    ch = _channel_defaults(channel_slug)
+    if ch.get("self_handle") != "mypasakon":
+        return None
+    if not typed_peer_text or not SHEET_GOLD_1_RE.search(typed_peer_text):
+        return None
+    bubbles = (
+        "รับอีบุ๊ก 5 อันดับจุดพลาดเทรดทอง กดลิงก์หน้าโปรไฟล์ช่อง หรือทักไลน์ไอดีด้านล่างแล้วพิมพ์ ชีททอง1 ระบบส่งไฟล์ PDF ให้ทันทีครับ",
+        "@mooniex",
+    )
+    return LunarDecision(
+        action="reply",
+        stage="mpk_sheet_gold1_handoff",
+        reply_text="\n".join(bubbles),
+        bubbles=bubbles,
+        intent="value_magnet",
+        facts=dict(facts_summary or {}),
+    )
 
 
 def extract_conversation_facts(turns: Sequence[Turn]) -> ConversationFacts:
@@ -1683,6 +1841,16 @@ def _plan_lunar_turn_inner(
         return _own_team_decision()
     if EXPLICIT_HUMAN_RE.search(peer_text) or (B2B_SALES_RE.search(peer_text) and not SPONSOR_INQUIRY_RE.search(peer_text)):
         return LunarDecision(action="needs_human", stage="escalate_human", reason="human_requested")
+    typed_latest_peer = "\n".join(
+        m.text.strip() for m in last_turn.messages if m.text.strip() and not VISION_READ_PREFIX_RE.match(m.text)
+    ).strip()
+    mpk_sg1 = _mpk_sheet_gold1_decision(
+        channel_slug,
+        typed_latest_peer,
+        facts_summary={"had_admin_turn": had_admin_turn},
+    )
+    if mpk_sg1 is not None:
+        return mpk_sg1
     sponsor = plan_sponsor_intake(turns)
     if sponsor is not None:
         mode, bubbles, meta = sponsor
@@ -1758,6 +1926,14 @@ def _plan_lunar_turn_inner(
             facts={**facts_summary, "sponsor": meta},
         )
 
+    # 1b. `#156` MYPASAKON `ชีททอง1` deterministic handoff (0 domains, standalone `@mooniex` bubble)
+    typed_latest_peer = "\n".join(
+        m.text.strip() for m in last_turn.messages if m.text.strip() and not VISION_READ_PREFIX_RE.match(m.text)
+    ).strip()
+    mpk_sg1 = _mpk_sheet_gold1_decision(channel_slug, typed_latest_peer, facts_summary=facts_summary)
+    if mpk_sg1 is not None:
+        return mpk_sg1
+
     # 2. Image / Screenshot fallback rule on TikTok DM -> zero-domain typed MT5 / isolated BL LINE ID
     if SCREENSHOT_INTENT_RE.search(peer_text) or (latest_has_image and not facts.intent and not facts.broker):
         line_id = v["line_oa_basic_id"]
@@ -1825,17 +2001,49 @@ def _plan_lunar_turn_inner(
         return kb_decision
 
     # 5. Stage 4 — Customer sent an MT4/MT5 Account ID -> VERIFY_MT5_ACCOUNT flow
-    all_peer_joined = "\n".join(t.text for t in turns if t.direction == "in" and t.text)
+    typed_peer_msgs = [
+        m.text.strip()
+        for m in norm
+        if m.direction == "in" and m.text.strip() and not VISION_READ_PREFIX_RE.match(m.text)
+    ]
+    vision_peer_msgs = [
+        m.text.strip()
+        for m in norm
+        if m.direction == "in" and m.text.strip() and VISION_READ_PREFIX_RE.match(m.text)
+    ]
+    all_peer_joined = "\n".join(typed_peer_msgs)
     all_admin_joined = "\n".join(t.text for t in turns if t.direction == "out" and t.text)
-    exness_email_confirmed = bool(EXNESS_EMAIL_APPROVED_RE.search(all_peer_joined))
-    exness_pending_3d_mentioned = bool(EXNESS_PENDING_3D_RE.search(all_peer_joined))
+    latest_typed_peer = typed_peer_msgs[-1] if typed_peer_msgs else ""
+    latest_typed_denied = bool(
+        latest_typed_peer and EXNESS_EMAIL_DENIED_OR_WAITING_RE.search(latest_typed_peer)
+    )
+    channel_exness_ids = tuple(
+        x
+        for x in (
+            ch_defaults.get("exness_partner_id"),
+            "111155019" if ch_defaults.get("self_handle") == "black_liquidity" else "",
+            "111153708" if ch_defaults.get("self_handle") == "mypasakon" else "",
+        )
+        if x
+    )
+    typed_email_confirmed = any(_has_positive_exness_email_approval(t) for t in typed_peer_msgs)
+    vision_email_confirmed = any(
+        _vision_confirms_exness_approval(vt, channel_exness_ids) for vt in vision_peer_msgs
+    )
+    exness_email_confirmed = (not latest_typed_denied) and (typed_email_confirmed or vision_email_confirmed)
+    exness_pending_3d_mentioned = bool(
+        EXNESS_PENDING_3D_RE.search(all_peer_joined) or latest_typed_denied
+    )
     last_admin_asked_email = bool(
         len(turns) >= 2
         and turns[-2].direction == "out"
         and ADMIN_ASKED_EXNESS_EMAIL_CONFIRM_RE.search(turns[-2].text or "")
     )
 
-    if last_admin_asked_email and NO_ACCOUNT_RE.search(peer_text) and not exness_email_confirmed:
+    if not exness_email_confirmed and (
+        (last_admin_asked_email and NO_ACCOUNT_EXPLICIT_RE.search(peer_text))
+        or (facts.broker == "exness" and latest_typed_denied)
+    ):
         reply = (
             "พอร์ตที่เปิดก่อนอีเมลอนุมัติ ยังไม่ผูกพาร์ทเนอร์ใหม่ครับ\n"
             "รออีเมลจาก Exness ไม่เกิน 3 วัน แล้วเปิดพอร์ต MT5 Standard ใหม่ ส่งเลขมาครับ"
@@ -2765,6 +2973,16 @@ def _plan_lunar_turn_or_agno_inner(
         return _own_team_decision()
     if EXPLICIT_HUMAN_RE.search(peer_text) or (B2B_SALES_RE.search(peer_text) and not SPONSOR_INQUIRY_RE.search(peer_text)):
         return LunarDecision(action="needs_human", stage="escalate_human", reason="human_requested")
+    typed_latest_peer = "\n".join(
+        m.text.strip() for m in last_turn.messages if m.text.strip() and not VISION_READ_PREFIX_RE.match(m.text)
+    ).strip()
+    mpk_sg1 = _mpk_sheet_gold1_decision(
+        channel_slug,
+        typed_latest_peer,
+        facts_summary={"had_admin_turn": had_admin_turn},
+    )
+    if mpk_sg1 is not None:
+        return mpk_sg1
     sponsor = plan_sponsor_intake(turns)
     if sponsor is not None:
         mode, bubbles, meta = sponsor

@@ -64,6 +64,12 @@ MOONIEX_PROFILE = CareChannelProfile(
     partner_config={
         "xm_new_code": "MNVIP30",
         "xm_existing_code": "MNFUNDS",
+        "sheet_gold1_pdf_url": "https://drive.google.com/file/d/1ioOTJUXGZWfKJVc1RDdmacuQd8S81IsZ/view",
+        "mpk_xm_code": "QPHQ7",
+        "mpk_xm_link": "https://clicks.pipaffiliates.com/c?c=1371559&l=th&p=1",
+        "mpk_exness_code": "111153708",
+        "mpk_exness_link": "https://one.exnessonelink.com/a/111153708/?campaign=45775",
+        "mpk_exness_partner_link": "https://one.exnessonelink.com/a/111153708",
     },
 )
 
@@ -108,6 +114,7 @@ MYPASAKON_PROFILE = CareChannelProfile(
         "exness_link": "https://one.exnessonelink.com/a/111153708/?campaign=45775",
         "exness_partner_link": "https://one.exnessonelink.com/a/111153708",
         "bio_link": "https://mooniex.com/c/@mypasakon",
+        "sheet_gold1_pdf_url": "https://drive.google.com/file/d/1ioOTJUXGZWfKJVc1RDdmacuQd8S81IsZ/view",
     },
 )
 

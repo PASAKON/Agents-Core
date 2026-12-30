@@ -66,6 +66,7 @@ from tools.bl_dm.lunar import (
     asks_exness_login_form,
     count_questions,
     exness_kb_applies,
+    extract_supported_mt5_ids,
     is_about_own_team,
     is_money_missing,
     plan_sponsor_intake,
@@ -287,14 +288,9 @@ def _detect_broker(text: str) -> str | None:
 
 
 def _extract_mt5_id(text: str) -> str | None:
-    # Strip URLs first so numeric campaign/partner IDs inside pasted affiliate URLs are never mistaken for MT5 IDs!
-    scrubbed = re.sub(r"https?://\S+", " ", text or "")
-    for match in MT5_ID_RE.finditer(scrubbed):
-        cand = match.group(1)
-        if cand in KNOWN_NON_ACCOUNT_NUMBERS or cand in ("1371560", "111155019"):
-            continue
-        return cand
-    return None
+    # Strip URLs & filter third-party broker servers (e.g. HFMarketsGlobal-Live12).
+    ids = extract_supported_mt5_ids(text, extra_skip=("1371560", "111155019"))
+    return ids[0] if ids else None
 
 
 def validate_bl_line_oa_bubbles(bubbles: Sequence[str]) -> list[str]:
