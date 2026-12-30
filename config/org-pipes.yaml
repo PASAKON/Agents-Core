@@ -314,6 +314,15 @@ pipes:
     probe: ["python3", "tools/advisor_bridge.py", "--help"]
     known_faults: ""
 
+  - id: cto-send-image
+    name: Send masked image review card to CEO (/run)
+    owner_lane: cto
+    tool: tools/send_image_card.py
+    card: ask
+    status: working
+    probe: ["python3", "tools/send_image_card.py", "--help"]
+    known_faults: ""
+
   # --- CFO pipes ---
   - id: cfo-credit-ledger
     name: Credit spend ledger
