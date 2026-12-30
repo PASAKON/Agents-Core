@@ -850,11 +850,55 @@ def _parse_dotenv_file(path: Path) -> dict[str, str]:
     return values
 
 
+def _fetch_claudeflow_infisical_partner_keys() -> dict[str, str]:
+    """Fetch missing partner API keys from MoonieX-ClaudeFlow/prod via infisical_setup.py.
+
+    Never prints, logs, or writes any secret value. Parses only the last valid JSON line.
+    """
+    helper = ROOT / "tools" / "infisical_setup.py"
+    if not helper.is_file():
+        return {}
+    cmd = [
+        sys.executable,
+        str(helper),
+        "run",
+        "MoonieX-ClaudeFlow",
+        "prod",
+        "--as",
+        os.environ.get("ORG_HOST") or "contabo",
+        "--",
+        sys.executable,
+        "-c",
+        "import json,os; keys=('SOMPONG_INTERNAL_KEY','SOMPONG_INTERNAL_BEARER','LUNAR_PARTNER_API_URL','EXNESS_PARTNER_EMAIL','EXNESS_PARTNER_PASSWORD'); print(json.dumps({k:os.environ[k] for k in keys if os.environ.get(k)}))",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if proc.returncode != 0 or not proc.stdout:
+        return {}
+    for line in reversed(proc.stdout.splitlines()):
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            data = json.loads(s)
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            return {
+                k: str(v).strip()
+                for k, v in data.items()
+                if k in _PARTNER_ENV_KEYS and isinstance(v, str) and v.strip()
+            }
+    return {}
+
+
 def _load_partner_env(
     env: Mapping[str, str] | None = None,
     env_files: Sequence[Path] | None = None,
 ) -> dict[str, str]:
-    """Load partner API env keys from explicit `env` or `os.environ` + ClaudeFlow dotenv fallback."""
+    """Load partner API env keys from explicit `env` or `os.environ` + ClaudeFlow dotenv / Infisical fallback."""
     if env is not None:
         return {k: str(env[k]).strip() for k in _PARTNER_ENV_KEYS if env.get(k)}
     found = {k: str(os.environ[k]).strip() for k in _PARTNER_ENV_KEYS if os.environ.get(k)}
@@ -873,6 +917,14 @@ def _load_partner_env(
             for key, val in _parse_dotenv_file(path).items():
                 if not found.get(key):
                     found[key] = val
+    if (
+        not os.environ.get("PYTEST_CURRENT_TEST")
+        and not (found.get("SOMPONG_INTERNAL_KEY") or found.get("SOMPONG_INTERNAL_BEARER"))
+        and (ROOT / "tools" / "infisical_setup.py").is_file()
+    ):
+        for key, val in _fetch_claudeflow_infisical_partner_keys().items():
+            if not found.get(key):
+                found[key] = val
     return found
 
 

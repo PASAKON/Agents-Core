@@ -832,7 +832,10 @@ def test_prune_never_follows_a_planted_read_symlink(inbox, on, tmp_path):
     keep.write_text("{}")
     _age(keep, 30 * 86400)
     mailbox.send("coo", "a1", "x", "cto", "s1")
-    (inbox / "coo-a1" / "read").symlink_to(outside, target_is_directory=True)
+    rd = inbox / "coo-a1" / "read"
+    if rd.is_dir() and not rd.is_symlink():
+        rd.rmdir()
+    rd.symlink_to(outside, target_is_directory=True)
     assert mailbox.prune(inbox / "coo-a1") == 0
     assert keep.exists()
 

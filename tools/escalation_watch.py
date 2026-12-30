@@ -320,6 +320,11 @@ coo_box = cos_box
 
 # --- findings ----------------------------------------------------------------------
 
+def _is_advisor_sender(sender: str) -> bool:
+    raw = str(sender or "").strip().lower()
+    return raw in ("advisor_bridge", "advisor-bridge") or raw.endswith(("-advisor-bridge", "-advisor_bridge", ":advisor-bridge", ":advisor_bridge"))
+
+
 def find(sessions, meta, questions, hosts, now: float, *, panes=capture,
          live: set[str] | None = None, idle_s: float | None = IDLE_S) -> list[dict]:
     """Findings, each with a stable `subject` (its episode key). `live`: the boxes of
@@ -336,7 +341,8 @@ def find(sessions, meta, questions, hosts, now: float, *, panes=capture,
         elif idle_s is not None and s["status"] == "idle" and s["since"] and now - s["since"] >= idle_s:
             out.append({"kind": "idle", "box": s["box"], "subject": f"idle:{s['box']}:{int(s['since'])}",
                         "text": f"idle {int((now - s['since']) // 60)} min"})
-    for b in [m for m in meta if m.get("kind") == "blocker" and _BOX_RE.fullmatch(m["from"])
+    for b in [m for m in meta if m.get("kind") == "blocker" and not _is_advisor_sender(m.get("from", ""))
+              and _BOX_RE.fullmatch(m["from"])
               and m["from"].startswith("project_head-")
               and _BOX_RE.fullmatch(m["to"]) and not m["to"].startswith("project_head-")]:
         if now - b["t"] < BLOCKER_S or (live is not None and b["from"] not in live):

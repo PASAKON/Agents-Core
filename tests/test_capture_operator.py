@@ -240,10 +240,13 @@ def test_build_contact_sheet(tmp_path):
         assert im.size == (2 * 160 + 3 * 12, 2 * 160 + 3 * 12)
 
 
-def test_launch_browser_uses_installed_chrome_only_when_chromium_is_missing():
+def test_launch_browser_uses_installed_chrome_only_when_chromium_is_missing(monkeypatch):
+    import os
+    import sys
     from types import SimpleNamespace
 
     calls = []
+    monkeypatch.setattr(sys, "platform", "darwin")
 
     def launch(error, fail_channels=()):
         def _launch(**kw):
@@ -265,3 +268,25 @@ def test_launch_browser_uses_installed_chrome_only_when_chromium_is_missing():
     assert calls == [{"headless": True}, {"headless": True, "channel": "chromium"}]
     with pytest.raises(RuntimeError, match="crashed"):
         co.launch_browser(launch("crashed"))
+
+
+def test_launch_browser_linux_strips_dbus_and_passes_disable_dbus(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/0/dead")
+    monkeypatch.setenv("KEEP_TEST_ENV", "1")
+    seen = []
+
+    def _launch(**kw):
+        seen.append(kw)
+        return "browser"
+
+    pw = SimpleNamespace(chromium=SimpleNamespace(launch=_launch))
+    assert co.launch_browser(pw) == "browser"
+    assert len(seen) == 1
+    assert seen[0]["headless"] is True
+    assert "--disable-dbus" in seen[0]["args"]
+    assert "DBUS_SESSION_BUS_ADDRESS" not in seen[0]["env"]
+    assert seen[0]["env"]["KEEP_TEST_ENV"] == "1"

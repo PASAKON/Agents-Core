@@ -53,6 +53,10 @@ from __future__ import annotations
 
 import json
 import os
+try:
+    import pwd
+except ImportError:
+    pwd = None  # Windows has no pwd module
 import re
 import secrets
 import stat
@@ -99,6 +103,41 @@ def _ts() -> str:
 
 LETTER_MODE = 0o640   # owner rw, group/ACL-named reader r, other nothing
 _TO_ROLE_RE = re.compile(r"[a-z][a-z_]*")
+
+
+def _chown_for_recipient(to_role: str, *paths: Path) -> None:
+    """When root writes into a `coo-<sid>` box, give ownership of that box, its
+    `read/` archive, and the letter file to `sompong` so `coo`'s own drain can
+    move letters into `read/` without PermissionError (zero cross-box access).
+
+    Opens every target no-follow and non-blocking, checks fstat (directory or
+    single-link regular file), and fchowns the fd (CTO_Gate_MergeChecklist 2b)."""
+    if (
+        to_role != "coo"
+        or pwd is None
+        or not hasattr(os, "geteuid")
+        or os.geteuid() != 0
+        or not hasattr(os, "fchown")
+    ):
+        return
+    try:
+        uid = pwd.getpwnam("sompong").pw_uid
+    except (KeyError, OSError):
+        return
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    for p in paths:
+        try:
+            fd = os.open(str(p), flags)
+        except OSError:
+            continue
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode) or (stat.S_ISREG(st.st_mode) and st.st_nlink == 1):
+                os.fchown(fd, uid, -1)
+        except OSError:
+            continue
+        finally:
+            os.close(fd)
 
 
 def send(
@@ -161,7 +200,18 @@ def send(
         envelope = {"id": letter_id or _new_id(), "subject": subj,
                     "kind": kind, "prio": prio, "read_at": None}
     box = _box(to_role, to_session_id, root)
+    if box.is_symlink():
+        raise PermissionError(f"refusing to send into symlinked box {box}")
     box.mkdir(parents=True, exist_ok=True)
+    if box.is_symlink():
+        raise PermissionError(f"refusing to send into symlinked box {box}")
+    read_dir = _read_box(box)
+    if read_dir.is_symlink():
+        raise PermissionError(f"refusing to send into box with symlinked read dir {read_dir}")
+    if to_role == "coo" and hasattr(os, "geteuid") and os.geteuid() == 0:
+        read_dir.mkdir(exist_ok=True)
+        if read_dir.is_symlink():
+            raise PermissionError(f"refusing to send into box with symlinked read dir {read_dir}")
     letter = {
         "from": {"role": from_role, "session_id": from_session_id},
         "to": {"role": to_role, "session_id": to_session_id},
@@ -184,10 +234,12 @@ def send(
         # entry: a root-sent letter to SomPong (user sompong via the box's ACL)
         # was unreadable and stuck the waker for 12 days (task-4c7b0b9d).
         os.chmod(tmp, LETTER_MODE)
+        _chown_for_recipient(to_role, Path(tmp))
         os.replace(tmp, final)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+    _chown_for_recipient(to_role, box, read_dir, final)
     _log_meta(letter["sent_at"], f"{from_role}-{from_session_id}", f"{to_role}-{to_session_id}",
               kind if envelope else (kind or body_kind(body)), root)
     return final

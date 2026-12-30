@@ -942,6 +942,8 @@ def org_python(words: list[str], cwd: str, role: str) -> None:
                 name = posixpath.basename(path_n)[:-3]
         else:
             path = _real(words[0], cwd)
+            if str(path.parent) != os.path.realpath(ROOT / "tools") and words[0].startswith(("tools/", "./tools/")):
+                path = _real(words[0], str(ROOT))
             if str(path.parent) == os.path.realpath(ROOT / "tools") and path.suffix == ".py":
                 name = path.stem
     rest = words[1:]
