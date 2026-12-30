@@ -456,7 +456,7 @@ def test_contabo_round_trip(box):
     assert [p.name for p in box.units.iterdir()] == ["org-lunar-x.service"]
     assert not box.base.exists()
     touched = {line.split()[-1] for line in box.log.read_text().splitlines() if line.startswith("systemctl")}
-    assert touched <= {"mooniex-paseo.service", "daemon-reload"}
+    assert touched <= {"mooniex-paseo.service", "mooniex-tmux-anchor.service", "daemon-reload"}
 
 
 @needs_node

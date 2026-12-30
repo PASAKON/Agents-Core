@@ -13,6 +13,8 @@ BASE="${PASEO_KIT_BASE:-/opt/mooniex-paseo}"
 UNIT_NAME=mooniex-paseo.service
 UNIT="${PASEO_KIT_SYSTEMD_DIR:-/etc/systemd/system}/$UNIT_NAME"
 WAKE_NAME=mooniex-paseo-wake.service
+ANCHOR_NAME=mooniex-tmux-anchor.service
+ANCHOR_UNIT="${UNIT%/*}/$ANCHOR_NAME"
 ORG_CODE=/opt/MoonieXHQ/Agents/Core # not REPO_DIR: the kit may run from a temporary copy
 WAKE_UNIT="${UNIT%/*}/$WAKE_NAME"
 PATH_DROPIN="$UNIT.d/path.conf" # added by hand on 2026-12-24; the unit now sets the same PATH
@@ -20,7 +22,7 @@ MEMINFO="${PASEO_KIT_MEMINFO:-/proc/meminfo}"
 NFT_FILE="$BASE/port-lock.nft" # the only copy of the phone address
 NFT_TABLE=mooniex_paseo
 NFT="$(command -v nft || echo /usr/sbin/nft)"
-SERVICE_FILES=("$UNIT" "$WAKE_UNIT" "$NFT_FILE" "$BASE/node22" "$BASE/dl")
+SERVICE_FILES=("$UNIT" "$WAKE_UNIT" "$ANCHOR_UNIT" "$NFT_FILE" "$BASE/node22" "$BASE/dl")
 NODE_VERSION="$(conf NODE_VERSION)"
 NODE="$BASE/node22/bin/node"
 NPM="$BASE/node22/bin/npm"
@@ -86,6 +88,7 @@ host_plan_changes() {
   say "  download https://nodejs.org/dist/v$NODE_VERSION/$(node_tarball), verify SHA256, unpack to $BASE/node22"
   say "  leave /usr/bin/node and PATH as they are"
   say "  write $NFT_FILE (root, 0600): nft table inet $NFT_TABLE, port $PORT open to lo and the phones only"
+  say "  write $ANCHOR_UNIT: shared org tmux anchor session outside Paseo cgroup"
   say "  write $WAKE_UNIT: after each start, tells the org sessions they were cut"
   say "  write $UNIT (MemoryMax=$MEMORY_MAX MemorySwapMax=$SWAP_MAX OOMScoreAdjust=500), then systemctl daemon-reload"
 }
@@ -147,11 +150,28 @@ host_write_service() {
   local path
   path="$(service_path)"
   write_port_lock
+  cat >"$ANCHOR_UNIT" <<EOF
+[Unit]
+Description=Shared org tmux anchor session outside Paseo cgroup (scripts/paseo/contabo.sh)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=root
+Environment=HOME=/root
+UnsetEnvironment=DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR
+ExecStart=/bin/sh -c '/usr/bin/tmux has-session -t org-anchor 2>/dev/null || /usr/bin/tmux new-session -d -s org-anchor'
+OOMPolicy=continue
+
+[Install]
+WantedBy=multi-user.target
+EOF
   cat >"$UNIT" <<EOF
 [Unit]
 Description=Paseo daemon (scripts/paseo/contabo.sh)
-After=network-online.target tailscaled.service
-Wants=network-online.target
+After=network-online.target tailscaled.service $ANCHOR_NAME
+Wants=network-online.target $ANCHOR_NAME
 # No start limit: after a reboot tmux may come up well after this unit, which then keeps retrying.
 StartLimitIntervalSec=0
 
@@ -161,6 +181,11 @@ User=root
 WorkingDirectory=/root
 Environment=HOME=/root
 Environment=PATH=$path
+Environment=GIT_TERMINAL_PROMPT=0
+Environment=GIT_ASKPASS=/bin/false
+Environment=GIT_HTTP_LOW_SPEED_LIMIT=1000
+Environment=GIT_HTTP_LOW_SPEED_TIME=15
+Environment="GIT_SSH_COMMAND=/usr/bin/ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=2"
 UnsetEnvironment=ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY GOOGLE_API_KEY OPENROUTER_API_KEY ORG_DB_URL PASEO_PASSWORD PASEO_LISTEN
 # Refuses to start unless the shared tmux server is already up, so no agent in this unit
 # can be the one that creates it. list-sessions never starts a server.
@@ -205,7 +230,7 @@ Environment=ORG_PASEO_HOME=$BASE/home
 ExecStart=$ORG_CODE/.venv/bin/python -m tools.paseo_ph restarted
 TimeoutStartSec=30min
 EOF
-  chmod 644 "$UNIT" "$WAKE_UNIT"
+  chmod 644 "$UNIT" "$WAKE_UNIT" "$ANCHOR_UNIT"
   remove_path_dropin # it would hide this unit's PATH
   systemctl daemon-reload
 }
@@ -213,6 +238,7 @@ EOF
 host_running() { systemctl is-active --quiet "$UNIT_NAME"; }
 
 host_start() {
+  systemctl enable --now "$ANCHOR_NAME"
   tmux list-sessions >/dev/null 2>&1 || die "the shared tmux server is not running; not starting Paseo"
   systemctl enable --now "$UNIT_NAME"
 }

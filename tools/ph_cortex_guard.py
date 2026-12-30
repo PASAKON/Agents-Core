@@ -41,6 +41,7 @@ from lib.roles import PH_ROLE  # noqa: E402
 from tools import paseo_ph, ph_fresh  # noqa: E402
 
 PROACTIVE_STEP_THRESHOLD = 2800
+MAX_TIMELINE_BYTES = 12 * 1024 * 1024
 DEFAULT_EPHEMERAL_MAX_IDLE_S = 24 * 3600.0
 STANDING_PH_SIDS = frozenset({"19240a71", "42d94121", "9981093b", "30807fdd", "7d219706"})
 STANDING_PH_PROJECTS = frozenset({
@@ -96,6 +97,22 @@ def _scan_transcript(conv_id: str, brain_dir: Path) -> tuple[int, bool, str]:
     return max_step, bool(m_err), (m_err.group(0)[:160] if m_err else "")
 
 
+def _transcript_max_bytes(conv_id: str, brain_dir: Path) -> int:
+    """Return largest transcript file size across transcript.jsonl and transcript_full.jsonl."""
+    if not conv_id:
+        return 0
+    logs_dir = brain_dir / conv_id / ".system_generated" / "logs"
+    best = 0
+    for fname in ("transcript.jsonl", "transcript_full.jsonl"):
+        p = logs_dir / fname
+        try:
+            if p.is_file():
+                best = max(best, p.stat().st_size)
+        except OSError:
+            continue
+    return best
+
+
 def _default_inspect(agent_id: str) -> dict[str, Any] | None:
     res = paseo_ph._run("agent", "inspect", agent_id, "--json")
     if res is None or res.returncode != 0:
@@ -124,6 +141,7 @@ def inspect_ph(
     locks_dir: Path | None = None,
     brain_dir: Path | None = None,
     threshold: int = PROACTIVE_STEP_THRESHOLD,
+    max_timeline_bytes: int = MAX_TIMELINE_BYTES,
     inspect_fn: Callable[[str], dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """Inspect one PH's Paseo agent + AGY transcript health (`0` LLM tokens)."""
@@ -176,8 +194,10 @@ def inspect_ph(
 
     paseo_err = _extract_paseo_error(info)
     max_step, tx_err, tx_snip = _scan_transcript(conv_id, bdir)
+    tx_bytes = _transcript_max_bytes(conv_id, bdir)
     has_err = bool(CORTEX_ERROR_RE.search(paseo_err)) or tx_err
     out["max_step_index"] = max_step
+    out["timeline_bytes"] = tx_bytes
     out["has_cortex_error"] = has_err
     out["error_snippet"] = (paseo_err or tx_snip)[:180]
 
@@ -190,12 +210,18 @@ def inspect_ph(
         out["reason"] = "cortex_step_error"
         return out
 
-    if max_step >= int(threshold):
+    over_steps = max_step >= int(threshold)
+    over_bytes = int(max_timeline_bytes) > 0 and tx_bytes >= int(max_timeline_bytes)
+    if over_steps or over_bytes:
         if status in ph_fresh.IDLE_STATUSES:
             out["action_needed"] = "proactive_rotate"
-            out["reason"] = f"proactive_step_threshold({max_step}>={int(threshold)})"
+            out["reason"] = (
+                f"proactive_step_threshold({max_step}>={int(threshold)})"
+                if over_steps
+                else f"proactive_timeline_bytes({tx_bytes}>={int(max_timeline_bytes)})"
+            )
         else:
-            out["reason"] = f"above_threshold_but_busy({status},steps={max_step})"
+            out["reason"] = f"above_threshold_but_busy({status},steps={max_step},bytes={tx_bytes})"
         return out
 
     out["reason"] = "healthy"
@@ -319,6 +345,7 @@ def auto_heal_or_rotate_all(
     brain_dir: Path | None = None,
     root: Path = ROOT,
     threshold: int = PROACTIVE_STEP_THRESHOLD,
+    max_timeline_bytes: int = MAX_TIMELINE_BYTES,
     dry_run: bool = False,
     inspect_fn: Callable[[str], dict[str, Any] | None] | None = None,
     fresh_fn: Callable[..., dict[str, Any]] | None = None,
@@ -340,6 +367,7 @@ def auto_heal_or_rotate_all(
             locks_dir=locks,
             brain_dir=bdir,
             threshold=threshold,
+            max_timeline_bytes=max_timeline_bytes,
             inspect_fn=inspect_fn,
         )
         scanned.append(item)
@@ -564,6 +592,7 @@ def tick(
     brain_dir: Path | None = None,
     root: Path = ROOT,
     threshold: int = PROACTIVE_STEP_THRESHOLD,
+    max_timeline_bytes: int = MAX_TIMELINE_BYTES,
     max_idle_s: float = DEFAULT_EPHEMERAL_MAX_IDLE_S,
     dry_run: bool = False,
     inspect_fn: Callable[[str], dict[str, Any] | None] | None = None,
@@ -577,6 +606,7 @@ def tick(
         brain_dir=brain_dir,
         root=root,
         threshold=threshold,
+        max_timeline_bytes=max_timeline_bytes,
         dry_run=dry_run,
         inspect_fn=inspect_fn,
         fresh_fn=fresh_fn,
