@@ -89,3 +89,31 @@ def test_agy_permit_refuses_disallowed_paseo_ph_and_session_status_subcommands()
         CWD,
         "cmo",
     ) is not None
+
+
+@pytest.mark.parametrize("role", ["cto", "coo", "cmo", "cgo"])
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "bash scripts/hub/org-python.sh tools/g2_queue.py add --by coo --url https://vt.tiktok.com/ZStYvvrq5/ --name clip1",
+        f"bash scripts/hub/org-python.sh tools/g2_queue.py add --by cmo --clip {agy_permit.HQ}/Work/x/clip.mp4 --name ep1",
+        "bash scripts/hub/org-python.sh tools/g2_queue.py status",
+    ],
+)
+def test_agy_permit_allows_g2_queue_for_allowed_clevels(role: str, cmd: str) -> None:
+    assert agy_permit.refusal("run_command", {"CommandLine": cmd}, CWD, role) is None
+
+
+@pytest.mark.parametrize(
+    ("role", "cmd"),
+    [
+        ("cfo", "bash scripts/hub/org-python.sh tools/g2_queue.py status"),
+        ("project_head", "bash scripts/hub/org-python.sh tools/g2_queue.py status"),
+        ("developer", "bash scripts/hub/org-python.sh tools/g2_queue.py add --by coo --url https://vt.tiktok.com/ZStYvvrq5/"),
+        ("coo", "bash scripts/hub/org-python.sh tools/g2_queue.py run --loop"),
+        ("cmo", f"bash scripts/hub/org-python.sh tools/g2_queue.py add --by cmo --clip {agy_permit.ROOT}/.env --name bad"),
+        ("cmo", "bash scripts/hub/org-python.sh tools/g2_queue.py add --by cmo --clip /etc/passwd --name bad"),
+    ],
+)
+def test_agy_permit_refuses_g2_queue_bad_role_subcommand_or_clip(role: str, cmd: str) -> None:
+    assert agy_permit.refusal("run_command", {"CommandLine": cmd}, CWD, role) is not None

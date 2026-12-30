@@ -896,12 +896,13 @@ TOOLS: dict[str, set[str] | None] = {
     "mooniex_poster": {"submit", "update-media", "status", "watch-card"},
     "org_pipes": {"list", "check"},
     "pm_pipe": None,
-    "g2_queue": {"add", "status"},
     "cgo_experiments": {"list", "due", "export-arms", "upsert", "activate", "status"},
     "take1_prediction": {"prior"},
 }
 PM_ROLE = "project_manager"
 PH_ROLE = "project_head"
+_G2_QUEUE_ROLES = frozenset({"cto", "coo", "cmo", "cgo"})
+_G2_QUEUE_SUBCMDS = frozenset({"add", "status"})
 _CAPTURE_OPERATOR_ROLES = frozenset({"cto", "cmo", PH_ROLE})
 _CAPTURE_OPERATOR_SUBCMDS = frozenset({"pack", "censor", "archive", "pull", "run", "verify", "validate", "status"})
 _CAPTURE_OPERATOR_READ_FLAGS = ("--plan", "--script", "--input", "--shots", "--manifest")
@@ -961,6 +962,23 @@ def org_python(words: list[str], cwd: str, role: str) -> None:
         if role == "cfo" and _valid_cfo_broker_revenue_args(rest):
             return
         raise No("broker_revenue runs only as cfo: bash scripts/hub/org-python.sh tools/broker_revenue.py --month YYYY-MM [--broker xm|exness|all] [--api-only]")
+    if name == "g2_queue":
+        if role not in _G2_QUEUE_ROLES:
+            raise No("g2_queue runs only as cto, coo, cmo, or cgo")
+        if not rest or rest[0] not in (_G2_QUEUE_SUBCMDS | {"--help", "-h"}):
+            raise No(f"g2_queue {rest[0] if rest else ''} is not on the list for rooms")
+        if rest[0] == "add":
+            for k, w in enumerate(rest[1:], start=1):
+                opt, eq, value = w.partition("=")
+                if opt == "--clip" or (opt.startswith("--") and len(opt) > 3 and "--clip".startswith(opt)):
+                    target = value if eq else (rest[k + 1] if k + 1 < len(rest) else "")
+                    if target:
+                        readable(target, cwd, role)
+        words_readable(rest, cwd, files_only=True, role=role)
+        for w in rest:
+            if w.startswith(("/", "~")) and " " not in w or w.startswith("--") and "=/" in w:
+                readable(w.split("=", 1)[-1] if w.startswith("--") else w, cwd, role)
+        return
     if name == "capture_operator":
         if role not in _CAPTURE_OPERATOR_ROLES:
             raise No("capture_operator runs only as cto, cmo, or project_head")
