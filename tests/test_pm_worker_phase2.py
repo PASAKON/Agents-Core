@@ -228,8 +228,8 @@ def test_systemd_units_and_role_docs() -> None:
     tmr = (ROOT / "deploy" / "systemd" / "org-pm-watch.timer").read_text(encoding="utf-8")
     assert "Type=oneshot" in svc
     assert "-m tools.pm_watch tick --json" in svc
-    assert "OnBootSec=2min" in tmr
-    assert "OnUnitActiveSec=15min" in tmr
+    assert "OnCalendar=*-*-* *:3/15:28" in tmr
+    assert "RandomizedDelaySec=45s" in tmr
     assert "Persistent=true" in tmr
 
     for role_file in ("cto.md", "cmo.md", "coo.md", "cfo.md", "cgo.md", "project_head.md"):

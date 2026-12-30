@@ -54,8 +54,9 @@ def test_systemd_units_point_to_real_files_and_enforce_limits() -> None:
     ):
         assert (ROOT / rel).is_file(), f"missing unit target: {rel}"
 
-    # Timer runs every 10 minutes and persists across reboots.
-    assert tmr["Timer"]["OnUnitActiveSec"] == "10min"
+    # Timer runs every 10 minutes on calendar (staggered) and persists across reboots.
+    assert tmr["Timer"]["OnCalendar"] == "*-*-* *:7/10:25"
+    assert tmr["Timer"]["RandomizedDelaySec"] == "30s"
     assert tmr["Timer"]["Persistent"] == "true"
     assert tmr["Install"]["WantedBy"] == "timers.target"
 

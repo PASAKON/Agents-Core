@@ -364,7 +364,7 @@ def test_org_pipes_and_systemd_units_present():
     tmr = configparser.ConfigParser(interpolation=None, strict=False)
     tmr.optionxform = str  # type: ignore[assignment]
     tmr.read_string((ROOT / "deploy" / "systemd" / "org-g2-queue.timer").read_text(encoding="utf-8"))
-    assert tmr["Timer"]["OnBootSec"] == "1min"
-    assert tmr["Timer"]["OnUnitActiveSec"] == "2min"
+    assert tmr["Timer"]["OnCalendar"] == "*-*-* *:0/2:12"
+    assert tmr["Timer"]["RandomizedDelaySec"] == "20s"
     assert tmr["Timer"]["Persistent"] == "true"
     assert (ROOT / "scripts" / "install-g2-queue.sh").is_file()

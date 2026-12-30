@@ -394,11 +394,11 @@ def test_service_is_a_oneshot_that_runs_the_probe_on_contabo():
     assert "/root/.local/bin" in path[len("PATH="):].split(":")
 
 
-def test_timer_fires_at_boot_plus_60s_then_every_60s_after_the_last_run():
+def test_timer_fires_on_calendar_every_minute_staggered():
     unit = _unit(TIMER)
 
-    assert _values(unit, "Timer", "OnBootSec") == ["60"]
-    assert _values(unit, "Timer", "OnUnitActiveSec") == ["60"]
+    assert _values(unit, "Timer", "OnCalendar") == ["*-*-* *:*:20"]
+    assert _values(unit, "Timer", "RandomizedDelaySec") == ["3s"]
     assert _values(unit, "Install", "WantedBy") == ["timers.target"]
     # a timer triggers the service of the same name; no Unit= override needed
     assert SERVICE.name == TIMER.name.replace(".timer", ".service")
