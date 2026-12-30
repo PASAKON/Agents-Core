@@ -1,0 +1,15 @@
+{
+  "aliases": [
+    {
+      "richMenuAliasId": "richmenu-alias-mxea-services",
+      "targetMenuName": "mxea-pilot-tab1-services"
+    },
+    {
+      "richMenuAliasId": "richmenu-alias-mxea-ea",
+      "targetMenuName": "mxea-pilot-tab2-ea"
+    }
+  ],
+  "scope": "per_user_only",
+  "overridesChannelDefault": false,
+  "notes": "Native LINE Rich Menu switch aliases for instant zero-lag 2-tab switching on iOS and Android without altering the channel default menu."
+}

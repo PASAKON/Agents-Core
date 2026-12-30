@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="2500" height="1686" viewBox="0 0 2500 1686" font-family="sans-serif">
+  <rect width="2500" height="1686" fill="#ffffff"/>
+  <rect x="0" y="0" width="1250" height="234" fill="#1d4ed8"/>
+  <rect x="1250" y="0" width="1250" height="234" fill="#e2e8f0"/>
+  <rect x="0" y="234" width="2500" height="6" fill="#0f172a"/>
+  <text x="625" y="142" font-size="68" font-weight="bold" fill="#ffffff" text-anchor="middle">บริการ (Active)</text>
+  <text x="1875" y="142" font-size="68" font-weight="bold" fill="#334155" text-anchor="middle">EA (DEMO)</text>
+  <line x1="1250" y1="240" x2="1250" y2="1686" stroke="#cbd5e1" stroke-width="6"/>
+  <line x1="0" y1="963" x2="2500" y2="963" stroke="#cbd5e1" stroke-width="6"/>
+  <text x="625" y="620" font-size="72" font-weight="bold" fill="#0f172a" text-anchor="middle">รีเบตของฉัน</text>
+  <text x="1875" y="620" font-size="72" font-weight="bold" fill="#0f172a" text-anchor="middle">คู่มือใช้งาน</text>
+  <text x="625" y="1340" font-size="72" font-weight="bold" fill="#0f172a" text-anchor="middle">โปรโมชั่น / ข่าวสาร</text>
+  <text x="1875" y="1340" font-size="72" font-weight="bold" fill="#1d4ed8" text-anchor="middle">ติดต่อแอดมิน</text>
+</svg>
