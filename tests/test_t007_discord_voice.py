@@ -250,6 +250,10 @@ def test_breaker4_ipc_nofollow_idle_only_cooldown_and_replies(tmp_path: Path):
 
     ok, reason = can_wake_cxo("cto", "idle", 100.0, now_ts=160.0)
     assert ok is True and reason == "ok"
+    ok_coo, reason_coo = can_wake_cxo("coo", "idle", None, now_ts=160.0)
+    assert ok_coo is True and reason_coo == "ok"
+    parked_coo = bridge.enqueue_query("q-coo-alias", "coo", "check daily digest status", now_ts=1000.0)
+    assert parked_coo["target_cxo"] == "cos"
 
 
 # --- Breaker 5 & 6 ---

@@ -63,7 +63,12 @@ ALLOWED_COLAB_GPUS = frozenset({"T4", "L4"})
 MAX_CONSECUTIVE_AGENT_TURNS = 2
 MAX_LLM_CALLS_PER_HOUR = 120
 _SNOWFLAKE_RE = re.compile(r"^\d{15,22}$")
-CXO_ROLES = ("cos", "cto", "cmo", "cgo", "cfo")
+ACCEPTED_CXO_ROLES = ("coo", "cos", "cto", "cmo", "cgo", "cfo")
+
+
+def normalize_voice_cxo_role(role: str) -> str:
+    clean = str(role or "").strip().lower()
+    return "cos" if clean == "coo" else clean
 
 # --- Breaker 4 constants ---
 ADVISORY_PREFIX = "[VOICE-ADVISORY READ-ONLY NO-EXEC]"
@@ -155,6 +160,7 @@ BOT_PROFILES: dict[str, BotProfile] = {
         rate="+0%",
     ),
 }
+CXO_ROLES = tuple(BOT_PROFILES.keys())
 
 
 @dataclass(frozen=True)
@@ -450,7 +456,7 @@ def can_wake_cxo(
     cooldown_s: float = CXO_WAKE_COOLDOWN_S,
 ) -> tuple[bool, str]:
     """Allow waking at most 1 explicitly named CXO, strictly when idle and outside 60s cooldown."""
-    clean_role = str(role or "").strip().lower()
+    clean_role = normalize_voice_cxo_role(role)
     if clean_role not in CXO_ROLES:
         return False, f"unknown_cxo:{clean_role}"
     if str(room_status or "").strip().lower() != "idle":

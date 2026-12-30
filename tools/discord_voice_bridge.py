@@ -36,6 +36,7 @@ from lib.discord_voice_guard import (  # noqa: E402
     check_host_fill_for_voice,
     check_voice_action_boundary,
     load_bot_roster,
+    normalize_voice_cxo_role,
     read_private_json,
     resolve_voice_gemini_key,
     validate_ceo_user_id,
@@ -49,7 +50,7 @@ DEFAULT_MODEL = ALLOWED_MODELS[0]
 DEFAULT_PROVIDER = "google-gemini"
 DEFAULT_TRANSPORT_URL = "wss://gateway.discord.gg/?v=10&encoding=json"
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-_SAFE_ROLE_RE = re.compile(r"^(?:cos|cto|cmo|cgo|cfo)$")
+_SAFE_ROLE_RE = re.compile(r"^(?:coo|cos|cto|cmo|cgo|cfo)$")
 
 
 def _utc_now_iso() -> str:
@@ -244,9 +245,10 @@ class AdvisoryBridge:
                 "advisory_reply": decision.advisory_reply,
             }
 
-        role = str(target_cxo or "").strip().lower()
-        if not _SAFE_ROLE_RE.fullmatch(role) or role not in CXO_ROLES:
-            raise VoiceCircuitBreakerError(f"unknown_cxo_role: {role!r}")
+        raw_role = str(target_cxo or "").strip().lower()
+        role = normalize_voice_cxo_role(raw_role)
+        if not _SAFE_ROLE_RE.fullmatch(raw_role) or role not in CXO_ROLES:
+            raise VoiceCircuitBreakerError(f"unknown_cxo_role: {target_cxo!r}")
 
         clean_text = str(text or "").strip()
         if not clean_text:
@@ -321,7 +323,7 @@ class AdvisoryBridge:
             spoken_summary = str(data.get("spoken_summary") or "").strip()
             if not full_text or not spoken_summary:
                 continue
-            role = str(data.get("role") or "cos").strip().lower()
+            role = normalize_voice_cxo_role(str(data.get("role") or "cos"))
             if role not in CXO_ROLES:
                 continue
             run_card_url = str(data.get("run_card_url") or "").strip()
