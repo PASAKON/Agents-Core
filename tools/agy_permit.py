@@ -257,38 +257,6 @@ def _win_in(norm: str, roots: tuple[str, ...]) -> bool:
         rn = r.rstrip("/")
         if norm == rn or norm.startswith(rn + "/"):
             return True
-
-
-def _ea_winbox_hash_path_ok(raw_path: str, cwd: str) -> bool:
-    """Q-20261230-0925-e2fa read-only hash allowlist for project_head-7d219706 on winbox."""
-    try:
-        norm = _win_norm(raw_path, cwd)
-    except No:
-        return False
-    ea_root = _win_ea_root()
-    if _win_in(norm, (ea_root,)) and norm != ea_root:
-        base = posixpath.basename(norm).lower()
-        if base.startswith("start-") and base.endswith(".ini"):
-            return False
-        return True
-    if norm in EA_MT5_LIVE_HASH_EXACT:
-        return True
-    if _win_parent(norm) == _EA_MT5_LIVE_PRESET_DIR:
-        base = posixpath.basename(norm).lower()
-        if ".." not in base and _EA_MT5_LIVE_PRESET_RE.fullmatch(base):
-            return True
-    return False
-
-
-def _ea_winbox_hash_command_ok(text: str, cwd: str) -> bool:
-    """Exact read-only sha256sum / certutil -hashfile ... SHA256 check (Q-20261230-0925-e2fa)."""
-    if "\0" in text or "\r" in text or "\n" in text:
-        return False
-    m = _EA_HASH_CMD_RE.match(text)
-    if not m:
-        return False
-    raw_path = m.group("s_path") or m.group("c_path") or ""
-    return _ea_winbox_hash_path_ok(raw_path, cwd)
     return False
 
 
@@ -339,38 +307,6 @@ def _is_ea_winbox_ph(role: str = "", session_id: str = "", host: str = "") -> bo
     if h and h != EA_WINBOX_HOST:
         return False
     return True
-
-
-def _ea_winbox_hash_path_ok(raw_path: str, cwd: str) -> bool:
-    """Q-20261230-0925-e2fa read-only hash allowlist for project_head-7d219706 on winbox."""
-    try:
-        norm = _win_norm(raw_path, cwd)
-    except No:
-        return False
-    ea_root = _win_ea_root()
-    if _win_in(norm, (ea_root,)) and norm != ea_root:
-        base = posixpath.basename(norm).lower()
-        if base.startswith("start-") and base.endswith(".ini"):
-            return False
-        return True
-    if norm in EA_MT5_LIVE_HASH_EXACT:
-        return True
-    if _win_parent(norm) == _EA_MT5_LIVE_PRESET_DIR:
-        base = posixpath.basename(norm).lower()
-        if ".." not in base and _EA_MT5_LIVE_PRESET_RE.fullmatch(base):
-            return True
-    return False
-
-
-def _ea_winbox_hash_command_ok(text: str, cwd: str) -> bool:
-    """Exact read-only sha256sum / certutil -hashfile ... SHA256 check (Q-20261230-0925-e2fa)."""
-    if "\0" in text or "\r" in text or "\n" in text:
-        return False
-    m = _EA_HASH_CMD_RE.match(text)
-    if not m:
-        return False
-    raw_path = m.group("s_path") or m.group("c_path") or ""
-    return _ea_winbox_hash_path_ok(raw_path, cwd)
 
 
 def _ea_backtest_command_ok(text: str, cwd: str) -> bool:
@@ -1064,6 +1000,11 @@ _G2_QUEUE_SUBCMDS = frozenset({"add", "status"})
 _LEAD_MAGNET_BIND_ROLES = frozenset(r for r in CLEVELS if r not in ("cgo", "cfo"))
 _LEAD_MAGNET_BIND_SUBCMDS = frozenset({"list", "check", "bind"})
 _CGO_PIPE_ROLES = frozenset({"cgo", "cto"})
+_EA_LINE_PROXY_PH_SESSION = "d2edb2cf"
+_EA_LINE_PROXY_SUBCMDS = frozenset({"status", "bot-info", "validate-flex", "richmenu-tester", "mock-reset", "logs"})
+_EA_LINE_PROXY_DENIED_FLAGS = frozenset({
+    "--token", "--secret", "--access-token", "--proxy-token", "--channel-secret", "--id-token", "--db", "--bind-host", "--bind-port",
+})
 _CAPTURE_OPERATOR_ROLES = frozenset({"cto", "cmo", PH_ROLE})
 _CAPTURE_OPERATOR_SUBCMDS = frozenset({"pack", "censor", "archive", "pull", "run", "verify", "validate", "status"})
 _CAPTURE_OPERATOR_READ_FLAGS = ("--plan", "--script", "--input", "--shots", "--manifest")
@@ -1088,7 +1029,7 @@ COO_TOOLS: dict[str, set[str] | None] = {"care_approved_reply": {"card", "raise"
 SCRIPTS = {"scripts/live-sessions.sh", "scripts/tab-title.sh", "scripts/session-rename.sh", "scripts/check-post-text.sh"}
 
 
-def org_python(words: list[str], cwd: str, role: str) -> None:
+def org_python(words: list[str], cwd: str, role: str, *, session_id: str = "") -> None:
     is_module_spend = (words[:2] == ["-m", "tools.spend_ledger"])
     name = ""
     if words[:1] == ["-m"]:
@@ -1191,6 +1132,22 @@ def org_python(words: list[str], cwd: str, role: str) -> None:
                 opt.startswith("--") and len(opt) > 3 and ("--store-dir".startswith(opt) or "--out".startswith(opt))
             ):
                 writable(value if eq else (rest[k + 1] if k + 1 < len(rest) else "/"), cwd, role)
+        words_readable(rest, cwd, files_only=True, role=role)
+        return
+    if name == "ea_line_staging_proxy":
+        sid_norm = (session_id or "").strip().lower()
+        if not (role == "cto" or (role == PH_ROLE and sid_norm == _EA_LINE_PROXY_PH_SESSION)):
+            raise No("ea_line_staging_proxy runs only as cto or project_head-d2edb2cf")
+        if not rest or rest[0] not in (_EA_LINE_PROXY_SUBCMDS | {"--help", "-h"}):
+            raise No(f"ea_line_staging_proxy {rest[0] if rest else ''} is not on the list for rooms")
+        sub = rest[0]
+        if sub not in {"--help", "-h"}:
+            for k, w in enumerate(rest[1:], start=1):
+                opt, eq, value = w.partition("=")
+                if opt.lower() in _EA_LINE_PROXY_DENIED_FLAGS:
+                    raise No(f"ea_line_staging_proxy refuses flag {opt}")
+                if opt == "--file" or (opt.startswith("--") and len(opt) > 3 and "--file".startswith(opt)):
+                    readable(value if eq else (rest[k + 1] if k + 1 < len(rest) else "/"), cwd, role, session_id=session_id)
         words_readable(rest, cwd, files_only=True, role=role)
         return
     if name == "capture_operator":
@@ -1360,7 +1317,7 @@ def simple(words: list[str], cwd: str, role: str, *, session_id: str = "", host:
             here = os.path.realpath(ROOT) + "/"
             name = script.removeprefix(here) if script.startswith(here) else ""
         if name == "scripts/hub/org-python.sh":
-            org_python(rest[1:], cwd, role)
+            org_python(rest[1:], cwd, role, session_id=session_id)
         elif name in SCRIPTS:
             words_readable(rest[1:], cwd, files_only=True)
         elif rest[0] == "-n" and len(rest) == 2:
