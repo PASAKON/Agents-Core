@@ -219,3 +219,20 @@ def test_winbox_agy_permit_allows_7d219706_masked_png_and_blocks_raw_and_python_
             session_id="19240a71",
             host="winbox",
         )
+
+    # ask_run --out / --out-dir MUST check writable() so read-only repo dirs stay protected.
+    with pytest.raises(agy_permit.No):
+        agy_permit.command(
+            "python tools/ask_run.py comment-images Q-20261230-2105-bbc0 --out-dir C:/Users/passg/mooniex/org/roles",
+            cwd,
+            role="cto",
+            session_id="c93d9ff5",
+            host="winbox",
+        )
+    agy_permit.command(
+        "python tools/ask_run.py comment-images Q-20261230-2105-bbc0 --out-dir C:/Users/passg/mooniex/org/worktrees/wt1/imgs",
+        cwd,
+        role="cto",
+        session_id="c93d9ff5",
+        host="winbox",
+    )

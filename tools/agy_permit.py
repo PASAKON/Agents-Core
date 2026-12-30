@@ -1249,12 +1249,21 @@ def org_python(words: list[str], cwd: str, role: str, *, session_id: str = "", h
     if name in ("send_image_card", "ask_run"):
         for k, w in enumerate(rest):
             opt, eq, value = w.partition("=")
-            if opt in {"--image", "--media", "--file"} or (
+            if opt in {"--image", "--media", "--file", "--batch"} or (
                 opt.startswith("--") and len(opt) > 3
-                and any(fl.startswith(opt) for fl in ("--image", "--media", "--file"))
+                and any(fl.startswith(opt) for fl in ("--image", "--media", "--file", "--batch"))
             ):
                 target = value if eq else (rest[k + 1] if k + 1 < len(rest) else "/")
-                readable(target, cwd, role, session_id=session_id, host=host)
+                if target != "-":
+                    readable(target, cwd, role, session_id=session_id, host=host)
+            elif name == "ask_run" and (
+                opt in {"--out", "--out-dir"} or (
+                    opt.startswith("--") and len(opt) > 3
+                    and any(fl.startswith(opt) for fl in ("--out", "--out-dir"))
+                )
+            ):
+                target = value if eq else (rest[k + 1] if k + 1 < len(rest) else "/")
+                writable(target, cwd, role, session_id=session_id, host=host)
     # A message may talk about any path; a file that is handed over may not hold a secret.
     words_readable(rest, cwd, files_only=True, role=role, session_id=session_id, host=host)
     for k, w in enumerate(rest):
@@ -1262,9 +1271,9 @@ def org_python(words: list[str], cwd: str, role: str, *, session_id: str = "", h
             readable(w, cwd, role, session_id=session_id, host=host)
         elif (rhs := _flag_path_value(w)) is not None:
             readable(rhs, cwd, role, session_id=session_id, host=host)
-        elif w in {"--media", "--image", "--out", "--file"} and k + 1 < len(rest):
+        elif w in {"--media", "--image", "--file", "--batch"} and k + 1 < len(rest):
             target = rest[k + 1]
-            if target and not target.startswith("-"):
+            if target and target != "-" and not target.startswith("-"):
                 readable(target, cwd, role, session_id=session_id, host=host)
 
 
