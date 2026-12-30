@@ -91,7 +91,7 @@ def test_agy_permit_refuses_disallowed_paseo_ph_and_session_status_subcommands()
     ) is not None
 
 
-@pytest.mark.parametrize("role", ["cto", "coo", "cmo", "cgo"])
+@pytest.mark.parametrize("role", ["cto", "coo", "cmo", "cfo", "cgo"])
 @pytest.mark.parametrize(
     "cmd",
     [
@@ -107,7 +107,6 @@ def test_agy_permit_allows_g2_queue_for_allowed_clevels(role: str, cmd: str) -> 
 @pytest.mark.parametrize(
     ("role", "cmd"),
     [
-        ("cfo", "bash scripts/hub/org-python.sh tools/g2_queue.py status"),
         ("project_head", "bash scripts/hub/org-python.sh tools/g2_queue.py status"),
         ("developer", "bash scripts/hub/org-python.sh tools/g2_queue.py add --by coo --url https://vt.tiktok.com/ZStYvvrq5/"),
         ("coo", "bash scripts/hub/org-python.sh tools/g2_queue.py run --loop"),

@@ -901,7 +901,8 @@ TOOLS: dict[str, set[str] | None] = {
 }
 PM_ROLE = "project_manager"
 PH_ROLE = "project_head"
-_G2_QUEUE_ROLES = frozenset({"cto", "coo", "cmo", "cgo"})
+CLEVELS = ("cto", "cmo", "coo", "cfo", "cgo")
+_G2_QUEUE_ROLES = frozenset(CLEVELS)
 _G2_QUEUE_SUBCMDS = frozenset({"add", "status"})
 _CAPTURE_OPERATOR_ROLES = frozenset({"cto", "cmo", PH_ROLE})
 _CAPTURE_OPERATOR_SUBCMDS = frozenset({"pack", "censor", "archive", "pull", "run", "verify", "validate", "status"})
@@ -924,7 +925,6 @@ CLEVEL_TOOLS: dict[str, set[str] | None] = {
 }
 COO_TOOLS: dict[str, set[str] | None] = {"care_approved_reply": {"card", "raise", "posts"},
                                          "ask_run": TOOLS["ask_run"] | {"payout", "slip"}}
-CLEVELS = ("cto", "cmo", "coo", "cfo", "cgo")
 SCRIPTS = {"scripts/live-sessions.sh", "scripts/tab-title.sh", "scripts/session-rename.sh", "scripts/check-post-text.sh"}
 
 
@@ -964,7 +964,7 @@ def org_python(words: list[str], cwd: str, role: str) -> None:
         raise No("broker_revenue runs only as cfo: bash scripts/hub/org-python.sh tools/broker_revenue.py --month YYYY-MM [--broker xm|exness|all] [--api-only]")
     if name == "g2_queue":
         if role not in _G2_QUEUE_ROLES:
-            raise No("g2_queue runs only as cto, coo, cmo, or cgo")
+            raise No("g2_queue runs only as a C-level session")
         if not rest or rest[0] not in (_G2_QUEUE_SUBCMDS | {"--help", "-h"}):
             raise No(f"g2_queue {rest[0] if rest else ''} is not on the list for rooms")
         if rest[0] == "add":
