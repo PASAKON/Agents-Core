@@ -96,6 +96,8 @@ MOONIEX_REBATE_CASE_RE = re.compile(
 
 # `#156` MYPASAKON E-Book lead magnet (`ชีททอง1`) approved by CEO Q-20261230-0351-2247.
 MPK_SHEET_GOLD1_PDF_URL = "https://drive.google.com/file/d/1ioOTJUXGZWfKJVc1RDdmacuQd8S81IsZ/view"
+MPK_WAVE1_CTA_RE = re.compile(r"mypasakoncta", re.IGNORECASE)
+MPK_WAVE1_CTA_ENV = "MPK_WAVE1_CTA_LIVE"
 SHEET_GOLD_1_RE = re.compile(r"ชีททอง\s*1", re.IGNORECASE)
 _MOONIEX_HARD_FINANCE_RE = re.compile(r"(?:สลิป|คิวอาร์|\bqr\b|โอนคืน|เงินไม่เข้า)", re.IGNORECASE)
 MPK_XM_CODE = "QPHQ7"
@@ -217,6 +219,128 @@ def _is_sheet_gold1_thread(
                     if any(u in txt for u in pdf_urls):
                         return True
     return False
+
+
+def _mpk_wave1_cta_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Default OFF until CEO approves Wave-1 copy + clips on `/run` (`Q-20261230-1958-db51`)."""
+    src = os.environ if env is None else env
+    return str(src.get(MPK_WAVE1_CTA_ENV) or "").strip() == "1"
+
+
+def _plan_mpk_wave1_cta_turn(
+    *,
+    customer_id: str,
+    chron_msgs: Sequence[Mapping[str, Any]],
+    latest_inbound_text: str,
+    prior_in_joined: str,
+    prior_out_texts: Sequence[str],
+    funnel_sink: Any = None,
+    activation_fn: Any = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Deterministic `mypasakoncta` starter & 3-state unlock helper (gated by `MPK_WAVE1_CTA_LIVE=1`)."""
+    if not _mpk_wave1_cta_enabled(env):
+        return None
+    if _is_hard_backpay_or_qr(latest_inbound_text):
+        return None
+    has_trigger_now = bool(MPK_WAVE1_CTA_RE.search(latest_inbound_text))
+    is_wave1_thread = has_trigger_now or bool(
+        MPK_WAVE1_CTA_RE.search(prior_in_joined)
+        or any("MYPASAKON" in t and ("QPHQ7" in t or "111153708" in t or "45775" in t) for t in prior_out_texts)
+    )
+    if not is_wave1_thread:
+        return None
+    if has_trigger_now:
+        return {
+            "action": "reply",
+            "confidence": 1.0,
+            "bubbles": [
+                "ยินดีส่งชุดเริ่มต้นของช่อง MYPASAKON ครับ (E-Book + บทเรียนเริ่มต้น + กลุ่มเทรดฟรี)",
+                f"ปลดล็อกชุดเต็มพร้อม MoonRush V2 & MoonFlow SMC ผ่านพอร์ต Mooniex (MYPASAKON): XM รหัส {MPK_XM_CODE} หรือ Exness {MPK_EXNESS_LINK} แล้วส่งเลข MT5 ID มาในแชทนี้ได้เลยครับ",
+            ],
+            "reason": "mpk_wave1_cta_starter_delivered",
+            "_provider": "deterministic",
+            "_model_used": "deterministic:mpk_wave1_cta_starter",
+        }
+    mt5_id = _extract_supported_mt5_id(latest_inbound_text)
+    if not mt5_id:
+        return None
+    all_in_text = "\n".join(str(m.get("text") or "") for m in chron_msgs if str(m.get("direction") or "") == "in")
+    has_xm = bool(_MPK_XM_RE.search(all_in_text))
+    has_ex = bool(_MPK_EXNESS_RE.search(all_in_text))
+    broker = "xm" if (has_xm and not has_ex) else ("exness" if (has_ex and not has_xm) else "")
+    if broker:
+        try:
+            from lib import cgo_funnel_events as cfe
+
+            eff_sink = funnel_sink if funnel_sink is not None else cfe.default_funnel_sink_from_env(env)
+            if eff_sink is not None:
+                cfe.record_account_submission(
+                    platform="line",
+                    channel_id="mypasakon",
+                    peer_id=customer_id,
+                    broker=broker,
+                    account_id=mt5_id,
+                    occurred_at_utc=datetime.now(timezone.utc),
+                    submit_surface="line_chat",
+                    sink=eff_sink,
+                    env=env,
+                )
+        except Exception:  # noqa: BLE001 -- fail-closed telemetry never blocks chat
+            pass
+    if not broker or activation_fn is None:
+        return {
+            "action": "escalate",
+            "confidence": 1.0,
+            "bubbles": ["ได้รับเลขบัญชีแล้วครับ เดี๋ยวตรวจสอบสถานะภายใต้ช่อง MYPASAKON ให้นะครับ"],
+            "reason": f"mpk_wave1_account_check:{mt5_id}",
+            "_provider": "deterministic",
+            "_model_used": "deterministic:mpk_wave1_account_check",
+        }
+    verdict = activation_fn(broker, mt5_id)
+    status = str(verdict.get("status") or "") if verdict.get("ok") else ""
+    if status == "unlinked":
+        return {
+            "action": "reply",
+            "confidence": 1.0,
+            "bubbles": [
+                f"เลขบัญชีนี้ยังไม่พบภายใต้พาร์ทเนอร์ Mooniex (MYPASAKON) ครับ แนะนำผูกผ่าน XM รหัส {MPK_XM_CODE} หรือ Exness {MPK_EXNESS_LINK} แล้วส่งเลข MT5 ID กลับมาได้เลยครับ",
+            ],
+            "reason": "mpk_wave1_account_unlinked",
+            "_provider": "deterministic",
+            "_model_used": "deterministic:mpk_wave1_unlinked",
+        }
+    if status == "verified_0_lot":
+        return {
+            "action": "reply",
+            "confidence": 1.0,
+            "bubbles": [
+                "ยืนยันพอร์ตภายใต้ MYPASAKON เรียบร้อยครับ ตอนนี้เปิดสิทธิ์ Starter Preview ให้แล้ว",
+                "ออกไม้แรก 0.01 lot ระบบปลดล็อก Indicator คู่ (MoonRush V2 + MoonFlow SMC) พร้อม E-Book และมินิคอร์สเต็มให้อัตโนมัติครับ",
+            ],
+            "reason": "mpk_wave1_verified_0_lot",
+            "_provider": "deterministic",
+            "_model_used": "deterministic:mpk_wave1_verified_0_lot",
+        }
+    if status == "active_traded":
+        return {
+            "action": "reply",
+            "confidence": 1.0,
+            "bubbles": [
+                "ยืนยันพอร์ตที่มีการเทรดเรียบร้อยครับ พร้อมปลดล็อก MoonRush V2, MoonFlow SMC, E-Book ฉบับเต็ม และมินิคอร์สให้ได้เลยครับ",
+            ],
+            "reason": "mpk_wave1_active_traded",
+            "_provider": "deterministic",
+            "_model_used": "deterministic:mpk_wave1_active_traded",
+        }
+    return {
+        "action": "escalate",
+        "confidence": 1.0,
+        "bubbles": ["ได้รับเลขบัญชีแล้วครับ ระบบตรวจสอบชั่วคราวขัดข้อง เดี๋ยวเช็กให้เพิ่มเติมนะครับ"],
+        "reason": f"mpk_wave1_verify_unavailable:{mt5_id}",
+        "_provider": "deterministic",
+        "_model_used": "deterministic:mpk_wave1_verify_unavailable",
+    }
 
 
 def _plan_mpk_sheet_gold1_followup(
@@ -1590,6 +1714,8 @@ def invoke_care_llm_turn(
     account_slug: str = "mooniex",
     env: Mapping[str, str] | None = None,
     http_post_fn: HttpPostJsonFn | None = None,
+    funnel_sink: Any = None,
+    activation_fn: Any = None,
 ) -> dict[str, Any]:
     """Execute one Care turn via `LuNar Agno` primary (`/v1/chat/turn`), deterministic BL KB, or Gemini->OpenRouter."""
     del media_dir  # Staged media files are passed explicitly via `media_files` inline multimodal parts.
@@ -1678,6 +1804,18 @@ def invoke_care_llm_turn(
                 ),
             ]
         ).strip()
+        wave1_dec = _plan_mpk_wave1_cta_turn(
+            customer_id=customer_id,
+            chron_msgs=chron_msgs,
+            latest_inbound_text=latest_in_joined,
+            prior_in_joined=prior_in_joined,
+            prior_out_texts=prior_out_texts,
+            funnel_sink=funnel_sink,
+            activation_fn=activation_fn,
+            env=env,
+        )
+        if wave1_dec is not None:
+            return wave1_dec
         sg1_hit = _resolve_mpk_ebook_trigger(latest_in_joined)
         is_sg1_thread = _is_sheet_gold1_thread(latest_in_joined, prior_in_joined, prior_out_texts, history_data)
         if sg1_hit is not None and not _is_hard_backpay_or_qr(latest_in_joined):
