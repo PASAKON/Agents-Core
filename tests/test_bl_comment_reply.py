@@ -2563,6 +2563,53 @@ class TestMultiClipWalk:
         assert [r["comment_id"] for r in res.readback] == ["c11", "c21"]
         assert all(r["state"] == "not_visible" for r in res.readback)
 
+    def test_run_live_clips_yields_to_waiting_dm_defense_between_clips(self, env):
+        clock, ledger = env
+        c1 = prop("c11", author="user_a")
+        c2 = prop("c21", author="user_b")
+        drv = FakeDriver([c1.decision.comment, c2.decision.comment], ledger)
+        checks: list[str] = []
+
+        def fake_waiter(key: str) -> str | None:
+            checks.append(key)
+            return "lunar-agno-bl_tiktok_dm_defense"
+
+        res = m.run_live_clips(
+            [("clip_new", [c1]), ("clip_old", [c2])],
+            drv, ledger, account=ACC, cfg=pacing.PaceConfig(), state_dir=None,
+            sleep=clock.sleep, now_fn=clock.now, rng=random.Random(11),
+            idle_fn=lambda: 1e9, running_fn=lambda: set(),
+            lock_key="home:contabo:9282", waiter_check_fn=fake_waiter,
+        )
+        assert checks == ["home:contabo:9282"]
+        assert res.replied == 1
+        assert [cid for cid, _ in drv.posted] == ["c11"]
+        assert res.stopped == "yield_to_waiter:lunar-agno-bl_tiktok_dm_defense"
+        assert res.stopped_clip == 1
+
+    def test_higher_priority_waiter_queued_detects_dm_and_fails_open(self, monkeypatch):
+        from tools import home_lock
+
+        monkeypatch.setattr(
+            home_lock,
+            "queue_status",
+            lambda key: {"waiters": [{"owner": "lunar-agno-bl_tiktok_dm_defense", "purpose": "defense"}]},
+        )
+        assert m._higher_priority_waiter_queued("home:contabo:9282") == "lunar-agno-bl_tiktok_dm_defense"
+
+        monkeypatch.setattr(
+            home_lock,
+            "queue_status",
+            lambda key: {"waiters": [{"owner": "other-job", "purpose": "stats"}]},
+        )
+        assert m._higher_priority_waiter_queued("home:contabo:9282") is None
+
+        def boom(_key: str):
+            raise RuntimeError("hub down")
+
+        monkeypatch.setattr(home_lock, "queue_status", boom)
+        assert m._higher_priority_waiter_queued("home:contabo:9282") is None
+
     def test_main_walks_two_picker_clips_newest_first_in_dry_run_and_shares_limit_in_live(self, tmp_path, monkeypatch):
         now = datetime.now(timezone.utc)
         clip_new = m.StudioClip("9002", "synthetic clip newest", now - timedelta(days=1))
