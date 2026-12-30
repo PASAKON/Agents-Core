@@ -15,6 +15,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import time
 from typing import Any, Callable, Iterable
@@ -89,11 +90,188 @@ def _extract_git_subcommand(cmdline: list[str]) -> str:
     return ""
 
 
-def _read_cgroup_text(pid: int) -> str | None:
+def _read_cgroup_text(pid: int, proc_root: Path = Path("/proc")) -> str | None:
     try:
-        return Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8", errors="replace")
+        return (proc_root / str(pid) / "cgroup").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
+
+
+class NoSuchProcess(ProcessLookupError):
+    """Process vanished; class name matches psutil.NoSuchProcess for reap error handling."""
+
+
+def _clk_tck() -> int:
+    try:
+        hz = int(os.sysconf("SC_CLK_TCK"))
+        return hz if hz > 0 else 100
+    except (AttributeError, OSError, ValueError):
+        return 100
+
+
+def _parse_proc_stat(stat_text: str) -> tuple[str, int, int] | None:
+    """Parse (state, ppid, starttime_ticks) from /proc/<pid>/stat using rsplit(')', 1)."""
+    if ")" not in stat_text:
+        return None
+    fields = stat_text.rsplit(")", 1)[1].split()
+    if len(fields) <= 19:
+        return None
+    try:
+        return fields[0], int(fields[1]), int(fields[19])
+    except ValueError:
+        return None
+
+
+def _read_proc_cmdline(proc_dir: Path) -> list[str]:
+    try:
+        raw = (proc_dir / "cmdline").read_bytes()
+    except OSError:
+        return []
+    parts = raw.decode("utf-8", errors="replace").split("\0")
+    while parts and parts[-1] == "":
+        parts.pop()
+    return parts
+
+
+def _read_proc_uptime(proc_root: Path) -> float | None:
+    try:
+        first = (proc_root / "uptime").read_text(encoding="utf-8", errors="replace").split()[0]
+        return float(first)
+    except (IndexError, OSError, ValueError):
+        return None
+
+
+class _ProcParent:
+    def __init__(self, cmdline: list[str]) -> None:
+        self._cmdline = cmdline
+
+    def cmdline(self) -> list[str]:
+        return list(self._cmdline)
+
+
+class _ProcEntry:
+    """Pure-stdlib Linux /proc/<pid> process wrapper matching the methods reap_stuck_paseo_git uses."""
+
+    def __init__(
+        self,
+        *,
+        pid: int,
+        ppid: int,
+        cmdline: list[str],
+        create_time: float,
+        cgroup: str,
+        proc_root: Path,
+    ) -> None:
+        self.pid = pid
+        self._ppid = ppid
+        self._proc_root = proc_root
+        self.info: dict[str, Any] = {
+            "pid": pid,
+            "name": os.path.basename(cmdline[0]) if cmdline else "",
+            "cmdline": list(cmdline),
+            "create_time": create_time,
+            "cgroup": cgroup,
+        }
+
+    def cmdline(self) -> list[str]:
+        return list(self.info["cmdline"])
+
+    def create_time(self) -> float:
+        return float(self.info["create_time"])
+
+    def parents(self) -> list[_ProcParent]:
+        out: list[_ProcParent] = []
+        seen: set[int] = {self.pid}
+        cur = self._ppid
+        while cur > 1 and cur not in seen:
+            seen.add(cur)
+            pdir = self._proc_root / str(cur)
+            out.append(_ProcParent(_read_proc_cmdline(pdir)))
+            try:
+                parsed = _parse_proc_stat((pdir / "stat").read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                break
+            if parsed is None:
+                break
+            cur = parsed[1]
+        return out
+
+    def _signal(self, sig: int) -> None:
+        try:
+            os.kill(self.pid, sig)
+        except ProcessLookupError as exc:
+            raise NoSuchProcess(self.pid) from exc
+
+    def terminate(self) -> None:
+        self._signal(signal.SIGTERM)
+
+    def kill(self) -> None:
+        self._signal(signal.SIGKILL)
+
+    def is_running(self) -> bool:
+        try:
+            os.kill(self.pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass
+        try:
+            parsed = _parse_proc_stat((self._proc_root / str(self.pid) / "stat").read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            return False
+        if parsed is None or parsed[0] == "Z":
+            return False
+        return True
+
+    def wait(self, timeout: float | None = None) -> int:
+        deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
+        while self.is_running():
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(f"pid {self.pid} still running")
+            time.sleep(0.05)
+        return 0
+
+
+def _iter_linux_proc(proc_root: Path, now_ts: float) -> list[_ProcEntry]:
+    if not proc_root.is_dir():
+        return []
+    uptime_s = _read_proc_uptime(proc_root)
+    if uptime_s is None:
+        return []
+    hz = _clk_tck()
+    entries: list[_ProcEntry] = []
+    try:
+        children = list(proc_root.iterdir())
+    except OSError:
+        return []
+    for pdir in children:
+        if not pdir.name.isdigit():
+            continue
+        pid = int(pdir.name)
+        try:
+            stat_text = (pdir / "stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        parsed = _parse_proc_stat(stat_text)
+        if parsed is None:
+            continue
+        state, ppid, starttime_ticks = parsed
+        if state == "Z":
+            continue
+        cmdline = _read_proc_cmdline(pdir)
+        cgroup = _read_cgroup_text(pid, proc_root=proc_root) or ""
+        age_s = max(0.0, uptime_s - (starttime_ticks / hz))
+        entries.append(
+            _ProcEntry(
+                pid=pid,
+                ppid=ppid,
+                cmdline=cmdline,
+                create_time=now_ts - age_s,
+                cgroup=cgroup,
+                proc_root=proc_root,
+            )
+        )
+    return entries
 
 
 def _is_in_paseo_tree(proc: Any, info: dict[str, Any]) -> bool:
@@ -126,22 +304,28 @@ def reap_stuck_paseo_git(
     max_age_s: float = DEFAULT_MAX_AGE_S,
     dry_run: bool = False,
     proc_iter: Iterable[Any] | None = None,
+    proc_root: Path = Path("/proc"),
     now_ts: float | None = None,
     kill_wait_s: float = KILL_WAIT_S,
 ) -> list[dict[str, Any]]:
     """Terminate read/fetch-only `git` children of Paseo older than `max_age_s`.
 
     Never kills write/history-changing subcommands (`commit`, `merge`, `rebase`, `push`, etc.).
+    Uses `psutil` when installed and falls back cleanly to pure-stdlib Linux `/proc` scanning.
     """
-    psutil_mod = None
-    if proc_iter is None:
-        import psutil as psutil_mod  # type: ignore[no-redef]
-
-        candidates = psutil_mod.process_iter(["pid", "name", "cmdline", "create_time"])
-    else:
-        candidates = proc_iter
-
     now = float(now_ts if now_ts is not None else time.time())
+    if proc_iter is not None:
+        candidates = proc_iter
+    elif Path(proc_root) != Path("/proc"):
+        candidates = _iter_linux_proc(Path(proc_root), now)
+    else:
+        try:
+            import psutil as psutil_mod  # type: ignore[no-redef]
+        except ImportError:
+            candidates = _iter_linux_proc(Path(proc_root), now)
+        else:
+            candidates = psutil_mod.process_iter(["pid", "name", "cmdline", "create_time"])
+
     reaped: list[dict[str, Any]] = []
 
     for proc in candidates:
