@@ -382,12 +382,31 @@ def test_lunar_agno_tiktok_comment_and_dm_primary_wiring_and_kb_fixes() -> None:
             "tool_calls": [{"agent": "PolicyGuard", "tool_name": "check_reply_policy_compliance"}],
         }
 
-    dm_dec = plan_lunar_turn_or_agno(
+    # `#160`: Turn-1 single-message reply returning 3 bubbles from Agno is clamped to 1 Friend-First bubble
+    dm_dec_t1 = plan_lunar_turn_or_agno(
         [{"direction": "in", "text": "ย้ายพาสเนอร์ ครับ"}],
         customer_id="conv-901",
         display_name="SynthTraderA",
         agno_url="http://127.0.0.1:18791",
         agno_transport=fake_dm_transport,
+    )
+    assert dm_dec_t1.action == "reply"
+    assert dm_dec_t1.stage == "turn1_friend_first_confirm"
+    assert len(dm_dec_t1.bubbles) == 1
+    assert "1076642734510546315" not in dm_dec_t1.reply_text
+
+    # Turn-2+ in Inbox (prior admin turn present) passes full 3-bubble closing + standalone 1076642734510546315
+    dm_dec = plan_lunar_turn_or_agno(
+        [
+            {"direction": "in", "text": "สนใจรีเบต Exness ครับ"},
+            {"direction": "out", "text": "สวัสดีครับ สนใจย้ายพาร์ทเนอร์เพื่อขอรับเงินคืนรีเบต Exness ตามคลิปนี้ใช่ไหมครับ"},
+            {"direction": "in", "text": "ย้ายพาสเนอร์ ครับ"},
+        ],
+        customer_id="conv-901",
+        display_name="SynthTraderA",
+        agno_url="http://127.0.0.1:18791",
+        agno_transport=fake_dm_transport,
+        folder="inbox",
     )
     assert dm_dec.action == "reply"
     assert len(dm_dec.bubbles) == 3

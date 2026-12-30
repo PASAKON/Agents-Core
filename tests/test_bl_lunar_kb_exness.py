@@ -135,7 +135,9 @@ def test_dm_ordinary_money_questions_are_not_missing_money(text):
 
 
 def test_dm_direct_partner_id_with_unknown_broker_sends_steps_at_once_without_xm():
-    dec = plan_lunar_turn(dm("ขอเลขพาร์ทเนอร์ครับ"))
+    dec_t1 = plan_lunar_turn(dm("ขอเลขพาร์ทเนอร์ครับ"))
+    assert dec_t1.stage == "turn1_friend_first_confirm" and len(dec_t1.bubbles) == 1 and "XM" not in dec_t1.reply_text
+    dec = plan_lunar_turn(dm("ขอเลขพาร์ทเนอร์ครับ", "สวัสดีครับ", "ขอเลขพาร์ทเนอร์ครับ"), folder="inbox")
     assert dec.stage == "stage3a_exness_migrate_steps" and "XM" not in dec.reply_text
     assert plan_lunar_turn(dm("ขอเลขพาร์ทเนอร์ XM ครับ")).broker == "xm"
 

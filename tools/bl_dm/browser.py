@@ -66,29 +66,30 @@ def _fset_dir_group_mode(path: Path, gid: int, mode: int) -> None:
 
 
 def _apply_escalation_perms(target_dir: Path, fd: int | None = None) -> None:
-    """Keep `Work/{bl-dm,mpk-dm}/state/escalations` readable by group `sompong` (Gate 2b fd-safe).
+    """Keep `Work/{bl-dm,mpk-dm}/state/{escalations,vision_media}` readable by group `sompong` (Gate 2b fd-safe).
 
-    When the `sompong` group exists and `target_dir.name == 'escalations'`:
-      - `escalations/`: `0o750` (group `sompong` when root)
+    When the `sompong` group exists:
+      - target dir (`escalations`, `vision_media`, media subdirs): `0o750` (group `sompong` when root)
       - `state/` and `{bl-dm,mpk-dm}/`: `0o710` (traverse-only, group `sompong` when root)
       - file `fd`: `0o640` (group `sompong` when root)
-    Otherwise falls back to `0o700` dir / `0o600` file.
+    When `grp` or `sompong` is missing (Windows / non-Contabo), keeps `0o750` dir / `0o640` file
+    (never clobbers parent POSIX ACLs with `0o700`).
     """
-    gid = _sompong_gid() if target_dir.name == "escalations" else None
+    gid = _sompong_gid()
     if gid is None:
         try:
             flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
             dfd = os.open(str(target_dir), flags)
             try:
                 if stat.S_ISDIR(os.fstat(dfd).st_mode) and hasattr(os, "fchmod"):
-                    os.fchmod(dfd, 0o700)
+                    os.fchmod(dfd, 0o750)
             finally:
                 os.close(dfd)
         except OSError:
             pass
         if fd is not None and hasattr(os, "fchmod"):
             try:
-                os.fchmod(fd, 0o600)
+                os.fchmod(fd, 0o640)
             except OSError:
                 pass
         return
@@ -100,6 +101,12 @@ def _apply_escalation_perms(target_dir: Path, fd: int | None = None) -> None:
         work_dir = state_dir.parent
         if work_dir.name in ("bl-dm", "mpk-dm"):
             _fset_dir_group_mode(work_dir, gid, 0o710)
+    elif state_dir.name == "vision_media":
+        _fset_dir_group_mode(state_dir, gid, 0o750)
+        if state_dir.parent.name == "state":
+            _fset_dir_group_mode(state_dir.parent, gid, 0o710)
+            if state_dir.parent.parent.name in ("bl-dm", "mpk-dm"):
+                _fset_dir_group_mode(state_dir.parent.parent, gid, 0o710)
     if fd is not None:
         try:
             if hasattr(os, "geteuid") and os.geteuid() == 0 and hasattr(os, "fchown"):
@@ -2146,8 +2153,9 @@ class BlDmBrowser:
             except Exception:
                 pass
 
-    def _ensure_parts_transmitted(self, sent_parts: int) -> None:
+    def _ensure_parts_transmitted(self, sent_parts: int, total_parts: int = 0) -> None:
         """Never claim `status='sent'` when 0 bubbles were actually transmitted."""
+        del total_parts  # partial sends (`0 < sent_parts < total_parts`) are reported as `partial_send_blocked`
         if sent_parts > 0:
             return
         if self._last_blocked_bubbles and all(re.search(r"https?://", b, re.I) for b in self._last_blocked_bubbles):
@@ -2246,12 +2254,25 @@ class BlDmBrowser:
             return result
 
         root, _ready = self._chat_scope()
-        result["sent_parts"] = self._type_and_send_parts(root, parts)
+        expected_bubbles = [line.strip() for part in parts for line in part.split("\n") if line.strip()]
+        total_parts = len(expected_bubbles)
+        sent_parts = self._type_and_send_parts(root, parts)
+        result["sent_parts"] = sent_parts
+        result["total_parts"] = total_parts
         if self._last_blocked_bubbles:
             result["blocked_bubbles"] = list(self._last_blocked_bubbles)
-        self._ensure_parts_transmitted(int(result["sent_parts"]))
+        self._ensure_parts_transmitted(int(sent_parts), total_parts)
         self._did_live_send = True
-        result["status"] = "sent"
+        if sent_parts < total_parts:
+            result["status"] = "partial_send_blocked"
+            result["unsent_parts"] = (
+                list(self._last_blocked_bubbles)
+                if self._last_blocked_bubbles
+                else expected_bubbles[sent_parts:]
+            )
+        else:
+            result["status"] = "sent"
+            result["unsent_parts"] = []
         return result
 
     def detect_send_failure(self, root: Any | None = None) -> str | None:
@@ -2552,15 +2573,24 @@ class BlDmBrowser:
                 }
 
             root, _ready = self._chat_scope(wait=False)
+            expected_bubbles = [line.strip() for part in parts for line in part.split("\n") if line.strip()]
+            total_parts = len(expected_bubbles)
             sent_parts = self._type_and_send_parts(root, parts)
-            self._ensure_parts_transmitted(sent_parts)
+            self._ensure_parts_transmitted(sent_parts, total_parts)
             self._did_live_send = True
+            is_partial = sent_parts < total_parts
             out_res: dict[str, Any] = {
                 "conv_id": conv_id,
                 "handle": state.handle,
                 "parts": parts,
                 "sent_parts": sent_parts,
-                "status": "sent",
+                "total_parts": total_parts,
+                "unsent_parts": (
+                    (list(self._last_blocked_bubbles) if self._last_blocked_bubbles else expected_bubbles[sent_parts:])
+                    if is_partial
+                    else []
+                ),
+                "status": "partial_send_blocked" if is_partial else "sent",
             }
             if self._last_blocked_bubbles:
                 out_res["blocked_bubbles"] = list(self._last_blocked_bubbles)
@@ -2866,10 +2896,7 @@ class BlDmBrowser:
 
             target_dir = Path(out_dir).expanduser().resolve()
             target_dir.mkdir(parents=True, exist_ok=True)
-            try:
-                os.chmod(target_dir, 0o700)
-            except OSError:
-                pass
+            _apply_escalation_perms(target_dir)
 
             for idx, img_bytes in enumerate(raw_blobs[: max(1, int(max_images))], 1):
                 ext = ".png"
@@ -2879,12 +2906,9 @@ class BlDmBrowser:
                     ext = ".jpg"
                 fpath = target_dir / f"dm_peer_img_{idx:02d}{ext}"
                 flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-                fd = os.open(str(fpath), flags, 0o600)
+                fd = os.open(str(fpath), flags, 0o640)
                 try:
-                    try:
-                        os.fchmod(fd, 0o600)
-                    except OSError:
-                        pass
+                    _apply_escalation_perms(target_dir, fd=fd)
                     os.write(fd, img_bytes)
                 finally:
                     os.close(fd)
@@ -3001,10 +3025,7 @@ class BlDmBrowser:
 
             target_dir = Path(out_dir).expanduser().resolve()
             target_dir.mkdir(parents=True, exist_ok=True)
-            try:
-                os.chmod(target_dir, 0o700)
-            except OSError:
-                pass
+            _apply_escalation_perms(target_dir)
             ext = ".png"
             if img_bytes[:4] == b"RIFF" and img_bytes[8:12] == b"WEBP":
                 ext = ".webp"
@@ -3012,12 +3033,9 @@ class BlDmBrowser:
                 ext = ".jpg"
             fpath = target_dir / f"dm_shared_video_cover{ext}"
             flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(str(fpath), flags, 0o600)
+            fd = os.open(str(fpath), flags, 0o640)
             try:
-                try:
-                    os.fchmod(fd, 0o600)
-                except OSError:
-                    pass
+                _apply_escalation_perms(target_dir, fd=fd)
                 os.write(fd, img_bytes)
             finally:
                 os.close(fd)

@@ -28,6 +28,10 @@ from datetime import datetime, timedelta, timezone
 import difflib
 import fcntl
 import functools
+try:
+    import grp
+except ImportError:
+    grp = None  # Windows has no grp module
 import hashlib
 import inspect
 import json
@@ -35,6 +39,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import sys
 import time
 from typing import Any, Callable, Iterator, Mapping, Sequence
@@ -788,6 +793,32 @@ def _mark_care_queue_done(
     urllib.request.urlopen(req, timeout=12).read()
 
 
+def _ensure_sompong_dir(path: Path, mode: int = 0o750) -> None:
+    """Keep Care state/media directories group-readable by `sompong` (Gate 2b fd-safe; never 0o700)."""
+    gid = None
+    if grp is not None:
+        try:
+            gid = int(grp.getgrnam("sompong").gr_gid)
+        except (KeyError, OSError):
+            gid = None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        dfd = os.open(str(path), flags)
+    except OSError:
+        return
+    try:
+        if not stat.S_ISDIR(os.fstat(dfd).st_mode):
+            return
+        if gid is not None and hasattr(os, "geteuid") and os.geteuid() == 0 and hasattr(os, "fchown"):
+            os.fchown(dfd, -1, gid)
+        if hasattr(os, "fchmod"):
+            os.fchmod(dfd, mode)
+    except OSError:
+        pass
+    finally:
+        os.close(dfd)
+
+
 def _stage_customer_media(
     rows: list[dict[str, Any]],
     *,
@@ -799,9 +830,9 @@ def _stage_customer_media(
 ) -> tuple[Path, list[str]]:
     cid_hash = hashlib.sha256(f"{account_slug}:{customer_id}".encode("utf-8")).hexdigest()[:12]
     mdir = staged_root / round_slug / cid_hash
-    mdir.mkdir(parents=True, exist_ok=True)
-    os.chmod(mdir.parent, 0o700)
-    os.chmod(mdir, 0o700)
+    mdir.mkdir(parents=True, exist_ok=True, mode=0o750)
+    _ensure_sompong_dir(mdir.parent, 0o750)
+    _ensure_sompong_dir(mdir, 0o750)
 
     sb_url, sb_key = care_inbox._load_claudeflow_supabase_creds(env_path)
     line_tok = (
@@ -2026,7 +2057,9 @@ def run_hourly_batch(
             ).fetchall()
             if crows[0].get("oa_thread_key"):
                 mdir = staged_root / round_slug / hashlib.sha256(cid.encode()).hexdigest()[:12]
-                mdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                mdir.mkdir(parents=True, exist_ok=True, mode=0o750)
+                _ensure_sompong_dir(mdir.parent, 0o750)
+                _ensure_sompong_dir(mdir, 0o750)
                 mfiles: list[str] = []
             else:
                 mdir, mfiles = _stage_customer_media(

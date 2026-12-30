@@ -426,7 +426,7 @@ ADMIN_ASKED_EXNESS_PREF_RE = re.compile(
 )
 
 SHORT_YES_RE = re.compile(
-    r"^(?:มี|มีครับ|มีค่ะ|มีอยู่แล้ว|มีอยู่แล้วครับ|ใช่|ใช่ครับ|เคย|เคยครับ|เทรดอยู่ครับ|ใช้อยู่ครับ)(?:\s*ครับ|\s*ค่ะ)?$",
+    r"^(?:มี|มีครับ|มีค่ะ|มีอยู่แล้ว|มีอยู่แล้วครับ|ใช่|ใช่ครับ|ใช่คับ|ใช่ค้าบ|ใช่ค่ะ|ใช้|ใช้ครับ|ใช้คับ|ใช้ค้าบ|ใช้ค่ะ|เคย|เคยครับ|เทรดอยู่ครับ|ใช้อยู่ครับ)(?:\s*ครับ|\s*คับ|\s*ค้าบ|\s*ค่ะ)?$",
     re.IGNORECASE,
 )
 SHORT_NO_RE = re.compile(
@@ -613,7 +613,8 @@ PARTNER_WALLET_NUMBER_QUESTION_RE = re.compile(
 DIRECT_PARTNER_ID_OR_LINK_REQUEST_RE = re.compile(
     rf"(?:(?:ขอ|ส่ง|เอา)?\s*(?:เลข|เลก|รหัส|ลิงก์|ลิ้งค์|ลิ้ง|ไอดี|id)\s*{_PARTNER_WORD_PAT}|"
     r"(?:ขอ|ส่ง)\s*(?:เลข|เลก|รหัส)\s*(?:พาส|พาท|พาร์ท|ทีครับ|ทีค่ะ|ด้วยครับ|หน่อยครับ)|"
-    r"(?:เลข|เลก|รหัส)(?:พาส|พาท|พาร์ท)(?:เนอ(?:ร์?)?|เมอ(?:ร์?)?|เน๊อะ|เนอะ)?)",
+    r"(?:เลข|เลก|รหัส)(?:พาส|พาท|พาร์ท)(?:เนอ(?:ร์?)?|เมอ(?:ร์?)?|เน๊อะ|เนอะ)?|"
+    r"link\s*partner|partner\s*link)",
     re.IGNORECASE,
 )
 CHECK_EXISTING_PARTNER_HOWTO_RE = re.compile(
@@ -625,6 +626,10 @@ ADMIN_ASKED_EXNESS_WALLET_CONFIRM_RE = re.compile(
     r"หมายถึงโบรกเกอร์\s*Exness\s*ใช่ไหมครับ.*เลขกระเป๋า",
     re.IGNORECASE,
 )
+ADMIN_ASKED_TURN1_PARTNER_CONFIRM_RE = re.compile(
+    r"(?:สนใจย้าย(?:พาร์ทเนอร์|\s*partner).*?(?:รีเบต|rebate)|สนใจขอรับเงินคืนรีเบต\s*(?:Exness|XM))",
+    re.IGNORECASE | re.DOTALL,
+)
 ADMIN_SHARED_VIDEO_CONFIRM_AND_BROKER_RE = re.compile(
     r"ตามคลิป(?:นี้)?ใช่(?:ไหม|มั้ย)ครับ.*(?:โบรกไหน|โบรคไหน)",
     re.IGNORECASE | re.DOTALL,
@@ -634,7 +639,7 @@ ADMIN_TURN1_BROKER_CHOICE_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 WALLET_CONFIRM_YES_RE = re.compile(
-    r"(?:^ใช่|^ถูกต้อง|^แม่น|^ครับ(?:\s|$)|ใช่ครับ|ใช่ค่ะ|ใช่เลย|ถูกต้องครับ|เอาไปกรอก|ย้ายพาร?์?ทเนอ|สมัครพาร?์?ทเนอ)",
+    r"(?:^ใช่|^ถูกต้อง|^แม่น|^ครับ(?:\s|$)|^ใช้(?:\s*(?:ครับ|คับ|ค้าบ|ค่ะ|เลย))?\s*$|ใช่ครับ|ใช่คับ|ใช่ค้าบ|ใช่ค่ะ|ใช่เลย|ใช้ครับ|ใช้คับ|ใช้ค้าบ|ใช้ค่ะ|ถูกต้องครับ|เอาไปกรอก|ย้ายพาร?์?ทเนอ|สมัครพาร?์?ทเนอ)",
     re.IGNORECASE,
 )
 WALLET_CONFIRM_NO_RE = re.compile(
@@ -1164,28 +1169,34 @@ def extract_conversation_facts(turns: Sequence[Turn]) -> ConversationFacts:
             elif SHORT_YES_RE.match(t) or "เคย" in t:
                 facts.has_received_rebate_before = True
 
-        # Smooth follow-up after taught `kb_exness_wallet_confirm` (CEO Q-20261218-1614-6191:
-        # "หมายถึงโบรกเกอร์ Exness ใช่ไหมครับ จะเอาเลขกระเป๋าไปกรอกสมัครพาร์ทเนอร์เพื่อขอรับรีเบตคืนใช่ไหมครับ")
+        # Smooth follow-up after Turn-1 Friend-First confirmation (`#160`) or `kb_exness_wallet_confirm`
+        # (including CEO recovery phrasing "สนใจย้าย partner เพื่อขอ rebate คืนใช่ไหมครับ" + "ใช้ครับ").
         if (
             not is_peer_question
             and prev_admin_text
-            and ADMIN_ASKED_EXNESS_WALLET_CONFIRM_RE.search(prev_admin_text)
+            and (
+                ADMIN_ASKED_EXNESS_WALLET_CONFIRM_RE.search(prev_admin_text)
+                or ADMIN_ASKED_TURN1_PARTNER_CONFIRM_RE.search(prev_admin_text)
+            )
             and not WALLET_CONFIRM_NO_RE.search(t)
             and (
                 SHORT_YES_RE.match(t)
                 or WALLET_CONFIRM_YES_RE.search(t)
                 or EXNESS_RE.search(t)
+                or XM_RE.search(t)
                 or EXNESS_MIGRATE_PREF_RE.search(t)
             )
         ):
-            facts.broker = "exness"
+            confirmed_b = _detect_broker_in_text(t) or _detect_broker_in_text(prev_admin_text) or "exness"
+            facts.broker = confirmed_b
             facts.has_existing_account = True
             facts.has_trading_experience = True
             if facts.has_received_rebate_before is None:
                 facts.has_received_rebate_before = False
             if facts.intent is None:
                 facts.intent = "rebate"
-            facts.exness_route_preference = "migrate"
+            if confirmed_b == "exness":
+                facts.exness_route_preference = "migrate"
 
         # Smooth follow-up after taught `kb_partner_change_impact` ("พาร์ทเนอร์ท่านเก่าได้ให้รีเบตคืนบ้างไหมครับ")
         if (
@@ -1772,6 +1783,16 @@ def _exness_kb_decision(
     )
 
 
+def _build_turn1_friend_first_bubble(broker: str | None) -> str:
+    """Single-bubble Friend-First greeting + intent confirm for Turn 1 / TikTok `requests` (#160)."""
+    b = str(broker or "").strip().lower()
+    if b == "exness":
+        return "สวัสดีครับ สนใจย้ายพาร์ทเนอร์เพื่อขอรับเงินคืนรีเบต Exness ตามคลิปนี้ใช่ไหมครับ"
+    if b == "xm":
+        return "สวัสดีครับ สนใจขอรับเงินคืนรีเบต XM ตามคลิปนี้ใช่ไหมครับ"
+    return "สวัสดีครับ สนใจย้ายพาร์ทเนอร์เพื่อขอรับเงินคืนรีเบตใช่ไหมครับ"
+
+
 def plan_lunar_turn(
     messages: Sequence[Any],
     *,
@@ -1779,6 +1800,7 @@ def plan_lunar_turn(
     mt5_verifier: Callable[[str, str], bool | None] | None = None,
     shared_video_match: Mapping[str, Any] | None = None,
     channel_slug: str = "black_liquidity",
+    folder: str = "",
     author: str | None = None,
     facts_mode: str | None = None,
 ) -> LunarDecision:
@@ -1789,6 +1811,7 @@ def plan_lunar_turn(
         mt5_verifier=mt5_verifier,
         shared_video_match=shared_video_match,
         channel_slug=channel_slug,
+        folder=folder,
     )
     return _apply_outbound_facts_gate(
         dec,
@@ -1806,6 +1829,7 @@ def _plan_lunar_turn_inner(
     mt5_verifier: Callable[[str, str], bool | None] | None = None,
     shared_video_match: Mapping[str, Any] | None = None,
     channel_slug: str = "black_liquidity",
+    folder: str = "",
 ) -> LunarDecision:
     """Deterministic MoonieX LuNar Agent planner (gated by plan_lunar_turn)."""
     ch_defaults = _channel_defaults(channel_slug)
@@ -2198,13 +2222,29 @@ def _plan_lunar_turn_inner(
             facts=facts_summary,
         )
 
-    # Taught KB: 1-Round Direct Partner ID / Link / Wallet Delivery (CEO Q-20261219-1012-be1e superseding Q-20261218-1614-6191)
+    # Taught KB: Direct Partner ID / Link / Wallet Delivery
+    # `#160` Turn-1 & TikTok `requests` 1-Bubble Friend-First Gate: NEVER fire multi-bubble
+    # closing templates on the very first admin turn (`had_admin_turn == False`) or inside
+    # `folder == "requests"` (1-bubble non-mutual hard limit). Send 1 Friend-First confirm first!
+    is_single_bubble_gate = (not had_admin_turn) or (str(folder or "").strip().lower() == "requests")
     if (
         (PARTNER_WALLET_NUMBER_QUESTION_RE.search(peer_text) or DIRECT_PARTNER_ID_OR_LINK_REQUEST_RE.search(peer_text))
         and not MIGRATION_FAILED_RE.search(peer_text)
         and not PARTNER_CHANGE_IMPACT_QUESTION_RE.search(peer_text)
     ):
         req_b = _detect_broker_in_text(peer_text) or facts.broker
+        if is_single_bubble_gate:
+            confirm_b = req_b if req_b in ("xm", "exness") else ("exness" if re.search(r"(?:link\s*partner|partner\s*link|เลขกระเป๋า)", peer_text, re.IGNORECASE) else "")
+            confirm_text = _build_turn1_friend_first_bubble(confirm_b)
+            return LunarDecision(
+                action="reply",
+                stage="turn1_friend_first_confirm",
+                reply_text=confirm_text,
+                bubbles=(confirm_text,),
+                broker=confirm_b,
+                intent=facts.intent or "rebate",
+                facts=facts_summary,
+            )
         if req_b == "xm":
             xm_code = _configured_or_default(v["xm_rebate_code"], ch_defaults["xm_code"])
             reply = (
@@ -2270,10 +2310,12 @@ def _plan_lunar_turn_inner(
         facts_summary["broker"] = "exness"
         facts_summary["has_existing_account"] = True
         facts_summary["exness_route_preference"] = "migrate"
+        reply = _format_exness_migrate_4_bubbles(partner_id)
         return LunarDecision(
             action="reply",
             stage="stage3a_exness_migrate_steps",
-            reply_text=_format_exness_migrate_4_bubbles(partner_id),
+            reply_text=reply,
+            bubbles=tuple(reply.splitlines()),
             broker="exness",
             intent=facts.intent or "rebate",
             facts=facts_summary,
@@ -2663,6 +2705,7 @@ def _plan_lunar_turn_inner(
                 action="reply",
                 stage="stage3a_exness_migrate_steps",
                 reply_text=migrate_4_bubbles,
+                bubbles=tuple(migrate_4_bubbles.splitlines()),
                 broker="exness",
                 intent=facts.intent or "rebate",
                 facts=facts_summary,
@@ -2870,6 +2913,7 @@ def plan_lunar_turn_or_agno(
     agno_url: str | None = None,
     agno_transport: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
     channel_slug: str = "black_liquidity",
+    folder: str = "",
     author: str | None = None,
     facts_mode: str | None = None,
 ) -> LunarDecision:
@@ -2886,6 +2930,7 @@ def plan_lunar_turn_or_agno(
         agno_url=agno_url,
         agno_transport=agno_transport,
         channel_slug=channel_slug,
+        folder=folder,
     )
     gated = _apply_outbound_facts_gate(
         dec,
@@ -2941,6 +2986,7 @@ def _plan_lunar_turn_or_agno_inner(
     agno_url: str | None = None,
     agno_transport: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
     channel_slug: str = "black_liquidity",
+    folder: str = "",
 ) -> LunarDecision:
     """Primary LuNar Agno (`POST /v1/chat/turn`, channel-isolated) planner with seamless fallback
     to deterministic `plan_lunar_turn` when `127.0.0.1:18791` is offline or disabled in offline unit tests."""
@@ -3036,6 +3082,7 @@ def _plan_lunar_turn_or_agno_inner(
             mt5_verifier=mt5_verifier,
             shared_video_match=shared_video_match,
             channel_slug=channel_slug,
+            folder=folder,
         )
 
     facts = extract_conversation_facts(turns)
@@ -3087,6 +3134,8 @@ def _plan_lunar_turn_or_agno_inner(
         "conv_id": customer_id,
         "platform_user_id": (f"@{user_handle.lstrip('@')}" if user_handle else customer_id),
         "latest_inbound": (peer_text or "[SHARED_VIDEO_CARD]")[:280],
+        "folder": str(folder or ""),
+        "had_admin_turn": had_admin_turn,
     }
     if clean_vision:
         meta_payload["vision_summary"] = clean_vision
@@ -3157,6 +3206,29 @@ def _plan_lunar_turn_or_agno_inner(
             if not validate_lunar_bubbles(trimmed):  # the full gate, again
                 bubbles = trimmed
         if bubbles and not validate_lunar_bubbles(bubbles):
+            is_single_bubble_gate = (not had_admin_turn) or (str(folder or "").strip().lower() == "requests")
+            if is_single_bubble_gate and len(bubbles) > 1:
+                confirm_b = (
+                    facts.broker
+                    or str((shared_video_match or {}).get("broker") or "")
+                    or (_detect_broker_in_text(peer_text) or "")
+                    or ("exness" if re.search(r"(?:link\s*partner|partner\s*link|เลขกระเป๋า)", peer_text, re.IGNORECASE) else "")
+                )
+                confirm_text = _build_turn1_friend_first_bubble(confirm_b)
+                return LunarDecision(
+                    action="reply",
+                    stage="turn1_friend_first_confirm",
+                    reply_text=confirm_text,
+                    bubbles=(confirm_text,),
+                    reason=f"turn1_single_bubble_gate:{reason or 'clamped'}",
+                    broker=confirm_b,
+                    intent=facts.intent or "rebate",
+                    mt5_id=facts.mt5_id or "",
+                    facts=facts_summary,
+                    tool_calls=tool_calls,
+                    model_used=model_used,
+                    crm_patch=crm_patch,
+                )
             stage_name = (
                 "stage3_lunar_agno_closing"
                 if any(STANDALONE_COPYABLE_BUBBLE_RE.fullmatch(b.strip()) for b in bubbles)
