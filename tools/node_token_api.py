@@ -163,10 +163,10 @@ def load_tokens(environ) -> dict[str, str]:
     out = {}
     for name in infisical_setup.NODE_SECRET_NAMES:
         value = environ.get(name)
-        if not value or not value.strip():
+        if not value or not value.lstrip("\ufeff").strip():
             raise ValueError(f"{name} is not set (it comes from Infisical {infisical_setup.NODE_PROJECT} "
                              f"prod through `infisical_setup.py run`)")
-        value = value.strip()
+        value = value.lstrip("\ufeff").strip()
         if len(value) > MAX_VALUE_LEN or any(ord(c) < 33 or ord(c) == 127 for c in value):
             raise ValueError(f"{name} does not look like a token (too long, or it holds a space or "
                              f"a control character)")
@@ -440,8 +440,9 @@ def main(argv: list[str] | None = None, environ=None) -> int:
                         f"deploy/node-token/bind-tailnet.sh sets it from `tailscale ip -4`)")
     args = p.parse_args(argv)
     try:
-        if not args.bind:
+        if not args.bind or not args.bind.strip():
             raise ValueError(f"no bind address: pass --bind or set {BIND_ENV} to the hub's tailnet address")
+        args.bind = args.bind.strip()
         check_bind(args.bind)
         tokens = load_tokens(env)
         db_url = (env.get(ORG_NODE_TOKEN_DB_ENV) or "").strip()

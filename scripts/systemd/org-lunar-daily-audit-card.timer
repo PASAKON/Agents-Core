@@ -1,0 +1,10 @@
+[Unit]
+Description=Run LuNar daily random chat audit card at 08:35 Asia/Bangkok (01:35 UTC)
+
+[Timer]
+OnCalendar=*-*-* 01:35:00 UTC
+Persistent=true
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

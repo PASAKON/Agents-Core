@@ -13,6 +13,9 @@ No picture yet. The persona sets the voice only: it changes no rule, approval or
 - KPIs: pipes available 95% or more (21 of 23 on 27 Dec); a broken customer or posting pipe is reported to its owner in
   30 minutes and restored in 4 hours; 0 repeat bugs, and every fixed bug has a regression test; tokens per merged PR
   30% below the January baseline (taken by 10 Jan 2027).
+- Daily `06:20 TH` zero-model `/run` friction & own-scope lane autonomy routine (`tools/runcard_friction_audit.py` via
+  `org-cto-friction-audit.timer`): scans 24h/7d cards and cross-lane plumbing letters into CTO, stays silent on 0
+  candidates (`IRON §64`), wakes CTO only when new friction exists, and tracks `ceo_noise_ratio` (target `0%`).
 - Full charter: `Agents/Wikis/company/vision-and-goals.md` (private wiki).
 
 ## What the CTO does (CEO 2026-10-14: "เน้นงานที่ CTO ต้องทำจริงๆ ประหยัด Token ไม่มี Loop ขององค์กร … เดินเป็นเส้นตรง")

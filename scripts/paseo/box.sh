@@ -65,7 +65,8 @@ fi
 # the box cannot open at all, having no capability.
 secrets() {
   find "$1" \( -path "$HQ/Archive" -o -name node_modules -o -name .venv -o -name objects -path '*/.git/*' \
-    -o -type d ! -readable ! -executable \) -prune -o \
+    -o -type d ! -readable ! -executable \
+    -o -type d ! -user "$(id -u)" ! -perm -0001 \) -prune -o \
     -type f \( -iname '.env' -o -iname '.env.*' -o -iname '*.env' -o -iname '*.key' -o -iname '*.pem' -o -iname '*.p12' \
     -o -iname '.git-credentials' -o -iname '.netrc' -o -iname 'rclone.conf' -o -iname 'credentials*.json' \
     -o -iname '.credentials.json' -o -iname 'auth.json' -o -iname '*oauth-token' -o -iname 'org-coo.json' \) \
@@ -107,9 +108,40 @@ if ! { [ -f "$cache/list" ] && [ "$(cat "$cache/began" 2>/dev/null || echo 0)" -
   rm -rf "$lists"
   trap - EXIT
 fi
+# Skip any path whose ancestor directory belongs to another UID without world-execute (o+x):
+# bwrap --unshare-all maps foreign UIDs to overflowuid and cannot traverse such ancestors.
 while IFS= read -r -d '' f; do
-  [ -e "$f" ] && args+=(--ro-bind /dev/null "$f")
-done < "$cache/list"
+  args+=(--ro-bind /dev/null "$f")
+done < <(python3 -c '
+import os, sys
+uid = os.getuid()
+out = []
+for raw in sys.stdin.buffer.read().split(b"\0"):
+    if not raw:
+        continue
+    path = os.fsdecode(raw)
+    if not os.path.exists(path):
+        continue
+    skip = False
+    cur = os.path.dirname(path)
+    while True:
+        try:
+            st = os.stat(cur)
+        except OSError:
+            skip = True
+            break
+        if st.st_uid != uid and (st.st_mode & 0o001) == 0:
+            skip = True
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    if not skip:
+        out.append(raw)
+if out:
+    sys.stdout.buffer.write(b"\0".join(out) + b"\0")
+' < "$cache/list")
 exec 9>&-
 
 # What people sent to SomPong and what it remembers of them (FAMILY in tools/agy_permit.py).

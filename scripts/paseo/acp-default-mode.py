@@ -85,14 +85,19 @@ def with_pointer(line: bytes, pointer: str) -> bytes:
 
 
 def _init_cache(cmd, line: bytes):
-    """(path of the kept answer, request id) for an `initialize` request, else None."""
+    """(path of the kept answer, request id) for an `initialize` request, else None.
+
+    Keyed by `[exe, [st_size, st_mtime_ns], args]` (ignoring client `params`) so minor
+    differences between a snapshot probe and a live chat share one mode-0600 cache file
+    and answer `initialize` in <5ms.
+    """
     try:
         msg = json.loads(line)
         if not isinstance(msg, dict) or msg.get("method") != "initialize" or "id" not in msg:
             return None
         exe = os.path.realpath(cmd[0]) if os.sep in cmd[0] else cmd[0]
         st = os.stat(exe) if os.path.exists(exe) else None
-        key = json.dumps([exe, st and [st.st_size, st.st_mtime_ns], list(cmd[1:]), msg.get("params")],
+        key = json.dumps([exe, st and [st.st_size, st.st_mtime_ns], list(cmd[1:])],
                          sort_keys=True, default=str)
     except (ValueError, TypeError, OSError):
         return None

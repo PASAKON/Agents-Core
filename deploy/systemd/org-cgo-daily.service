@@ -1,5 +1,7 @@
 # Daily zero-model CGO viral-loop data pull + digest (00:05 Asia/Bangkok).
-# Secrets load at spawn time via with-org-db-env.sh (infisical run Agents-Core prod).
+# Secrets load at spawn time via with-org-db-env.sh (infisical run Agents-Core prod);
+# YOUTUBE_API_KEY also falls back via tools/infisical_setup.py inside competitor_fetch.py
+# if ORG_DB_URL was already populated from org-db.env before exec.
 [Unit]
 Description=CGO Daily Zero-Model Viral-Loop Pull and Digest (00:05 TH)
 After=network-online.target

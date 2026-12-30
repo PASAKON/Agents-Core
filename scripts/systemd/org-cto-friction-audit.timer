@@ -1,0 +1,10 @@
+[Unit]
+Description=Run CTO zero-model /run friction audit daily at 06:20 Asia/Bangkok (23:20 UTC)
+
+[Timer]
+OnCalendar=*-*-* 23:20:00 UTC
+Persistent=true
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
