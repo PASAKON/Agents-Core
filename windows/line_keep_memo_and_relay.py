@@ -49,8 +49,8 @@ MSG_INPUT_CLASS = "AutoSuggestTextArea"
 
 MIN_CHAT_ROW_HEIGHT_PX = 50
 MIN_SEARCH_DIFF_PX = 6.0
-MIN_COMPOSER_DIFF_PX = 4.0
-MIN_CHAT_DIFF_PX = 4.0
+MIN_COMPOSER_DIFF_PX = 10.0
+MIN_CHAT_DIFF_PX = 20.0
 MAX_IMAGE_DIM_PX = 2048
 
 DEFAULT_TESSERACT_EXE = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
@@ -278,13 +278,37 @@ def discover_line_exe(candidates: list[Path] | None = None) -> Path | None:
     return None
 
 
+def _run_header_ocr_crop(
+    im: Any,
+    box: tuple[int, int, int, int],
+    tmp_crop: Path,
+    *,
+    tesseract_exe: str,
+    runner: Any,
+    image_cls: Any,
+) -> str:
+    crop = im.crop(box).convert("L")
+    up = crop.resize((crop.width * 2, crop.height * 2), image_cls.LANCZOS)
+    up.save(tmp_crop, "PNG")
+    cp = runner(
+        [tesseract_exe, str(tmp_crop), "stdout", "-l", "eng+tha", "--psm", "7"],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    if getattr(cp, "returncode", 1) != 0:
+        return ""
+    return " ".join(str(getattr(cp, "stdout", "") or "").split()).strip()
+
+
 def ocr_header_from_window_image(
     img_path: Path,
     *,
     tesseract_exe: str = DEFAULT_TESSERACT_EXE,
     run_fn: Any = None,
 ) -> str:
-    """OCR the Qt6 chat header crop (375, 8, min(w, 1050), 60) upscaled 2x."""
+    """OCR the Qt6 chat header crop upscaled 2x, with an icon-trimmed fallback pass."""
     if not img_path.is_file():
         return ""
     if run_fn is None and not Path(tesseract_exe).is_file():
@@ -293,22 +317,28 @@ def ocr_header_from_window_image(
 
     tmp_crop = img_path.with_name(f".{img_path.stem}-hdr-ocr.png")
     try:
-        with Image.open(img_path) as im:
-            crop_box = line_ui_crops(im.width, im.height)["header"]
-            crop = im.crop(crop_box).convert("L")
-            up = crop.resize((crop.width * 2, crop.height * 2), Image.LANCZOS)
-            up.save(tmp_crop, "PNG")
         runner = run_fn or subprocess.run
-        cp = runner(
-            [tesseract_exe, str(tmp_crop), "stdout", "-l", "eng+tha", "--psm", "7"],
-            capture_output=True,
-            text=True,
-            timeout=20,
-            check=False,
-        )
-        if getattr(cp, "returncode", 1) != 0:
-            return ""
-        return " ".join(str(getattr(cp, "stdout", "") or "").split()).strip()
+        with Image.open(img_path) as im:
+            primary_box = line_ui_crops(im.width, im.height)["header"]
+            text = _run_header_ocr_crop(
+                im,
+                primary_box,
+                tmp_crop,
+                tesseract_exe=tesseract_exe,
+                runner=runner,
+                image_cls=Image,
+            )
+            if not text or not any(ch.isalnum() for ch in text):
+                fallback_box = _clamp_crop((398, 12, min(im.width, 900), 52), im.width, im.height)
+                text = _run_header_ocr_crop(
+                    im,
+                    fallback_box,
+                    tmp_crop,
+                    tesseract_exe=tesseract_exe,
+                    runner=runner,
+                    image_cls=Image,
+                )
+            return text
     except Exception:  # noqa: BLE001
         return ""
     finally:
@@ -318,17 +348,31 @@ def ocr_header_from_window_image(
             pass
 
 
-def pixel_diff_score(img_a: Any, img_b: Any) -> float:
-    """Mean absolute grayscale difference (0..255) between two PIL images of equal size."""
-    from PIL import ImageChops, ImageStat
-
-    a = img_a.convert("L")
-    b = img_b.convert("L")
+def pixel_diff_score(
+    img_a: Any,
+    img_b: Any,
+    *,
+    step: int = 3,
+    channel_tolerance: int = 8,
+) -> float:
+    """Count sampled RGB pixels whose max channel delta exceeds channel_tolerance."""
+    a = img_a.convert("RGB")
+    b = img_b.convert("RGB")
     if a.size != b.size:
         b = b.resize(a.size)
-    diff = ImageChops.difference(a, b)
-    stat = ImageStat.Stat(diff)
-    return float(stat.mean[0]) if stat.mean else 0.0
+    stride = max(1, int(step))
+    tol = max(0, int(channel_tolerance))
+    w, h = a.size
+    pa = a.load()
+    pb = b.load()
+    changed = 0
+    for y in range(0, h, stride):
+        for x in range(0, w, stride):
+            ra, ga, ba = pa[x, y][:3]
+            rb, gb, bb = pb[x, y][:3]
+            if abs(ra - rb) > tol or abs(ga - gb) > tol or abs(ba - bb) > tol:
+                changed += 1
+    return float(changed)
 
 
 def _capture_bbox(bbox: tuple[int, int, int, int] | None, out_path: Path | None = None) -> Any:
@@ -444,6 +488,31 @@ def _find_descendant_by_class(
         except Exception:
             continue
     return None
+
+
+def _iter_bounded_children(ctrl: Any, max_siblings: int = 10) -> list[Any]:
+    """Walk at most max_siblings children without forcing Qt6 to enumerate a long list."""
+    limit = max(0, int(max_siblings))
+    if ctrl is None or limit == 0:
+        return []
+    out: list[Any] = []
+    first_fn = getattr(ctrl, "GetFirstChildControl", None)
+    if callable(first_fn):
+        try:
+            node = first_fn()
+            while node is not None and len(out) < limit:
+                out.append(node)
+                next_fn = getattr(node, "GetNextSiblingControl", None)
+                if not callable(next_fn):
+                    break
+                node = next_fn()
+            return out
+        except Exception:
+            pass
+    try:
+        return list(ctrl.GetChildren())[:limit]
+    except Exception:
+        return []
 
 
 def _activate_window(win: Any) -> None:
@@ -577,6 +646,8 @@ def run_peek(job: dict[str, Any]) -> int:
 
     main_win = _is_main_logged_in_window(auto)
     if main_win is not None:
+        _activate_window(main_win)
+        time.sleep(0.25)
         bbox = _win_rect_tuple(main_win)
         shot_peek = shot_dir / "shot-peek.png"
         _capture_bbox(bbox, shot_peek)
@@ -819,7 +890,6 @@ def run_keep_memo_drytest(job: dict[str, Any]) -> int:
             auto.Click(*coords["all_subtab"])
             time.sleep(0.25)
 
-            before_search = _capture_bbox(win_bbox).crop(crops["search"])
             if search is not None and _win_rect_tuple(search) is not None:
                 _click_center(auto, search.BoundingRectangle)
             else:
@@ -827,10 +897,12 @@ def run_keep_memo_drytest(job: dict[str, Any]) -> int:
             time.sleep(0.2)
             auto.SendKeys("{Ctrl}a")
             auto.SendKeys("{Delete}")
+            time.sleep(0.20)
+            before_search = _capture_bbox(win_bbox).crop(crops["search"])
             auto.SetClipboardText("Keep Memo")
             time.sleep(0.25)
             auto.SendKeys("{Ctrl}v")
-            time.sleep(1.2)
+            time.sleep(1.3)
 
             after_search = _capture_bbox(win_bbox).crop(crops["search"])
             search_diff = pixel_diff_score(before_search, after_search)
@@ -842,7 +914,7 @@ def run_keep_memo_drytest(job: dict[str, Any]) -> int:
             chat_rows = []
             if chat_list is not None:
                 try:
-                    for ch in chat_list.GetChildren():
+                    for ch in _iter_bounded_children(chat_list, max_siblings=10):
                         if ch.ControlTypeName != "ListItemControl":
                             continue
                         rect = ch.BoundingRectangle
@@ -879,7 +951,6 @@ def run_keep_memo_drytest(job: dict[str, Any]) -> int:
                 image_staged = True
 
             msg_input = _find_descendant_by_class(fresh, MSG_INPUT_CLASS)
-            before_comp = _capture_bbox(win_bbox).crop(crops["composer"])
             if msg_input is not None and _win_rect_tuple(msg_input) is not None:
                 _click_center(auto, msg_input.BoundingRectangle)
             else:
@@ -887,6 +958,8 @@ def run_keep_memo_drytest(job: dict[str, Any]) -> int:
             time.sleep(0.2)
             auto.SendKeys("{Ctrl}a")
             auto.SendKeys("{Delete}")
+            time.sleep(0.15)
+            before_comp = _capture_bbox(win_bbox).crop(crops["composer"])
             canary = f"[UIUX-CHECK-{post_key}]"
             auto.SetClipboardText(canary)
             time.sleep(0.25)

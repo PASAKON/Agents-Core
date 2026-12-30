@@ -442,6 +442,93 @@ def test_windows_helper_pure_guards(tmp_path: Path) -> None:
     assert "-l" in got_cmd and "eng+tha" in got_cmd and "--psm" in got_cmd and "7" in got_cmd
 
 
+def test_pixel_diff_score_counts_sampled_pixels_without_area_dilution() -> None:
+    from PIL import Image, ImageDraw
+
+    assert helper.MIN_SEARCH_DIFF_PX == 6.0
+    assert helper.MIN_COMPOSER_DIFF_PX == 10.0
+    assert helper.MIN_CHAT_DIFF_PX == 20.0
+
+    # Identical 1920x1040 frames return 0.0.
+    base_full = Image.new("RGB", (1920, 1040), (245, 245, 245))
+    assert helper.pixel_diff_score(base_full, base_full.copy()) == 0.0
+
+    # Small 14px-tall text inside a large 1545x130 composer crop clears >= 20 sampled pixels.
+    comp_a = Image.new("RGB", (1545, 130), (255, 255, 255))
+    comp_b = comp_a.copy()
+    ImageDraw.Draw(comp_b).text((24, 42), "[UIUX-CHECK-1111222233334444]", fill=(20, 20, 20))
+    comp_diff = helper.pixel_diff_score(comp_a, comp_b)
+    assert comp_diff >= 20.0
+    assert comp_diff >= helper.MIN_COMPOSER_DIFF_PX
+
+    # Small 14px-tall text inside a huge 1545x815 chat crop clears >= 20 sampled pixels.
+    chat_a = Image.new("RGB", (1545, 815), (140, 175, 210))
+    chat_b = chat_a.copy()
+    ImageDraw.Draw(chat_b).text((1200, 740), "[UIUX-CHECK-1111222233334444]", fill=(15, 15, 15))
+    chat_diff = helper.pixel_diff_score(chat_a, chat_b)
+    assert chat_diff >= 20.0
+    assert chat_diff >= helper.MIN_CHAT_DIFF_PX
+
+
+def test_ocr_header_retries_icon_trimmed_crop_and_bounded_children(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from PIL import Image
+
+    win_img = tmp_path / "win_hdr.png"
+    Image.new("RGB", (1920, 1040), (255, 255, 255)).save(win_img, "PNG")
+    calls: list[tuple[int, int]] = []
+
+    def fake_retry(cmd, **_kw):
+        crop_path = Path(cmd[1])
+        with Image.open(crop_path) as crop_im:
+            calls.append(crop_im.size)
+        out = "---" if len(calls) == 1 else "Keep Memo"
+        return SimpleNamespace(returncode=0, stdout=out)
+
+    assert helper.ocr_header_from_window_image(win_img, run_fn=fake_retry) == "Keep Memo"
+    assert len(calls) == 2
+    assert calls[0] == ((1050 - 375) * 2, (60 - 8) * 2)
+    assert calls[1] == ((900 - 398) * 2, (52 - 12) * 2)
+
+    single_calls = 0
+
+    def fake_single(_cmd, **_kw):
+        nonlocal single_calls
+        single_calls += 1
+        return SimpleNamespace(returncode=0, stdout="Keep Memo")
+
+    assert helper.ocr_header_from_window_image(win_img, run_fn=fake_single) == "Keep Memo"
+    assert single_calls == 1
+
+    class SibNode:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.next_node: SibNode | None = None
+
+        def GetNextSiblingControl(self):
+            return self.next_node
+
+    nodes = [SibNode(i) for i in range(25)]
+    for i in range(24):
+        nodes[i].next_node = nodes[i + 1]
+
+    class SibParent:
+        def GetFirstChildControl(self):
+            return nodes[0]
+
+        def GetChildren(self):
+            raise AssertionError("GetChildren must not be called when GetFirstChildControl works")
+
+    got = helper._iter_bounded_children(SibParent(), max_siblings=10)
+    assert [n.idx for n in got] == list(range(10))
+
+    class FallbackParent:
+        def GetChildren(self):
+            return list(range(25))
+
+    assert helper._iter_bounded_children(FallbackParent(), max_siblings=10) == list(range(10))
+
+
 @pytest.mark.parametrize("role", ["coo", "cmo", "cto"])
 @pytest.mark.parametrize(
     "cmd",
