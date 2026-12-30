@@ -7,8 +7,9 @@ Description=Run node-probe.service every 60 seconds (PLAN-auto-dispatch.md secti
 # Files only, not installed. No secrets here.
 
 [Timer]
-OnBootSec=60
-OnUnitActiveSec=60
+OnCalendar=*-*-* *:*:20
+RandomizedDelaySec=3s
+AccuracySec=1s
 
 [Install]
 WantedBy=timers.target

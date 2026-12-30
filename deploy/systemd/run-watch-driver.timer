@@ -2,9 +2,9 @@
 Description=Run Watch tick every minute
 
 [Timer]
-OnBootSec=2min
-OnUnitActiveSec=60s
-AccuracySec=5s
+OnCalendar=*-*-* *:*:35
+RandomizedDelaySec=15s
+AccuracySec=1s
 
 [Install]
 WantedBy=timers.target

@@ -437,8 +437,16 @@ def diff_full(worktree: str, base: str, max_lines: int = 2000) -> str:
 
 
 def remove_worktree(project_key: str, role: str, task_id: str, *, delete_branch: bool = False) -> str:
+    from tools import systemd_health
+
     repo = _repo_path(project_key)
     wt = worktree_path(project_key, role, task_id)
+    lock_reason = systemd_health.is_worktree_locked(wt)
+    if lock_reason is not None:
+        raise GitError(f"refusing to remove locked worktree {wt} ({lock_reason})")
+    units = systemd_health.systemd_unit_mentions_path(wt)
+    if units:
+        raise GitError(f"refusing to remove worktree {wt}: referenced by systemd unit(s) {', '.join(units)}")
     branch = branch_name(role, task_id)
     try:
         _run(["git", "worktree", "remove", "--force", str(wt)], cwd=repo)

@@ -40,8 +40,8 @@ UNIT
 Description=Scan C-level permission dialogs every 60 seconds
 
 [Timer]
-OnBootSec=60s
-OnUnitActiveSec=60s
+OnCalendar=*-*-* *:*:45
+RandomizedDelaySec=10s
 AccuracySec=1s
 Unit=${SERVICE}.service
 

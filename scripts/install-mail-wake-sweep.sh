@@ -50,8 +50,8 @@ UNIT
 Description=Fire deferred envelope-mail wakes every 60 seconds
 
 [Timer]
-OnBootSec=60s
-OnUnitActiveSec=60s
+OnCalendar=*-*-* *:*:52
+RandomizedDelaySec=8s
 AccuracySec=1s
 Unit=${SERVICE}.service
 
