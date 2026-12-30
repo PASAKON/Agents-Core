@@ -862,7 +862,7 @@ def test_initialize_is_answered_at_once_from_the_kept_answer(tmp_path):
 
     first, _, rest = start(0, "a")                     # nothing kept yet: the server answers
     assert first["result"] == {"protocolVersion": 1, "n": "a"} and [m["id"] for m in rest] == [1]
-    assert [p.stat().st_mode & 0o777 for p in (tmp_path / "cache").iterdir()] == [0o600]
+    assert [p.stat().st_mode & 0o777 for p in (tmp_path / "cache").iterdir()] == [0o600, 0o600]
     first, took, rest = start(3, "b")                  # slow server: the kept answer goes at once
     assert first == {"jsonrpc": "2.0", "id": 0, "result": {"protocolVersion": 1, "n": "a"}} and took < 2
     assert [m["id"] for m in rest] == [1]              # its own answer to id 0 is not passed on

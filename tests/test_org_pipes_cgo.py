@@ -62,6 +62,8 @@ def test_agy_permit_refuses_unsafe_cgo_pipe_forms(role: str, cmd: str) -> None:
 
 
 def test_youtube_api_key_falls_back_to_infisical(monkeypatch) -> None:
+    import tools
+
     monkeypatch.delenv("YOUTUBE_API_KEY", raising=False)
     seen: list[tuple[str, str, str, str]] = []
 
@@ -74,11 +76,14 @@ def test_youtube_api_key_falls_back_to_infisical(monkeypatch) -> None:
         ),
     )
     monkeypatch.setitem(sys.modules, "tools.infisical_setup", fake_inf)
+    monkeypatch.setattr(tools, "infisical_setup", fake_inf, raising=False)
     assert competitor_fetch._resolve_youtube_api_key() == "yt-fake-key-123"
     assert seen == [("proj-1", "prod", "YOUTUBE_API_KEY", "/")]
 
 
 def test_youtube_api_key_fallback_fails_closed_to_empty(monkeypatch) -> None:
+    import tools
+
     monkeypatch.delenv("YOUTUBE_API_KEY", raising=False)
 
     def _boom():
@@ -86,4 +91,5 @@ def test_youtube_api_key_fallback_fails_closed_to_empty(monkeypatch) -> None:
 
     fake_inf = types.SimpleNamespace(Org=lambda h: None, self_host=_boom)
     monkeypatch.setitem(sys.modules, "tools.infisical_setup", fake_inf)
+    monkeypatch.setattr(tools, "infisical_setup", fake_inf, raising=False)
     assert competitor_fetch._resolve_youtube_api_key() == ""
