@@ -51,13 +51,26 @@ _REDACT_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Card patterns that indicate own-lane ACL/permission/browser-relaunch plumbing.
+# Card patterns (command/script cards only) for non-ACL own-lane plumbing.
+_ACL_CMD_RE = re.compile(r"^\s*(?:sudo\s+)?(?:setfacl|chmod|chown|chgrp)\b", re.IGNORECASE | re.MULTILINE)
+_ACL_WHY_RE = re.compile(r"permission\s+denied|\beacces\b|ไม่มีสิทธิ์อ่าน|เปิดสิทธิ์อ่าน", re.IGNORECASE)
+_CTO_DEPLOY_ROLLOUT_RE = re.compile(r"\bgh\s+pr\s+merge\b|\bsha256sum\s+-c\b", re.IGNORECASE)
+
 _CARD_PLUMBING_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("acl_perms", re.compile(r"\b(?:setfacl|chmod|chown|chgrp)\b|\b(?:0700|0600|0640|0750)\b|permission\s+denied|read-?only|sompong.*(?:read|acl|perm)", re.IGNORECASE)),
-    ("browser_relaunch", re.compile(r"relay-home|\b9282\b|\b9292\b|relaunch.*browser|browser.*(?:home|stopped|down)", re.IGNORECASE)),
+    ("browser_relaunch", re.compile(r"relay-home|\b9281\b|\b9282\b|\b9292\b|relaunch.*browser|browser.*(?:home|stopped|down)", re.IGNORECASE)),
     ("g2_queue", re.compile(r"\bg2_queue\b", re.IGNORECASE)),
-    ("lead_magnet", re.compile(r"lead[_ -]?magnet|ebook\s+keyword|ชีททอง", re.IGNORECASE)),
+    ("lead_magnet", re.compile(r"\blead[_ -]?magnet(?:_bind)?\b|ebook\s+keyword|ชีททอง", re.IGNORECASE)),
     ("owner_lane", re.compile(r"\bowner_lane\b|awaiting_api_key", re.IGNORECASE)),
+)
+
+_LETTER_COLS: tuple[str, ...] = (
+    "id",
+    "from_role",
+    "from_session",
+    "to_role",
+    "to_session",
+    "body",
+    "created_at",
 )
 
 # Mailbox patterns for cross-lane routine plumbing handoffs into CTO.
@@ -140,6 +153,27 @@ def _match_categories(text: str, patterns: Sequence[tuple[str, re.Pattern[str]]]
     return [cat for cat, rx in patterns if rx.search(text)]
 
 
+def _is_command_card(card: Mapping[str, Any], tmpl: str) -> bool:
+    return str(card.get("source_table") or "").strip().lower() == "run_asks" or tmpl.startswith("run_ask:")
+
+
+def _match_card_categories(command: str, why: str) -> list[str]:
+    cats: list[str] = []
+    if _ACL_CMD_RE.search(command) or _ACL_WHY_RE.search(why):
+        cats.append("acl_perms")
+    cats.extend(_match_categories(f"{command} {why}", _CARD_PLUMBING_PATTERNS))
+    return cats
+
+
+def _unpack_letter_row(row: Any) -> dict[str, Any]:
+    if isinstance(row, Mapping):
+        return dict(row)
+    try:
+        return {col: row[col] for col in _LETTER_COLS}
+    except (TypeError, KeyError, IndexError):
+        return dict(zip(_LETTER_COLS, tuple(row)))
+
+
 def _open_sqlite_ro(db_path: Path) -> sqlite3.Connection:
     uri = f"file:{quote(str(db_path.resolve()))}?mode=ro"
     conn = sqlite3.connect(uri, uri=True, timeout=5.0)
@@ -220,23 +254,18 @@ def load_hub_letters(*, since_iso: str) -> tuple[list[dict[str, Any]], list[dict
     rows: list[dict[str, Any]] = []
     try:
         with hub_db.get_conn(readonly=True) as conn:
-            ph = "%s" if type(conn).__module__.startswith("psycopg") else "?"
-            placeholders = ",".join(ph for _ in NON_CTO_LANES)
+            placeholders = ",".join("?" for _ in NON_CTO_LANES)
+            cols_sql = ", ".join(_LETTER_COLS)
             cur = conn.execute(
-                "SELECT id, from_role, from_session, to_role, to_session, body, created_at "
+                f"SELECT {cols_sql} "
                 "FROM letters "
                 f"WHERE to_role = 'cto' AND from_role IN ({placeholders}) "
-                f"AND created_at >= {ph} "
+                "AND created_at >= ? "
                 "ORDER BY created_at DESC",
                 (*NON_CTO_LANES, since_iso),
             )
-            fetched = cur.fetchall()
-            for r in fetched:
-                if isinstance(r, Mapping):
-                    rows.append(dict(r))
-                else:
-                    cols = [d[0] for d in (cur.description or ())]
-                    rows.append(dict(zip(cols, r)))
+            for r in cur.fetchall():
+                rows.append(_unpack_letter_row(r))
     except Exception as exc:  # noqa: BLE001 -- hub down must surface in missing_sources
         return [], [{"source": "hub_letters", "reason": f"query_failed:{type(exc).__name__}"}]
     return rows, []
@@ -296,14 +325,15 @@ def run_audit(
 
         role = str(card.get("requester_role") or "unknown").strip().lower() or "unknown"
         tmpl = str(card.get("template") or "unknown").strip().lower() or "unknown"
-        why_norm = _normalize_why(card.get("why") or card.get("question") or "")
-        cmd_pref = _command_prefix(card.get("command") or "")
-        haystack = " ".join((
-            str(card.get("command") or ""),
-            str(card.get("why") or ""),
-            str(card.get("question") or ""),
-        ))
-        cats = _match_categories(haystack, _CARD_PLUMBING_PATTERNS)
+        cmd_text = str(card.get("command") or "")
+        why_text = str(card.get("why") or card.get("question") or "")
+        why_norm = _normalize_why(why_text)
+        cmd_pref = _command_prefix(cmd_text)
+        is_cmd = _is_command_card(card, tmpl)
+        is_cto_deploy = is_cmd and role == "cto" and bool(
+            _CTO_DEPLOY_ROLLOUT_RE.search(f"{cmd_text}\n{why_text}")
+        )
+        cats = _match_card_categories(cmd_text, why_text) if (is_cmd and not is_cto_deploy) else []
         is_plumbing = bool(cats)
         if is_plumbing:
             routine_cards_7d += 1
@@ -316,6 +346,7 @@ def run_audit(
             grp = {
                 "requester_role": role,
                 "template": tmpl,
+                "is_command_card": is_cmd,
                 "why_reason": why_norm,
                 "command_prefix": cmd_pref,
                 "categories": set(),
@@ -324,6 +355,7 @@ def run_audit(
                 "sample_ids": [],
             }
             card_groups[key] = grp
+        grp["is_command_card"] = grp["is_command_card"] or is_cmd
         grp["count_7d"] += 1
         if in_24h:
             grp["count_24h"] += 1
@@ -335,7 +367,7 @@ def run_audit(
     candidates: list[dict[str, Any]] = []
     for key, grp in sorted(card_groups.items()):
         cats_sorted = sorted(grp["categories"])
-        flagged_repeat = grp["count_7d"] >= 2
+        flagged_repeat = grp["is_command_card"] and grp["count_7d"] >= 2
         flagged_plumbing = bool(cats_sorted) and grp["count_7d"] >= 1
         if not (flagged_repeat or flagged_plumbing):
             continue
@@ -489,25 +521,34 @@ def maybe_wake_on_findings(
     if not candidates:
         return {"woken": False, "action": "silent_no_findings"}
 
+    active_24h = [c for c in candidates if int(c.get("count_24h") or 0) >= 1]
+    if not active_24h:
+        return {"woken": False, "action": "silent_no_24h_findings"}
+
     ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    fp = str(report.get("fingerprint") or _candidate_fingerprint(candidates))
+    fp = _candidate_fingerprint(active_24h)
     last = _read_json(dedupe_path) or {}
     last_fp = str(last.get("fingerprint") or "")
     last_ts = _parse_ts(last.get("woke_at"))
     if last_fp == fp and last_ts is not None and (ref_now - last_ts).total_seconds() < DEDUPE_WINDOW_S:
         return {"woken": False, "action": "skipped_dedupe", "fingerprint": fp}
 
+    older_7d = [c for c in candidates if int(c.get("count_24h") or 0) < 1]
+    ordered = active_24h + older_7d
+
     subject = (
-        f"Friction audit: {len(candidates)} candidate(s) "
-        f"(noise {report.get('ceo_noise_ratio', 0.0):.0%}, "
-        f"handoffs {report.get('cross_lane_plumbing_handoffs', 0)})"
+        f"Friction audit: {len(active_24h)} active 24h ({len(candidates)} in 7d) "
+        f"(noise {report.get('ceo_noise_ratio_24h', report.get('ceo_noise_ratio', 0.0)):.0%}, "
+        f"handoffs {report.get('cross_lane_plumbing_handoffs_24h', 0)})"
     )
     lines = [
-        f"Zero-model /run friction audit ({report.get('generated_at')}) found {len(candidates)} candidate(s):",
+        f"Zero-model /run friction audit ({report.get('generated_at')}) found "
+        f"{len(active_24h)} active 24h candidate(s) ({len(candidates)} total in 7d):",
+        f"- CEO noise ratio (24h): {report.get('routine_plumbing_cards_24h', 0)}/{max(1, int(report.get('total_cards_24h', 0)))} ({report.get('ceo_noise_ratio_24h', 0.0):.2%})",
         f"- CEO noise ratio (7d): {report.get('routine_plumbing_cards_7d', 0)}/{max(1, int(report.get('total_cards_7d', 0)))} ({report.get('ceo_noise_ratio', 0.0):.2%})",
-        f"- Cross-lane plumbing handoffs (7d): {report.get('cross_lane_plumbing_handoffs', 0)}",
+        f"- Cross-lane plumbing handoffs: {report.get('cross_lane_plumbing_handoffs_24h', 0)} (24h) / {report.get('cross_lane_plumbing_handoffs', 0)} (7d)",
     ]
-    for c in candidates[:10]:
+    for c in ordered[:10]:
         if c.get("kind") == "run_card_friction":
             lines.append(
                 f"  * card {c.get('requester_role')} {c.get('template')} "
@@ -519,8 +560,8 @@ def maybe_wake_on_findings(
                 f"  * letter {c.get('from_role')}->cto {c.get('category')} "
                 f"x{c.get('count_7d')} (24h={c.get('count_24h')})"
             )
-    if len(candidates) > 10:
-        lines.append(f"  * ... and {len(candidates) - 10} more in state/cto/friction-audit-latest.json")
+    if len(ordered) > 10:
+        lines.append(f"  * ... and {len(ordered) - 10} more in state/cto/friction-audit-latest.json")
     body = "\n".join(lines)
 
     ok = bool(sender_fn(subject, body)) if sender_fn is not None else _default_wake_cto(subject, body)
@@ -528,7 +569,12 @@ def maybe_wake_on_findings(
         return {"woken": False, "action": "cto_unavailable", "fingerprint": fp}
     _write_json_atomic(
         dedupe_path,
-        {"fingerprint": fp, "woke_at": _iso_utc(ref_now), "candidates_count": len(candidates)},
+        {
+            "fingerprint": fp,
+            "woke_at": _iso_utc(ref_now),
+            "active_24h_count": len(active_24h),
+            "candidates_count": len(candidates),
+        },
     )
     return {"woken": True, "action": "woke_cto", "fingerprint": fp}
 
