@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="2500" height="843" viewBox="0 0 2500 843" font-family="Noto Sans Thai, Thonburi, Leelawadee UI, sans-serif">
+  <rect width="2500" height="843" fill="#0f172a"/>
+  <rect x="36" y="36" width="2428" height="771" rx="44" fill="#111a2e" stroke="#334155" stroke-width="6"/>
+  <rect x="110" y="95" width="560" height="80" rx="40" fill="#1d4ed8"/>
+  <text x="390" y="148" font-size="42" font-weight="bold" fill="#ffffff" text-anchor="middle">DEMO · ข้อมูลจำลอง</text>
+  <text x="110" y="325" font-size="108" font-weight="bold" fill="#f8fafc">เปิดแดชบอร์ด MoonieX EA</text>
+  <text x="110" y="438" font-size="52" fill="#cbd5e1">ข้อมูลจำลองเท่านั้น · ไม่มีคำสั่งเทรดจริง · ไม่ขอรหัสผ่าน MT5</text>
+  <rect x="110" y="540" width="2280" height="185" rx="36" fill="#15803d"/>
+  <text x="1250" y="655" font-size="62" font-weight="bold" fill="#ffffff" text-anchor="middle">แตะเพื่อเปิดเดโม HTTPS</text>
+</svg>
