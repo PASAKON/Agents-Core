@@ -16,6 +16,7 @@ import hashlib
 import json
 import re
 import shlex
+import sqlite3
 import subprocess
 import sys
 import unicodedata
@@ -146,6 +147,151 @@ def send_oa(page: Any, name: str, after: str, texts: list[str], *, check: bool, 
     return f"SENT {len(texts)} of {len(texts)}"
 
 
+def _norm_display_name(value: str) -> str:
+    return " ".join(str(value or "").split()).strip().casefold()
+
+
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    return {str(r[1]) for r in rows}
+
+
+def _resolve_pending_oa_escalations(db_path: Path, display_name: str) -> int:
+    """Best-effort resolve pending `care_escalations` rows for `display_name` after an OA reply is SENT.
+
+    Inspects `PRAGMA table_info` defensively so both production (`state`, `customer_id` linked via
+    `care_queue`/`care_followups`/`care_outbox`/`care_messages`) and direct-name schemas work.
+    Never raises and never alters `"SENT N of N"`.
+    """
+    norm_name = _norm_display_name(display_name)
+    if not norm_name or not db_path:
+        return 0
+    target_db = Path(db_path)
+    if not target_db.is_file():
+        return 0
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(str(target_db), timeout=10.0)
+        esc_cols = _table_columns(conn, "care_escalations")
+        if not esc_cols:
+            return 0
+        if "state" in esc_cols:
+            state_col = "state"
+        elif "status" in esc_cols:
+            state_col = "status"
+        else:
+            return 0
+
+        matched_cids: set[str] = set()
+        if "customer_id" in esc_cols:
+            lookup_specs = (
+                ("care_queue", ("customer_id",), ("display_name",)),
+                ("care_followups", ("customer_id",), ("display_name",)),
+                ("care_outbox", ("recipient_id",), ("recipient_display_name",)),
+                (
+                    "care_messages",
+                    ("customer_id", "recipient_id"),
+                    ("display_name", "customer_name", "recipient_display_name"),
+                ),
+            )
+            for tbl, id_candidates, name_candidates in lookup_specs:
+                cols = _table_columns(conn, tbl)
+                if not cols:
+                    continue
+                id_col = next((c for c in id_candidates if c in cols), None)
+                name_col = next((c for c in name_candidates if c in cols), None)
+                if not id_col or not name_col:
+                    continue
+                for r_id, r_name in conn.execute(f"SELECT {id_col}, {name_col} FROM {tbl}").fetchall():
+                    if _norm_display_name(r_name) == norm_name and str(r_id or "").strip():
+                        matched_cids.add(str(r_id).strip())
+
+        direct_name_cols = [
+            c for c in ("display_name", "customer_name", "recipient_display_name") if c in esc_cols
+        ]
+        if not direct_name_cols and not matched_cids:
+            return 0
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        set_parts = [f"{state_col} = 'resolved'"]
+        set_params: list[Any] = []
+        for ts_col in ("resolved_at", "updated_at"):
+            if ts_col in esc_cols:
+                set_parts.append(f"{ts_col} = ?")
+                set_params.append(now_iso)
+
+        select_cols = ["rowid", *direct_name_cols]
+        if "customer_id" in esc_cols:
+            select_cols.append("customer_id")
+        try:
+            pending_rows = conn.execute(
+                f"SELECT {', '.join(select_cols)} FROM care_escalations "
+                f"WHERE LOWER(COALESCE({state_col}, '')) = 'pending'"
+            ).fetchall()
+            use_rowid = True
+        except sqlite3.OperationalError:
+            use_rowid = False
+            pending_rows = []
+
+        if use_rowid:
+            target_rowids: list[int] = []
+            cid_idx = select_cols.index("customer_id") if "customer_id" in esc_cols else None
+            for row in pending_rows:
+                hit = cid_idx is not None and str(row[cid_idx] or "").strip() in matched_cids
+                if not hit:
+                    for i in range(1, 1 + len(direct_name_cols)):
+                        if _norm_display_name(row[i]) == norm_name:
+                            hit = True
+                            break
+                if hit:
+                    target_rowids.append(int(row[0]))
+            if not target_rowids:
+                return 0
+            ph = ",".join("?" for _ in target_rowids)
+            with conn:
+                cur = conn.execute(
+                    f"UPDATE care_escalations SET {', '.join(set_parts)} "
+                    f"WHERE rowid IN ({ph}) AND LOWER(COALESCE({state_col}, '')) = 'pending'",
+                    (*set_params, *target_rowids),
+                )
+                return int(cur.rowcount or 0)
+
+        where_parts: list[str] = []
+        where_params: list[Any] = []
+        if "customer_id" in esc_cols and matched_cids:
+            cids_sorted = sorted(matched_cids)
+            ph = ",".join("?" for _ in cids_sorted)
+            where_parts.append(f"customer_id IN ({ph})")
+            where_params.extend(cids_sorted)
+        for nc in direct_name_cols:
+            raw_matches = [
+                r[0]
+                for r in conn.execute(
+                    f"SELECT DISTINCT {nc} FROM care_escalations "
+                    f"WHERE LOWER(COALESCE({state_col}, '')) = 'pending'"
+                ).fetchall()
+                if _norm_display_name(r[0]) == norm_name
+            ]
+            if raw_matches:
+                ph = ",".join("?" for _ in raw_matches)
+                where_parts.append(f"{nc} IN ({ph})")
+                where_params.extend(raw_matches)
+        if not where_parts:
+            return 0
+        with conn:
+            cur = conn.execute(
+                f"UPDATE care_escalations SET {', '.join(set_parts)} "
+                f"WHERE LOWER(COALESCE({state_col}, '')) = 'pending' AND ({' OR '.join(where_parts)})",
+                (*set_params, *where_params),
+            )
+            return int(cur.rowcount or 0)
+    except Exception:  # noqa: BLE001 -- best-effort cleanup must never alter SENT result
+        return 0
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def run_oa(a: argparse.Namespace, state: Path) -> str:
     from lib.care.channels import get_channel_profile
     from tools.care_inbox import _goto_signed_in, _open_or_reuse_oa_page
@@ -161,9 +307,14 @@ def run_oa(a: argparse.Namespace, state: Path) -> str:
         if pf.channel_display_name not in page.locator("body").inner_text():
             raise Stop("LINE is signed out or shows another channel, nothing sent")
         try:
-            return send_oa(page, a.name, a.after, a.text, check=a.check, before_send=lambda: claim(key, state))
+            result = send_oa(page, a.name, a.after, a.text, check=a.check, before_send=lambda: claim(key, state))
         finally:
             page.locator(SEARCH).first.fill("")
+    if not a.check and result.startswith("SENT "):
+        db_path = getattr(pf, "runtime_db_path", None) or getattr(pf, "default_db_path", None)
+        if db_path:
+            _resolve_pending_oa_escalations(Path(db_path), a.name)
+    return result
 
 
 def openchat_job(a: argparse.Namespace, win_dir: str, md5: str, now: datetime) -> dict[str, Any]:
