@@ -117,6 +117,16 @@ pipes:
     probe: ["python3", "tools/mypasakon_engine.py", "--help"]
     known_faults: ""
 
+  - id: cmo-capture-operator
+    name: Real-footage capture pack builder and censor
+    owner_lane: cmo
+    tool: tools/capture_operator.py
+    card: update
+    args_note: "pack | censor | archive | pull | run (writes inside Work/ or worktrees/)"
+    status: working
+    probe: ["python3", "tools/capture_operator.py", "--help"]
+    known_faults: ""
+
   - id: client-copy-card
     name: Client Delivery Copy Card (/run quiet)
     owner_lane: cmo

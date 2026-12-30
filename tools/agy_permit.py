@@ -901,6 +901,11 @@ TOOLS: dict[str, set[str] | None] = {
     "take1_prediction": {"prior"},
 }
 PM_ROLE = "project_manager"
+PH_ROLE = "project_head"
+_CAPTURE_OPERATOR_ROLES = frozenset({"cto", "cmo", PH_ROLE})
+_CAPTURE_OPERATOR_SUBCMDS = frozenset({"pack", "censor", "archive", "pull", "run", "verify", "validate", "status"})
+_CAPTURE_OPERATOR_READ_FLAGS = ("--plan", "--script", "--input", "--shots", "--manifest")
+_CAPTURE_OPERATOR_WRITE_FLAGS = ("--out", "--dest")
 PM_TOOLS: dict[str, set[str] | None] = {
     "pm_pipe": None,
     "letters": {"list", "read"},
@@ -913,6 +918,8 @@ CLEVEL_TOOLS: dict[str, set[str] | None] = {
     "spawn_ph": None,
     "ph_fresh": None,
     "ph_cortex_guard": {"scan", "heal"},
+    "paseo_ph": {"close-shadow", "list"},
+    "session_status": {"close", "list"},
 }
 COO_TOOLS: dict[str, set[str] | None] = {"care_approved_reply": {"card", "raise", "posts"},
                                          "ask_run": TOOLS["ask_run"] | {"payout", "slip"}}
@@ -954,6 +961,32 @@ def org_python(words: list[str], cwd: str, role: str) -> None:
         if role == "cfo" and _valid_cfo_broker_revenue_args(rest):
             return
         raise No("broker_revenue runs only as cfo: bash scripts/hub/org-python.sh tools/broker_revenue.py --month YYYY-MM [--broker xm|exness|all] [--api-only]")
+    if name == "capture_operator":
+        if role not in _CAPTURE_OPERATOR_ROLES:
+            raise No("capture_operator runs only as cto, cmo, or project_head")
+        if not rest or rest[0] not in (_CAPTURE_OPERATOR_SUBCMDS | {"--help", "-h"}):
+            raise No(f"capture_operator {rest[0] if rest else ''} is not on the list for rooms")
+        sub = rest[0]
+        if sub not in {"--help", "-h"}:
+            for k, w in enumerate(rest[1:], start=1):
+                opt, eq, value = w.partition("=")
+                if any(opt == fl or (opt.startswith("--") and len(opt) > 3 and fl.startswith(opt)) for fl in _CAPTURE_OPERATOR_WRITE_FLAGS):
+                    target = value if eq else (rest[k + 1] if k + 1 < len(rest) else "/")
+                    writable(target, cwd, role)
+                elif opt == "--pack-dir" or (opt.startswith("--") and len(opt) > 3 and "--pack-dir".startswith(opt)):
+                    target = value if eq else (rest[k + 1] if k + 1 < len(rest) else "/")
+                    if sub in {"censor", "archive"}:
+                        writable(target, cwd, role)
+                    else:
+                        readable(target, cwd, role)
+                elif any(opt == fl or (opt.startswith("--") and len(opt) > 3 and fl.startswith(opt)) for fl in _CAPTURE_OPERATOR_READ_FLAGS):
+                    target = value if eq else (rest[k + 1] if k + 1 < len(rest) else "/")
+                    readable(target, cwd, role)
+        words_readable(rest, cwd, files_only=True, role=role)
+        for w in rest:
+            if w.startswith(("/", "~")) and " " not in w or w.startswith("--") and "=/" in w:
+                readable(w.split("=", 1)[-1] if w.startswith("--") else w, cwd, role)
+        return
     if role == PM_ROLE:
         allowed = PM_TOOLS
     else:
