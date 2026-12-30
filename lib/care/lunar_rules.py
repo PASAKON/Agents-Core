@@ -448,6 +448,16 @@ def is_tiktok_dm_channel(channel_slug: str) -> bool:
     return str(channel_slug or "").strip().lower() in ("bl_tiktok_dm", "bl_dm")
 
 
+def _has_admin_turn(history: Sequence[Mapping[str, Any]] | None) -> bool:
+    for item in history or ():
+        if not isinstance(item, Mapping):
+            continue
+        side = str(item.get("direction") or item.get("role") or item.get("side") or "").strip().lower()
+        if side in ("out", "admin", "self", "assistant"):
+            return True
+    return False
+
+
 def apply_lunar_rules(
     channel_slug: str,
     *,
@@ -458,6 +468,7 @@ def apply_lunar_rules(
     model_action: str = "reply",
     model_bubbles: Sequence[str] = (),
     model_reason: str = "",
+    folder: str = "",
 ) -> dict[str, Any]:
     """Act on the fixed intent + broker result + missing-money second net."""
     inbound = strip_platform_system_banner(inbound)
@@ -564,9 +575,19 @@ def apply_lunar_rules(
             "reason": model_reason or "rule:market_hours_weekend_standard",
         }
 
-    # 4) Exness partner change: channel-specific 3-bubble template (never duplicates ID).
+    # 4) Exness partner change:
+    #    - Turn 1 (`not _has_admin_turn(history)`) or TikTok `requests` folder: 1-bubble Friend-First gate (#160).
+    #    - Turn 2+ in Inbox: channel-specific 3-bubble template (never duplicates ID).
     if intent == "partner_change_exness":
         if is_tiktok_dm_channel(channel_slug):
+            if not _has_admin_turn(history) or str(folder or "").strip().lower() == "requests":
+                return {
+                    "action": "reply",
+                    "bubbles": ["สวัสดีครับ สนใจย้ายพาร์ทเนอร์เพื่อขอรับเงินคืนรีเบต Exness ตามคลิปนี้ใช่ไหมครับ"],
+                    "intent": "partner_change_exness",
+                    "rule": "bl_dm_turn1_friend_first_confirm",
+                    "reason": model_reason or "rule:bl_dm_turn1_friend_first_confirm",
+                }
             return {
                 "action": "reply",
                 "bubbles": list(BL_DM_EXNESS_MIGRATE_TEMPLATE),

@@ -1217,7 +1217,7 @@ def test_coo_auto_escalation_cropped_cdp_screenshot_dedupe_and_unread_race_fix(
     drv_clip._chat_rendered_for = lambda cid, display_name="": True
     shot1 = drv_clip.capture_chat_pane_screenshot(state_dir / "escalations" / "test_primary.png")
     assert shot1 and os.path.isfile(shot1)
-    assert stat.S_IMODE(os.stat(shot1).st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(shot1).st_mode) == 0o640
     assert cdp_calls[-1][0] == "Page.captureScreenshot"
     assert cdp_calls[-1][1]["clip"] == {"x": 380.0, "y": 60.0, "width": 1060.0, "height": 840.0, "scale": 1.0}
 
@@ -1753,7 +1753,21 @@ def test_exness_partner_wallet_1round_direct_delivery_and_3day_gate_qbe1e() -> N
         "ขอเลขพาสหน่อยครับ",
         "ขอเลข ทีครับ",
     ):
-        d1 = plan_lunar_turn([{"side": "peer", "text": q_direct}], private_vars=pvars)
+        # `#160` Turn-1 Friend-First Gate: first reply is 1 confirmation bubble (no partner ID yet).
+        d0 = plan_lunar_turn([{"side": "peer", "text": q_direct}], private_vars=pvars)
+        assert d0.action == "reply", q_direct
+        assert d0.stage == "turn1_friend_first_confirm", q_direct
+        assert len(d0.bubbles) == 1, q_direct
+        assert "1076642734510546315" not in d0.reply_text, q_direct
+        assert "XM" not in d0.reply_text, q_direct
+        _assert_clean_lunar_reply(d0.reply_text)
+
+        # Turn-2+ in Inbox (after prior admin turn): immediate Exness migration steps + standalone partner ID.
+        d1 = plan_lunar_turn(
+            [{"side": "self", "text": d0.reply_text}, {"side": "peer", "text": q_direct}],
+            private_vars=pvars,
+            folder="inbox",
+        )
         assert d1.action == "reply", q_direct
         assert d1.stage == "stage3a_exness_migrate_steps", q_direct
         assert d1.broker == "exness", q_direct
@@ -1801,8 +1815,16 @@ def test_exness_partner_wallet_1round_direct_delivery_and_3day_gate_qbe1e() -> N
     assert "อีเมล" in d_gate.reply_text
     _assert_clean_lunar_reply(d_gate.reply_text)
 
-    # Direct Exness wallet ask -> straight to 4-bubble Exness migration + 1076642734510546315
-    d_direct = plan_lunar_turn([{"side": "peer", "text": "เลขกระเป๋าพาร์ทเนอร์ Exness เอาจากที่ไหนครับ"}], private_vars=pvars)
+    # Direct Exness wallet ask: Turn 1 confirms (1 bubble), Turn 2 in Inbox sends 4-bubble migration + 1076642734510546315
+    d_direct_t1 = plan_lunar_turn([{"side": "peer", "text": "เลขกระเป๋าพาร์ทเนอร์ Exness เอาจากที่ไหนครับ"}], private_vars=pvars)
+    assert d_direct_t1.action == "reply"
+    assert d_direct_t1.stage == "turn1_friend_first_confirm"
+    assert len(d_direct_t1.bubbles) == 1
+    d_direct = plan_lunar_turn(
+        [{"side": "self", "text": d_direct_t1.reply_text}, {"side": "peer", "text": "เลขกระเป๋าพาร์ทเนอร์ Exness เอาจากที่ไหนครับ"}],
+        private_vars=pvars,
+        folder="inbox",
+    )
     assert d_direct.action == "reply"
     assert d_direct.stage == "stage3a_exness_migrate_steps"
     assert d_direct.reply_text.splitlines()[-1] == "1076642734510546315"

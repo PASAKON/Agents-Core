@@ -506,12 +506,12 @@ def test_bl_dm_escalation_perms_preserve_sompong_group_modes_and_fallback(
     assert (bl_root.stat().st_ino, -1, 1500) in chowned
     assert (shot.stat().st_ino, -1, 1500) in chowned
 
-    # Missing grp (Windows) falls back to 0o700 / 0o600 cleanly
+    # Missing grp (Windows) keeps 0o750 / 0o640 (never resets to 0o700)
     monkeypatch.setattr(dm_browser, "grp", None)
     fd2 = os.open(str(shot), os.O_WRONLY)
     try:
         dm_browser._apply_escalation_perms(esc_dir, fd=fd2)
     finally:
         os.close(fd2)
-    assert (esc_dir.stat().st_mode & 0o777) == 0o700
-    assert (shot.stat().st_mode & 0o777) == 0o600
+    assert (esc_dir.stat().st_mode & 0o777) == 0o750
+    assert (shot.stat().st_mode & 0o777) == 0o640

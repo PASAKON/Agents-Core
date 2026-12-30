@@ -6,11 +6,15 @@ write made by root. Nothing here writes to a database or sends a message.
 """
 from __future__ import annotations
 
-import grp
+try:
+    import grp
+except ImportError:
+    grp = None  # Windows has no grp module
 import hashlib
 import json
 import os
 import shutil
+import stat
 import time
 from pathlib import Path
 from typing import Any
@@ -24,11 +28,29 @@ MAX_MEDIA_BYTES = 25_000_000
 
 
 def _own(path: Path, mode: int) -> None:
+    gid = None
+    if grp is not None:
+        try:
+            gid = int(grp.getgrnam(GROUP).gr_gid)
+        except (KeyError, OSError):
+            gid = None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        os.chown(path, -1, grp.getgrnam(GROUP).gr_gid)
-    except (KeyError, PermissionError):  # not Contabo, or not root: private to the writer
+        fd = os.open(str(path), flags)
+    except OSError:
+        return
+    try:
+        st = os.fstat(fd)
+        if not (stat.S_ISDIR(st.st_mode) or (stat.S_ISREG(st.st_mode) and st.st_nlink == 1)):
+            return
+        if gid is not None and hasattr(os, "geteuid") and os.geteuid() == 0 and hasattr(os, "fchown"):
+            os.fchown(fd, -1, gid)
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, mode)
+    except (PermissionError, OSError):  # not Contabo, or not root: keep mode best-effort
         pass
-    os.chmod(path, mode)
+    finally:
+        os.close(fd)
 
 
 def _prune(root: Path, now: float) -> None:

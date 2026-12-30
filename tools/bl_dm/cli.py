@@ -1153,10 +1153,10 @@ def approved_reply_key(
 def claim_approved_reply(key: str, state_dir: str | Path) -> Path:
     """Record a single-attempt claim before sending so a retried card never double-sends."""
     root = Path(state_dir) / "approved_replies"
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    root.mkdir(parents=True, exist_ok=True, mode=0o750)
     target = root / key
     try:
-        target.mkdir(mode=0o700)
+        target.mkdir(mode=0o750)
     except FileExistsError:
         raise DmRefused(
             "already_attempted",
@@ -1365,6 +1365,16 @@ def run_approved_reply(
         "parts": parts,
         "sent_parts": int(send_res.get("sent_parts") or 0),
         "status": str(send_res.get("status") or "sent"),
+        **(
+            {"total_parts": int(send_res["total_parts"])}
+            if send_res.get("total_parts") is not None
+            else {}
+        ),
+        **(
+            {"unsent_parts": list(send_res["unsent_parts"])}
+            if send_res.get("unsent_parts")
+            else {}
+        ),
         **(
             {"blocked_bubbles": list(send_res["blocked_bubbles"])}
             if send_res.get("blocked_bubbles")
@@ -2456,6 +2466,7 @@ def _handle_opened_defense_thread(
                 shared_video_match=shared_video_match_dict,
                 private_vars=private_vars,
                 channel_slug=ch.slug,
+                folder=state.folder or folder,
             )
             if lunar_decision.model_used:
                 base["model_used"] = lunar_decision.model_used
@@ -2805,7 +2816,27 @@ def _handle_opened_defense_thread(
         return {**base, "action": "needs_human", "reason": f"refused:{exc.kind}"}
 
     entry["sent_at"] = utc_now_iso()
-    _record_plan(ledger, entry, mode="defense", first_message=False, status=result["status"])
+    send_status = str(result.get("status") or "sent")
+    _record_plan(ledger, entry, mode="defense", first_message=False, status=send_status)
+    if send_status == "partial_send_blocked":
+        sent_p = int(result.get("sent_parts") or 0)
+        tot_p = int(result.get("total_parts") or len(parts))
+        unsent_p = list(result.get("unsent_parts") or result.get("blocked_bubbles") or ())
+        warn_reason = f"partial_send_blocked:{sent_p}/{tot_p}"
+        ledger.mark_needs_human(handle, warn_reason)
+        if sent_p > 0 and sent_p <= len(parts):
+            sent_preview = parts[sent_p - 1].splitlines()[-1].strip()
+            if sent_preview:
+                ledger.update_last_handled_preview(handle, sent_preview, external_id=conv_id or None)
+        return {
+            **base,
+            "action": "partial_send_blocked",
+            "reason": warn_reason,
+            "sent_parts": sent_p,
+            "total_parts": tot_p,
+            "unsent_parts": unsent_p,
+            **entry,
+        }
     ledger.clear_needs_human(handle)
     last_sent_line = parts[-1].splitlines()[-1].strip() if parts else ""
     if last_sent_line:
@@ -3662,7 +3693,26 @@ def run_video_share_backfill(
             results.append({"user_handle": handle, "group": bucket, "action": "skipped", "reason": f"refused:{exc.kind}"})
             continue
 
-        _record_plan(ledger, entry, mode="defense", first_message=False, status=send_res["status"])
+        send_status = str(send_res.get("status") or "sent")
+        _record_plan(ledger, entry, mode="defense", first_message=False, status=send_status)
+        if send_status == "partial_send_blocked":
+            sent_p = int(send_res.get("sent_parts") or 0)
+            tot_p = int(send_res.get("total_parts") or len(parts))
+            unsent_p = list(send_res.get("unsent_parts") or send_res.get("blocked_bubbles") or ())
+            ledger.mark_needs_human(handle, f"partial_send_blocked:{sent_p}/{tot_p}")
+            results.append(
+                {
+                    "user_handle": handle,
+                    "group": bucket,
+                    "broker": brk,
+                    "action": "partial_send_blocked",
+                    "sent_parts": sent_p,
+                    "total_parts": tot_p,
+                    "unsent_parts": unsent_p,
+                    "parts": parts,
+                }
+            )
+            continue
         ledger.record_tutorial_video_shared(handle, video_url, external_id=conv_id or None)
         if bucket == "B":
             ledger.advance_stage(handle, "closing_sent")
