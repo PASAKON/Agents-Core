@@ -38,6 +38,18 @@ DEFAULT_INBOX_SOCK = "/var/lib/sompong-inbox/inbox.sock"
 
 CHANNEL_TAG_RE = re.compile(r'<channel\s+source="sompong"([^>]*)>', re.IGNORECASE)
 EVENT_ID_ATTR_RE = re.compile(r'\bevent_id="([A-Za-z0-9_.:@=+\-]{1,128})"')
+_INTERNAL_WAKE_LINE_RE = re.compile(r"^\[New message from [A-Za-z0-9_ #().:-]{1,80}\]$")
+_PASEO_META_TAG_RE = re.compile(r"^<paseo-message\b[^<>]*/>$", re.IGNORECASE)
+_MAILBOX_HEADER_RE = re.compile(
+    r"^## Mailbox — \d+ letter\(s\) (?:delivered \(drained; each arrives once\)|, marked read\b)"
+)
+_MAILBOX_ITEM_FOOT_RE = re.compile(r"^\s+\([A-Za-z0-9_.:?-]+ · [0-9T:Z+\-]{0,32}\)$")
+_RUN_INBOX_WAKE_HEAD_RE = re.compile(
+    r"^\[RUN-INBOX / MAILBOX WAKE for AGY session `([a-z][a-z_]*-[A-Za-z0-9_-]{1,64})`\]$"
+)
+_RUN_INBOX_WAKE_SUB_RE = re.compile(
+    r"^\d+ new letter\(s\) arrived and were drained from `state/inbox/([a-z][a-z_]*-[A-Za-z0-9_-]{1,64})/`:$"
+)
 
 ALWAYS_OK = frozenset({
     "WebSearch", "WebFetch", "ToolSearch", "TodoWrite",
@@ -155,25 +167,107 @@ def extract_event_ids(prompt: str) -> tuple[list[str], bool, bool]:
     return ids, has_channel, unreadable
 
 
-def write_turn_cache(session_id: str, prompt_id: str, *, cache_path: Path | None = None, environ: dict[str, str] | None = None) -> None:
+def is_pure_internal_org_wake(fresh_texts: list[str]) -> bool:
+    """Strictly detect pure internal Paseo/mailbox org wakes (never free-form chat or `<channel>`).
+
+    Fail-closed: returns False if `fresh_texts` is empty, contains any non-string item,
+    contains `<channel` anywhere (case-insensitive), has non-empty/unreadable `extract_event_ids`,
+    or contains arbitrary lines outside internal wake markers/wrappers.
+    """
+    if not isinstance(fresh_texts, list) or not fresh_texts:
+        return False
+    non_empty: list[str] = []
+    for item in fresh_texts:
+        if not isinstance(item, str):
+            return False
+        if "<channel" in item.lower():
+            return False
+        if item.strip():
+            non_empty.append(item)
+    if not non_empty:
+        return False
+    joined = "\n".join(non_empty)
+    ids, has_channel, unreadable = extract_event_ids(joined)
+    if has_channel or unreadable or ids:
+        return False
+
+    saw_wake = False
+    for chunk in non_empty:
+        lines = [ln.rstrip("\r") for ln in chunk.splitlines()]
+        trimmed = [ln for ln in lines if ln.strip()]
+        if not trimmed:
+            continue
+        if _MAILBOX_HEADER_RE.match(trimmed[0].strip()):
+            # Strip optional PreInvocation mailbox header block; if wake lines
+            # follow the last mailbox footer in the same chunk, validate strictly.
+            last_foot = -1
+            for idx, ln in enumerate(trimmed):
+                if _MAILBOX_ITEM_FOOT_RE.match(ln):
+                    last_foot = idx
+            if last_foot != -1 and last_foot + 1 < len(trimmed):
+                tail = trimmed[last_foot + 1:]
+                for ln in tail:
+                    s = ln.strip()
+                    if _INTERNAL_WAKE_LINE_RE.fullmatch(s):
+                        saw_wake = True
+                    elif _PASEO_META_TAG_RE.fullmatch(s):
+                        continue
+                    else:
+                        return False
+            continue
+        m_head = _RUN_INBOX_WAKE_HEAD_RE.fullmatch(trimmed[0].strip()) if len(trimmed) >= 2 else None
+        m_sub = _RUN_INBOX_WAKE_SUB_RE.fullmatch(trimmed[1].strip()) if m_head else None
+        if m_head and m_sub and m_head.group(1) == m_sub.group(1):
+            saw_wake = True
+            continue
+        for ln in trimmed:
+            s = ln.strip()
+            if _INTERNAL_WAKE_LINE_RE.fullmatch(s):
+                saw_wake = True
+            elif _PASEO_META_TAG_RE.fullmatch(s):
+                continue
+            else:
+                return False
+    return saw_wake
+
+
+def write_turn_cache(
+    session_id: str,
+    prompt_id: str,
+    *,
+    internal_wake: bool = False,
+    cache_path: Path | None = None,
+    environ: dict[str, str] | None = None,
+) -> None:
     target = cache_path or turn_cache_file(environ)
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    payload: dict[str, Any] = {"session_id": session_id, "prompt_id": prompt_id}
+    if internal_wake:
+        payload["internal_wake"] = True
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump({"session_id": session_id, "prompt_id": prompt_id}, fh)
+        json.dump(payload, fh)
     os.replace(tmp, target)
 
 
-def read_turn_cache(*, cache_path: Path | None = None, environ: dict[str, str] | None = None) -> tuple[str, str] | None:
+def read_turn_cache_meta(
+    *, cache_path: Path | None = None, environ: dict[str, str] | None = None
+) -> tuple[str, str, bool] | None:
     target = cache_path or turn_cache_file(environ)
     try:
         data = json.loads(target.read_text(encoding="utf-8"))
         sid = str(data.get("session_id") or "").strip()
         pid = str(data.get("prompt_id") or "").strip()
-        return (sid, pid) if (sid and pid) else None
+        is_wake = data.get("internal_wake") is True
+        return (sid, pid, is_wake) if (sid and pid) else None
     except (OSError, ValueError, AttributeError):
         return None
+
+
+def read_turn_cache(*, cache_path: Path | None = None, environ: dict[str, str] | None = None) -> tuple[str, str] | None:
+    meta = read_turn_cache_meta(cache_path=cache_path, environ=environ)
+    return (meta[0], meta[1]) if meta is not None else None
 
 
 def _iter_strings(value: Any):
@@ -243,8 +337,9 @@ def record_cos_turn(
     ids, has_channel, unreadable = extract_event_ids(joined)
     if unreadable:
         ids = [*ids, "?unreadable"]
+    internal_wake = is_pure_internal_org_wake(fresh_texts)
     prompt_id = uuid.uuid4().hex
-    write_turn_cache(session_id, prompt_id, cache_path=cache_path, environ=environ)
+    write_turn_cache(session_id, prompt_id, internal_wake=internal_wake, cache_path=cache_path, environ=environ)
 
     caller = request_fn or (lambda m, p, b=None: inbox_json(m, p, b, environ=environ))
     try:
@@ -345,16 +440,13 @@ def decide_family_deny(
     return False, f"{why}. ห้ามทำเอง — ถาม CEO ด้วย ask_ceo แล้วรอคำตอบ"
 
 
-def lookup_current_turn(
+def _lookup_turn_pair(
+    sid: str,
+    pid: str,
     *,
     request_fn: Callable[..., dict[str, Any]] | None = None,
-    cache_path: Path | None = None,
     environ: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    pair = read_turn_cache(cache_path=cache_path, environ=environ)
-    if pair is None:
-        return {"ok": False, "family": True, "known": False, "events": [], "carry": []}
-    sid, pid = pair
     caller = request_fn or (lambda m, p, b=None: inbox_json(m, p, b, environ=environ))
     try:
         qs = urllib.parse.urlencode({"session_id": sid, "prompt_id": pid})
@@ -364,6 +456,18 @@ def lookup_current_turn(
     except Exception:  # noqa: BLE001
         pass
     return {"ok": False, "family": True, "known": False, "events": [], "carry": []}
+
+
+def lookup_current_turn(
+    *,
+    request_fn: Callable[..., dict[str, Any]] | None = None,
+    cache_path: Path | None = None,
+    environ: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    pair = read_turn_cache(cache_path=cache_path, environ=environ)
+    if pair is None:
+        return {"ok": False, "family": True, "known": False, "events": [], "carry": []}
+    return _lookup_turn_pair(pair[0], pair[1], request_fn=request_fn, environ=environ)
 
 
 def check_cos_tool(
@@ -381,7 +485,15 @@ def check_cos_tool(
         return True, "", False
     if claude_tool == "mcp__sompong__ask_ceo":
         return True, "", False
-    info = lookup_current_turn(request_fn=request_fn, cache_path=cache_path, environ=env)
+    meta = read_turn_cache_meta(cache_path=cache_path, environ=env)
+    if meta is None:
+        return (
+            False,
+            "family gate: ตรวจไม่ได้ว่าเทิร์นนี้มาจากใคร (inbox ไม่ตอบ). ใช้ ask_ceo ถ้าเรื่องสำคัญ",
+            True,
+        )
+    sid, pid, is_internal_wake = meta
+    info = _lookup_turn_pair(sid, pid, request_fn=request_fn, environ=env)
     if not info.get("ok"):
         return (
             False,
@@ -389,6 +501,10 @@ def check_cos_tool(
             True,
         )
     if not info.get("family"):
+        return True, "", False
+    # Exempt pure internal Paseo/mailbox wakes ONLY when inbox responded ok+known
+    # with zero current-turn events (family=True came solely from 15m carry latch).
+    if is_internal_wake and info.get("known") is True and not info.get("events"):
         return True, "", False
     ok, reason = decide_family_deny(claude_tool, tool_input, info, cwd, environ=env)
     return ok, reason, True

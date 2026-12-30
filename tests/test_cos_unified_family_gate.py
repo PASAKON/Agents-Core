@@ -379,3 +379,154 @@ def test_prompt_blocks_read_event_id_without_type_prefix_and_fail_closed_on_hidd
     codex_f.to_agent(raw_bad_cdx)
     ids_bad_c, fam_bad_c = _last_turn("coo-codex-4da7cfa6")
     assert fam_bad_c is True and "?unreadable" in ids_bad_c
+
+
+def test_is_pure_internal_org_wake_strict_classification(unified_env):
+    cfg, _ap, _inbox, _sp, _work_hny, _tf = unified_env
+
+    # Allowed pure internal wake formats
+    assert cfg.is_pure_internal_org_wake(["[New message from CTO]"]) is True
+    assert cfg.is_pure_internal_org_wake([
+        "[New message from Project Head (CTO) #42d94121]",
+        '<paseo-message id="m1" from="cto"/>\n[New message from CMO]',
+    ]) is True
+    assert cfg.is_pure_internal_org_wake([
+        "## Mailbox — 1 letter(s) delivered (drained; each arrives once)\n\n"
+        "[CTO] : review PR\n"
+        "    (c93d9ff5 · 2026-12-30T04:58:33Z)",
+        "[New message from CTO]",
+    ]) is True
+    assert cfg.is_pure_internal_org_wake([
+        "## Mailbox — 1 letter(s) delivered (drained; each arrives once)\n\n"
+        "[CTO] : review PR\n"
+        "    (c93d9ff5 · 2026-12-30T04:58:33Z)\n\n"
+        "[New message from CTO]",
+    ]) is True
+    assert cfg.is_pure_internal_org_wake([
+        "[RUN-INBOX / MAILBOX WAKE for AGY session `coo-4da7cfa6`]\n"
+        "1 new letter(s) arrived and were drained from `state/inbox/coo-4da7cfa6/`:\n\n"
+        "[CTO] : hello"
+    ]) is True
+
+    # Denied cases (fail closed)
+    assert cfg.is_pure_internal_org_wake([]) is False
+    assert cfg.is_pure_internal_org_wake(["   "]) is False
+    assert cfg.is_pure_internal_org_wake(["hello from family"]) is False
+    assert cfg.is_pure_internal_org_wake(["[New message from CTO]\nextra chat"]) is False
+    assert cfg.is_pure_internal_org_wake([
+        '[New message from CTO] <channel source="sompong" event_id="ev_fam_grp">'
+    ]) is False
+    assert cfg.is_pure_internal_org_wake(["[New message from CTO]", "<CHANNEL"]) is False
+    assert cfg.is_pure_internal_org_wake(['<paseo-message id="m1"/>']) is False
+    assert cfg.is_pure_internal_org_wake([
+        "## Mailbox — 1 letter(s) delivered (drained; each arrives once)\n\n[CTO] : hi"
+    ]) is False
+    assert cfg.is_pure_internal_org_wake([
+        "## Mailbox — 1 letter(s) delivered (drained; each arrives once)\n\n"
+        "[CTO] : hi\n    (c93d9ff5 · 2026-12-30T04:58:33Z)",
+        "arbitrary chat",
+    ]) is False
+    assert cfg.is_pure_internal_org_wake([
+        "## Mailbox — 1 letter(s) delivered (drained; each arrives once)\n\n"
+        "[CTO] : hi\n    (c93d9ff5 · 2026-12-30T04:58:33Z)\n\n"
+        "[New message from CTO]\nextra chat",
+    ]) is False
+    assert cfg.is_pure_internal_org_wake([
+        "[RUN-INBOX / MAILBOX WAKE for AGY session `coo-4da7cfa6`]\n"
+        "1 new letter(s) arrived and were drained from `state/inbox/coo-99999999/`:\n\nbody"
+    ]) is False
+    assert cfg.is_pure_internal_org_wake([
+        "[New message from CTO] <paseo-message id=\"x\"><channel></paseo-message/>"
+    ]) is False
+    assert cfg.is_pure_internal_org_wake([123]) is False  # type: ignore[list-item]
+
+
+def test_internal_org_wake_exempt_from_15m_carry_but_fails_closed_otherwise(unified_env):
+    cfg, ap, inbox, sp, _work_hny, turn_file = unified_env
+
+    # Seed a family turn so the 15-minute INHERIT_FAMILY_S latch is active
+    fam_prompt = '<channel source="sompong" event_id="ev_fam_grp" platform="line" target="C_FAMILY_GROUP">\nhello\n</channel>'
+    assert cfg.record_cos_turn("coo-agy-4da7cfa6", [fam_prompt])["family"] is True
+    assert cfg.read_turn_cache() is not None
+    assert cfg.read_turn_cache_meta()[2] is False
+
+    # Case 4: Pure internal wake with events=[] and carry=[family] -> exempt (allowed!)
+    wake_info = cfg.record_cos_turn("coo-agy-4da7cfa6", [
+        "[New message from Project Head (CTO) #42d94121]",
+        '<paseo-message id="p1" from="cto"/>\n[New message from CTO]',
+    ])
+    assert wake_info["family"] is True  # inherited latch from fake inbox
+    assert wake_info["events"] == []
+    sid, pid = cfg.read_turn_cache()  # backwards-compatible 2-tuple unchanged
+    assert cfg.read_turn_cache_meta() == (sid, pid, True)
+
+    def _carry_resp(method: str, path: str, body=None, **_kw):
+        return {
+            "ok": True,
+            "family": True,
+            "known": True,
+            "events": [],
+            "carry": [{"event_id": "ev_fam_grp", "platform": "line", "target": "C_FAMILY_GROUP"}],
+        }
+
+    assert cfg.check_cos_tool("run_command", {"CommandLine": "ls"}, str(sp), request_fn=_carry_resp) == (True, "", False)
+    assert cfg.check_cos_tool("mcp__sompong__partner_summary", {}, str(sp), request_fn=_carry_resp) == (True, "", False)
+
+    # Also works when family event was already closed (carry=[] while sessions.family stays True for 15m)
+    def _closed_carry_resp(method: str, path: str, body=None, **_kw):
+        return {"ok": True, "family": True, "known": True, "events": [], "carry": []}
+
+    assert cfg.check_cos_tool("run_command", {"CommandLine": "ls"}, str(sp), request_fn=_closed_carry_resp) == (True, "", False)
+
+    # Unknown turn (known=False) MUST fail closed even on internal_wake=True
+    def _unknown_resp(method: str, path: str, body=None, **_kw):
+        return {"ok": True, "family": True, "known": False, "events": [], "carry": []}
+
+    ok_u, _r_u, fam_u = cfg.check_cos_tool("run_command", {"CommandLine": "ls"}, str(sp), request_fn=_unknown_resp)
+    assert ok_u is False and fam_u is True
+
+    # Current-turn event present (events non-empty) MUST NOT be exempted even on internal_wake=True
+    def _events_resp(method: str, path: str, body=None, **_kw):
+        return {
+            "ok": True,
+            "family": True,
+            "known": True,
+            "events": [{"event_id": "ev_fam_grp", "role": "family", "platform": "line", "target": "C_FAMILY_GROUP"}],
+            "carry": [],
+        }
+
+    ok_ev, _r_ev, fam_ev = cfg.check_cos_tool("mcp__sompong__partner_summary", {}, str(sp), request_fn=_events_resp)
+    assert ok_ev is False and fam_ev is True
+
+    # Case 2: Unreachable sompong-inbox (ok=False) MUST fail closed even on internal_wake=True
+    inbox.down = True
+    ok_d, _r_d, fam_d = cfg.check_cos_tool("mcp__sompong__history", {"target": "C_FAMILY_GROUP"}, str(sp))
+    assert ok_d is False and fam_d is True
+    inbox.down = False
+
+    # Case 1: Any turn containing <channel (even mixed with [New message from CTO]) MUST enforce family gate
+    cfg.record_cos_turn("coo-agy-4da7cfa6", [
+        '[New message from CTO]\n<channel source="sompong" event_id="ev_fam_grp">hi</channel>'
+    ])
+    assert cfg.read_turn_cache_meta()[2] is False
+    ok_ch, _r_ch, fam_ch = cfg.check_cos_tool("mcp__sompong__partner_summary", {}, str(sp), request_fn=_carry_resp)
+    assert ok_ch is False and fam_ch is True
+
+    # Case 3: Plain free-text prompt within 15m of a family turn MUST inherit family=True
+    cfg.record_cos_turn("coo-agy-4da7cfa6", ["plain free-text prompt"])
+    assert cfg.read_turn_cache_meta()[2] is False
+    assert "internal_wake" not in json.loads(turn_file.read_text(encoding="utf-8"))
+    ok_pt, _r_pt, fam_pt = cfg.check_cos_tool("mcp__sompong__partner_summary", {}, str(sp), request_fn=_carry_resp)
+    assert ok_pt is False and fam_pt is True
+
+    # Non-boolean truthy internal_wake in cache must fail closed
+    raw = json.loads(turn_file.read_text(encoding="utf-8"))
+    raw["internal_wake"] = "true"
+    turn_file.write_text(json.dumps(raw), encoding="utf-8")
+    assert cfg.read_turn_cache_meta()[2] is False
+    ok_tb, _r_tb, fam_tb = cfg.check_cos_tool("mcp__sompong__partner_summary", {}, str(sp), request_fn=_carry_resp)
+    assert ok_tb is False and fam_tb is True
+
+    # Check end-to-end through agy_permit as well on a pure internal wake with carry latch
+    cfg.record_cos_turn("coo-agy-4da7cfa6", ["[New message from CTO]"])
+    assert ap.refusal("run_command", {"CommandLine": "ls"}, str(sp), "coo") is None
