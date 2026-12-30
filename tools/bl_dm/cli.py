@@ -3279,7 +3279,8 @@ def _start_followup_hard_stop(
         _print({"mode": "live" if progress.get("live") else "dry_run", "stopped_reason": "time_budget",
                 "hard_stop": True, "checked_count": len(checked), "checked": checked})
         sys.stdout.flush()
-        release = getattr(browser, "_release_home_lock", None)
+        target_browser = browser if browser is not None else progress.get("browser")
+        release = getattr(target_browser, "_release_home_lock", None)
         if callable(release):
             try:
                 release()
@@ -4848,17 +4849,20 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 _print(out)
                 return EXIT_OK
-            browser = _build_browser(args, config)
             budget_s = args.time_budget_sec
             if budget_s is None:
                 budget_s = float(os.environ.get("BL_DM_TIME_BUDGET_SEC", "").strip() or DEFAULT_FOLLOWUP_TIME_BUDGET_S)
             time_left: Callable[[], float] | None = None
-            progress: dict[str, Any] = {}
+            progress: dict[str, Any] = {"live": args.live, "checked": []}
             disarm: Callable[[], None] = lambda: None
+            browser: BlDmBrowser | None = None
             if budget_s > 0:
                 time_left = lambda: budget_s - (time.monotonic() - t_start)
-                disarm = _start_followup_hard_stop(time_left() + FOLLOWUP_HARD_GRACE_S, progress, browser)
+                # Arm before _build_browser and disarm after browser.close() so neither can hang past proc_timeout.
+                disarm = _start_followup_hard_stop(time_left() + FOLLOWUP_HARD_GRACE_S, progress, None)
             try:
+                browser = _build_browser(args, config)
+                progress["browser"] = browser
                 out = run_followup(
                     ledger=ledger,
                     config=config,
@@ -4901,8 +4905,9 @@ def main(argv: list[str] | None = None) -> int:
                 _print({"error": f"page_error: {type(exc).__name__}: {first[:200]}"})
                 return EXIT_ERROR
             finally:
+                if browser is not None:
+                    browser.close()
                 disarm()
-                browser.close()
 
     if args.command == "video-backfill":
         with _open_ledger() as ledger:
