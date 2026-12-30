@@ -1720,7 +1720,7 @@ def test_letter_policy_constants_and_checks():
     assert coo_policy.COO_LETTER_SUBJECT_MAX == 120
     assert coo_policy.COO_LETTER_MESSAGE_MAX == 2000
     assert coo_policy.COO_LETTER_WINDOW_S == 3600
-    assert coo_policy.COO_LETTER_MAX_PER_WINDOW == 10
+    assert coo_policy.COO_LETTER_MAX_PER_WINDOW == 25
     assert issubclass(coo_policy.CooLetterRefused, coo_policy.CooRoleRefused)
     for role in coo_policy.COO_LETTER_ROLES:
         for kind in coo_policy.COO_LETTER_KINDS:
@@ -1737,17 +1737,17 @@ def test_letter_policy_constants_and_checks():
 def test_letter_rate_limit_fails_closed_on_unparseable_or_future_timestamps(stamp):
     rows = [
         {"id": i, "kind": "coo_letter_request", "payload": {"by_session": SID}, "ts": "2026-10-26T03:30:00Z"}
-        for i in range(1, 10)
+        for i in range(1, 25)
     ]
-    rows.append({"id": 10, "kind": "coo_letter_request", "payload": {"by_session": SID}, "ts": stamp})
+    rows.append({"id": 25, "kind": "coo_letter_request", "payload": {"by_session": SID}, "ts": stamp})
     reason = coo_policy.letter_rate_limit_reason(rows, SID, "2026-10-26T04:00:00Z")
     assert reason is not None and "rate limit" in reason
     # Rows from another COO session and coo_letter_done rows do not count against SID.
     other = [
-        {"id": 10, "kind": "coo_letter_request", "payload": {"by_session": "other-coo"}, "ts": stamp},
-        {"id": 11, "kind": "coo_letter_done", "payload": {"request_id": 1, "ok": True}, "ts": stamp},
+        {"id": 25, "kind": "coo_letter_request", "payload": {"by_session": "other-coo"}, "ts": stamp},
+        {"id": 26, "kind": "coo_letter_done", "payload": {"request_id": 1, "ok": True}, "ts": stamp},
     ]
-    assert coo_policy.letter_rate_limit_reason(rows[:9] + other, SID, "2026-10-26T04:00:00Z") is None
+    assert coo_policy.letter_rate_limit_reason(rows[:24] + other, SID, "2026-10-26T04:00:00Z") is None
 
 
 def test_letter_gate_queues_valid_requests_and_scopes_status_to_same_coo_session():
@@ -1848,7 +1848,7 @@ def test_letter_gate_refuses_11th_letter_in_an_hour():
     db_mod.register_cxo_session("coo", "coo-two", "contabo")
     t0 = "2026-10-26T04:00:00+00:00"
     with db_mod.get_conn() as conn:
-        for i in range(10):
+        for i in range(25):
             conn.execute(
                 "INSERT INTO events (task_id, actor, kind, payload, ts) "
                 "VALUES (NULL, 'coo_gate', 'coo_letter_request', ?, ?)",
@@ -1870,14 +1870,14 @@ def test_letter_gate_refuses_11th_letter_in_an_hour():
                 "session_id": SID,
                 "role": "cto",
                 "kind": "fyi",
-                "subject": "s10",
+                "subject": "s25",
                 "message": "m",
             },
             994,
             now="2026-10-26T04:30:00+00:00",
         )
-    assert len(_letter_events("coo_letter_request")) == 10
-    # Another COO session has its own 10/hour budget.
+    assert len(_letter_events("coo_letter_request")) == 25
+    # Another COO session has its own 25/hour budget.
     other = coo_gate.op_clevel_letter(
         {
             "op": "clevel_letter",

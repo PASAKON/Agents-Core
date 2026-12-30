@@ -18,6 +18,9 @@
 set -eo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+if [ "${1:-}" != "${1#tools/}" ] && [ ! -e "$1" ] && [ -f "$ROOT/$1" ]; then
+  set -- "$ROOT/$1" "${@:2}"
+fi
 PY="$ROOT/.venv/bin/python"
 [ -x "$PY" ] || PY="$(command -v python3)"
 if [ -x "$ROOT/.venv/Scripts/python.exe" ]; then

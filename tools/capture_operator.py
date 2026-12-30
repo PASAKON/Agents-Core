@@ -761,11 +761,32 @@ def _execute_shot_on_page(page: Any, shot: CaptureShot, out_dir: Path, fmt: str,
 
 
 def launch_browser(pw):
-    """Playwright headless shell, then full bundled Chromium, then installed Chrome where neither is downloaded."""
+    """Playwright headless shell, then full bundled Chromium, then installed Chrome where neither is downloaded.
+
+    On Linux/Contabo, strips DBUS_SESSION_BUS_ADDRESS and passes --disable-dbus so headless Chromium
+    never aborts on a dead session bus (SIGABRT dbus/bus.cc:1245).
+    """
     last_missing: Exception | None = None
-    for kwargs in ({"headless": True}, {"headless": True, "channel": "chromium"}, {"headless": True, "channel": "chrome"}):
+    extra_kw: dict[str, Any] = {}
+    if sys.platform.startswith("linux"):
+        extra_kw = {
+            "args": ["--no-sandbox", "--disable-dev-shm-usage", "--disable-dbus"],
+            "env": {k: v for k, v in os.environ.items() if k != "DBUS_SESSION_BUS_ADDRESS"},
+        }
+    for base in ({"headless": True}, {"headless": True, "channel": "chromium"}, {"headless": True, "channel": "chrome"}):
+        kwargs = {**base, **extra_kw}
         try:
             return pw.chromium.launch(**kwargs)
+        except TypeError:
+            if not extra_kw:
+                raise
+            try:
+                return pw.chromium.launch(**base)
+            except Exception as exc:  # noqa: BLE001
+                msg = str(exc)
+                if "Executable doesn't exist" not in msg and "is not found" not in msg:
+                    raise
+                last_missing = exc
         except Exception as exc:  # noqa: BLE001 -- playwright's Error type is only importable when it is installed
             msg = str(exc)
             if "Executable doesn't exist" not in msg and "is not found" not in msg:

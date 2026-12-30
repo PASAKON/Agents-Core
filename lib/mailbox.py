@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import json
 import os
+import pwd
 import re
 import secrets
 import stat
@@ -99,6 +100,24 @@ def _ts() -> str:
 
 LETTER_MODE = 0o640   # owner rw, group/ACL-named reader r, other nothing
 _TO_ROLE_RE = re.compile(r"[a-z][a-z_]*")
+
+
+def _chown_for_recipient(to_role: str, *paths: Path) -> None:
+    """When root writes into a `coo-<sid>` box, give ownership of that box, its
+    `read/` archive, and the letter file to `sompong` so `coo`'s own drain can
+    move letters into `read/` without PermissionError (zero cross-box access)."""
+    if to_role != "coo" or not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return
+    try:
+        uid = pwd.getpwnam("sompong").pw_uid
+    except (ImportError, KeyError, OSError):
+        return
+    for p in paths:
+        try:
+            if p.exists() and not p.is_symlink():
+                os.chown(p, uid, -1)
+        except OSError:
+            continue
 
 
 def send(
@@ -162,6 +181,9 @@ def send(
                     "kind": kind, "prio": prio, "read_at": None}
     box = _box(to_role, to_session_id, root)
     box.mkdir(parents=True, exist_ok=True)
+    read_dir = _read_box(box)
+    if to_role == "coo" and hasattr(os, "geteuid") and os.geteuid() == 0 and not read_dir.is_symlink():
+        read_dir.mkdir(exist_ok=True)
     letter = {
         "from": {"role": from_role, "session_id": from_session_id},
         "to": {"role": to_role, "session_id": to_session_id},
@@ -184,10 +206,12 @@ def send(
         # entry: a root-sent letter to SomPong (user sompong via the box's ACL)
         # was unreadable and stuck the waker for 12 days (task-4c7b0b9d).
         os.chmod(tmp, LETTER_MODE)
+        _chown_for_recipient(to_role, Path(tmp))
         os.replace(tmp, final)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+    _chown_for_recipient(to_role, box, read_dir, final)
     _log_meta(letter["sent_at"], f"{from_role}-{from_session_id}", f"{to_role}-{to_session_id}",
               kind if envelope else (kind or body_kind(body)), root)
     return final

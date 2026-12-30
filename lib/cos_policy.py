@@ -41,7 +41,7 @@ COS_LETTER_KINDS = ("question", "blocker", "report", "fyi")
 COS_LETTER_SUBJECT_MAX = 120
 COS_LETTER_MESSAGE_MAX = 2000
 COS_LETTER_WINDOW_S = 3600
-COS_LETTER_MAX_PER_WINDOW = 10
+COS_LETTER_MAX_PER_WINDOW = 25
 THAI_TZ = ZoneInfo("Asia/Bangkok")
 
 
@@ -183,7 +183,7 @@ def letter_rate_limit_reason(
     *,
     exclude_id: int | None = None,
 ) -> str | None:
-    """Return a refusal reason if `session_id` exceeds <=10 letters per hour."""
+    """Return a refusal reason if `session_id` exceeds <=25 letters per hour."""
     now_dt = _parse_ts(now) if now is not None else datetime.now(timezone.utc)
     if now_dt is None:
         now_dt = datetime.now(timezone.utc)

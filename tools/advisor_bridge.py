@@ -470,7 +470,17 @@ def default_coo_sender(subject: str, body: str, letter_id: str, *, do_wake: bool
     if not sid:
         print("advisor_bridge: no live coo session", file=sys.stderr)
         return False
-    mailbox.send("coo", sid, body, "system", "advisor-bridge", kind="message", subject=subject, letter_id=letter_id)
+    mailbox.send(
+        "coo",
+        sid,
+        body,
+        "system",
+        "advisor-bridge",
+        kind="report",
+        quiet=True,
+        subject=subject,
+        letter_id=letter_id,
+    )
     if do_wake:
         mail_wake.wake(f"coo-{sid}", "ADVISOR-BRIDGE")
     return True

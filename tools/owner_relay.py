@@ -460,7 +460,11 @@ def unread(box: str) -> list[tuple[float, str | None]]:
                     os.close(fd)
             except OSError:
                 continue
-            kind = "fyi" if mailbox.head_is_quiet(head) else mailbox._head_kind(head)
+            is_advisor = (
+                '"advisor-bridge"' in head
+                or '"advisor_bridge"' in head
+            )
+            kind = "fyi" if (mailbox.head_is_quiet(head) or is_advisor) else mailbox._head_kind(head)
             out.append((st.st_mtime, kind))
     except OSError:
         return out
