@@ -580,10 +580,14 @@ def plan_bl_line_oa_turn(
     author: str | None = None,
     facts_mode: str | None = None,
     row_id: int | str | None = None,
+    funnel_sink: Any = None,
+    peer_id: str = "",
+    occurred_at_utc: Any = None,
+    prior_funnel_events: Sequence[Mapping[str, Any]] = (),
 ) -> LineOaDecision:
     """Plan the next BLACK LIQUIDITY LINE OA LuNar reply or COS escalation (gated by outbound_facts)."""
     dec = _plan_bl_line_oa_turn_inner(messages, private_vars=private_vars)
-    return _apply_line_oa_facts_gate(
+    out = _apply_line_oa_facts_gate(
         dec,
         messages,
         channel_slug=channel_slug,
@@ -591,6 +595,25 @@ def plan_bl_line_oa_turn(
         facts_mode=facts_mode,
         row_id=row_id,
     )
+    if funnel_sink is not None and peer_id and out.mt5_id and out.broker in ("xm", "exness"):
+        try:
+            from datetime import datetime, timezone
+            from lib import cgo_funnel_events as cfe
+
+            cfe.record_account_submission(
+                platform="line",
+                channel_id=channel_slug,
+                peer_id=peer_id,
+                broker=out.broker,
+                account_id=out.mt5_id,
+                occurred_at_utc=occurred_at_utc or datetime.now(timezone.utc),
+                submit_surface="line_chat",
+                sink=funnel_sink,
+                prior_events=prior_funnel_events,
+            )
+        except Exception:  # noqa: BLE001 -- fail-closed telemetry must never alter chat delivery
+            pass
+    return out
 
 
 def _plan_bl_line_oa_turn_inner(

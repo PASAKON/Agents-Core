@@ -199,10 +199,12 @@ def _detect_broker(
 
 
 _ATTR_RANK = {
-    "exact_unique_clip_keyword": 3,
-    "fuzzy_unique_clip_keyword": 2,
+    "exact_unique_clip_keyword": 4,
+    "fuzzy_unique_clip_keyword": 3,
+    "comment_context_exact": 2,
     "generic_intent_keyword": 1,
 }
+_TIKTOK_VID_RE = re.compile(r"^\d{18,20}$")
 
 
 def match_keyword(text: str, cfg: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -419,11 +421,20 @@ def _scan_tiktok_comments(
             continue
         account = str(d.get("account") or default_channel or match["channel"]).strip().lstrip("@")
         vid = match.get("video_id")
-        if not vid and match["clip_id"] != UNATTRIBUTED_CLIP_ID:
+        clip_id = str(match["clip_id"])
+        attr_type = str(match["attribution_type"])
+        if not vid:
+            ctx_clean = context_text.strip()
+            if _TIKTOK_VID_RE.fullmatch(ctx_clean):
+                vid = ctx_clean
+                if clip_id == UNATTRIBUTED_CLIP_ID:
+                    clip_id = f"vid:{vid}"
+                    attr_type = "comment_context_exact"
+        if not vid and clip_id != UNATTRIBUTED_CLIP_ID:
             subj = str(d.get("subject") or "").strip()
             if subj in watermark_ids:
                 vid = subj
-        match = dict(match, channel=account or default_channel, video_id=vid)
+        match = dict(match, channel=account or default_channel, clip_id=clip_id, video_id=vid, attribution_type=attr_type)
         author_key = str(d.get("author") or f"row:{d.get('id')}")
         broker = _detect_broker(" ".join((comment_text, reason_text, reply_text, context_text)), None, broker_kws)
         ck = _record_clip_meta(clips, match)
@@ -949,12 +960,136 @@ def export_rebate_leads(
     return payload, target
 
 
+def export_cta_comment_funnel_events(
+    *,
+    comments_db: Path,
+    out_jsonl: Path,
+    cfg: Mapping[str, Any] | None = None,
+    default_channel: str = "black_liquidity",
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Read-only, idempotent `cta_comment_matched` emission from comment ledger (`actions.context`).
+
+    Fails closed when `CGO_FUNNEL_HMAC_KEY` is missing or unreadable without raising.
+    """
+    from lib import cgo_funnel_events as cfe
+    from tools.bl_dm.offense import classify_offense_interest
+
+    try:
+        key = cfe.load_hmac_key(env)
+    except cfe.MissingHmacKeyError as exc:
+        return {"ok": False, "emitted": 0, "inserted": 0, "reason": str(exc)}
+
+    eff_cfg = dict(cfg) if cfg is not None else load_keywords_config()
+    con, err = _open_sqlite_ro(comments_db)
+    if con is None:
+        return {"ok": False, "emitted": 0, "inserted": 0, "reason": err or "db_unavailable"}
+    try:
+        cols = _table_columns(con, "actions")
+        if "id" not in cols:
+            return {"ok": False, "emitted": 0, "inserted": 0, "reason": "missing_actions_table"}
+        wanted = ("id", "account", "subject", "kind", "status", "reason", "author", "context", "comment_text", "text", "text_norm", "created_at", "updated_at")
+        sel = [c for c in wanted if c in cols]
+        rows = con.execute(f"SELECT {', '.join(sel)} FROM actions").fetchall()
+    except sqlite3.Error as exc:
+        return {"ok": False, "emitted": 0, "inserted": 0, "reason": f"sqlite_error:{type(exc).__name__}"}
+    finally:
+        con.close()
+
+    sink = cfe.JsonlFunnelSink(out_jsonl)
+    emitted = 0
+    inserted = 0
+    skipped = 0
+    for r in rows:
+        d = dict(r)
+        if _norm_text(d.get("status")) != "sent" or _norm_text(d.get("kind")) not in ("reply", "dm"):
+            continue
+        author = str(d.get("author") or "").strip()
+        if not author:
+            skipped += 1
+            continue
+        ts_ev = _parse_ts_utc(d.get("created_at")) or _parse_ts_utc(d.get("updated_at"))
+        if ts_ev is None:
+            skipped += 1
+            continue
+        comment_text = str(d.get("comment_text") or "")
+        reason_text = str(d.get("reason") or "")
+        reply_text = str(d.get("text") or d.get("text_norm") or "")
+        context_text = str(d.get("context") or "").strip()
+
+        match: dict[str, Any] | None = None
+        for cand in (comment_text, reason_text, reply_text, context_text):
+            if cand:
+                match = _pick_higher_match(match, match_keyword(cand, eff_cfg))
+        if match is None and _norm_text(d.get("kind")) == "reply":
+            cls = classify_offense_interest(comment_text, reply_text=reply_text, reason=reason_text)
+            if cls.eligible:
+                match = {
+                    "channel": default_channel,
+                    "clip_id": UNATTRIBUTED_CLIP_ID,
+                    "video_id": None,
+                    "arm": "generic",
+                    "keyword": cls.matched_term or f"{cls.intent or 'rebate'}_reply",
+                    "attribution_type": "generic_intent_keyword",
+                }
+        if match is None:
+            continue
+
+        ch = cfe.canonicalize_channel(str(d.get("account") or default_channel or match["channel"]), tags_text=comment_text)
+        comment_id = str(d.get("subject") or d.get("id") or "").strip()
+        if not comment_id:
+            skipped += 1
+            continue
+        vid = match.get("video_id")
+        if vid and _TIKTOK_VID_RE.fullmatch(str(vid)):
+            link_method = "unique_keyword_exact"
+        elif _TIKTOK_VID_RE.fullmatch(context_text):
+            vid = context_text
+            link_method = "comment_context_exact"
+        else:
+            vid = None
+            link_method = "shared_magnet_keyword" if match["clip_id"] != UNATTRIBUTED_CLIP_ID else "unattributed_generic"
+
+        tier = "unique_kw" if match["attribution_type"] in ("exact_unique_clip_keyword", "fuzzy_unique_clip_keyword") else "generic_kw"
+        kw_raw = str(match.get("keyword") or "").strip()
+        kw_cta = kw_raw if kw_raw and not re.search(r"\d{5,14}|@", kw_raw) else None
+        ep_code = str(match["clip_id"]) if (vid and match["clip_id"] != UNATTRIBUTED_CLIP_ID and not str(match["clip_id"]).startswith("vid:")) else None
+        lh = cfe.compute_lead_hash("tiktok", ch, author, key=key)
+        res = cfe.emit_safe(
+            sink,
+            lambda ch=ch, comment_id=comment_id, ts_ev=ts_ev, lh=lh, vid=vid, ep_code=ep_code, kw_cta=kw_cta, link_method=link_method, tier=tier: {
+                "idempotency_key": cfe.build_idempotency_key("cta_comment_matched", channel_id=ch, comment_id=comment_id),
+                "occurred_at_utc": ts_ev.isoformat(),
+                "event_type": "cta_comment_matched",
+                "channel_id": ch,
+                "platform": "tiktok",
+                "lead_hash": lh,
+                "trader_hash": None,
+                "video_id": vid,
+                "ep_code": ep_code,
+                "keyword_cta": kw_cta,
+                "broker": None,
+                "campaign_code": None,
+                "link_method": link_method,
+                "props_json": {"attribution_tier": tier},
+            },
+        )
+        if res["emitted"]:
+            emitted += 1
+            if res["inserted"]:
+                inserted += 1
+        else:
+            skipped += 1
+    return {"ok": True, "emitted": emitted, "inserted": inserted, "skipped": skipped}
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Zero-model read-only rebate_leads.json exporter (#107)")
     ap.add_argument("--date", default=None, help="Bangkok date YYYY-MM-DD (default: today BKK)")
     ap.add_argument("--channel", default=None, help="channel slug (black_liquidity, mypasakon, or all)")
     ap.add_argument("--config", type=Path, default=DEFAULT_KEYWORDS_CONFIG, help="path to config/tiktok-keywords.yaml")
     ap.add_argument("--out", type=Path, default=None, help="output JSON path (default: state/cgo/daily/<date>/rebate_leads.json)")
+    ap.add_argument("--emit-funnel-events", type=Path, default=None, help="optional JSONL path for T003 cta_comment_matched events (fails closed if CGO_FUNNEL_HMAC_KEY absent)")
     ap.add_argument("--dry-run", action="store_true", help="print JSON without writing")
     args = ap.parse_args(argv)
     eff_date = args.date or datetime.now(BKK).strftime("%Y-%m-%d")
@@ -965,6 +1100,18 @@ def main(argv: list[str] | None = None) -> int:
     payload, target = export_rebate_leads(
         date_str=eff_date, out_path=args.out, keywords_config=args.config, channel=args.channel
     )
+    if args.emit_funnel_events is not None:
+        cfg_loaded = load_keywords_config(args.config)
+        src_cfg = cfg_loaded.get("sources") or {}
+        ch_key = str(args.channel or "black_liquidity").strip().lower()
+        c_db = _resolve_path(ROOT, str(src_cfg.get("comments_db") or "state/bl-comment-reply/ledger.sqlite3"))
+        f_res = export_cta_comment_funnel_events(
+            comments_db=c_db,
+            out_jsonl=args.emit_funnel_events,
+            cfg=cfg_loaded,
+            default_channel="black_liquidity" if ch_key == "all" else ch_key,
+        )
+        print(f"Funnel export: {f_res}")
     print(f"Wrote {target} (flags={payload['data_quality_flags']})")
     return 0
 

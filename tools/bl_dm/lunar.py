@@ -1841,6 +1841,10 @@ def plan_lunar_turn(
     folder: str = "",
     author: str | None = None,
     facts_mode: str | None = None,
+    funnel_sink: Any = None,
+    peer_id: str = "",
+    occurred_at_utc: Any = None,
+    prior_funnel_events: Sequence[Mapping[str, Any]] = (),
 ) -> LunarDecision:
     """Plan the next MoonieX LuNar Agent action for a TikTok DM conversation."""
     dec = _plan_lunar_turn_inner(
@@ -1851,13 +1855,32 @@ def plan_lunar_turn(
         channel_slug=channel_slug,
         folder=folder,
     )
-    return _apply_outbound_facts_gate(
+    out = _apply_outbound_facts_gate(
         dec,
         messages,
         channel_slug=channel_slug,
         author=author,
         facts_mode=facts_mode,
     )
+    if funnel_sink is not None and peer_id and out.mt5_id and out.broker in ("xm", "exness"):
+        try:
+            from datetime import datetime, timezone
+            from lib import cgo_funnel_events as cfe
+
+            cfe.record_account_submission(
+                platform="tiktok",
+                channel_id=channel_slug,
+                peer_id=peer_id,
+                broker=out.broker,
+                account_id=out.mt5_id,
+                occurred_at_utc=occurred_at_utc or datetime.now(timezone.utc),
+                submit_surface="tiktok_dm",
+                sink=funnel_sink,
+                prior_events=prior_funnel_events,
+            )
+        except Exception:  # noqa: BLE001 -- fail-closed telemetry must never alter chat delivery
+            pass
+    return out
 
 
 def _plan_lunar_turn_inner(
