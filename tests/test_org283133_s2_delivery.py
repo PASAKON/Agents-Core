@@ -482,6 +482,34 @@ def test_part_d_asleep_room_reloaded_once_running_and_idle_never_reloaded(monkey
     assert ("agent", "send") not in [c[0][:2] for c in calls]
 
 
+@pytest.mark.parametrize("stream", ["stderr", "stdout"])
+def test_part_d_a_room_without_a_session_yet_is_sent_to_without_a_reload(monkeypatch, tmp_path, stream):
+    """After a switch of provider Paseo has no session to reload; `agent send` opens the first one (PH af348bcd, 30 Dec)."""
+    import json
+    import types
+    from tools import paseo_ph
+
+    locks = tmp_path / "locks"
+    locks.mkdir(exist_ok=True)
+    aid = "3e19c142-7e4a-436b-b5e3-896e0ad7ed70"
+    (locks / "cgo-cc65047e.paseo").write_text(aid, encoding="utf-8")
+    calls = []
+
+    def fake(*args, timeout=20):
+        calls.append(args[:2])
+        if args[:2] == ("agent", "inspect"):
+            return types.SimpleNamespace(returncode=0, stdout=json.dumps({"id": aid, "Status": "closed", "Archived": False}), stderr="")
+        if args[:2] == ("agent", "reload"):
+            said = {"stdout": "", "stderr": "", stream: f"Agent {aid} cannot be refreshed because it lacks persistence"}
+            return types.SimpleNamespace(returncode=1, **said)
+        return types.SimpleNamespace(returncode=0, stdout="{}", stderr="")
+
+    monkeypatch.setattr(paseo_ph, "_run", fake)
+    res = paseo_ph.wake_detail("cc65047e", "ping", locks_dir=locks, role="cgo")
+    assert res["woke"] is True and res["reloaded"] is False and res["error"] is None
+    assert calls == [("agent", "inspect"), ("agent", "reload"), ("agent", "send")]
+
+
 def test_part_e_periodic_stuck_room_check_local_and_remote_never_reloads(monkeypatch, tmp_path):
     from tools import paseo_ph
 
