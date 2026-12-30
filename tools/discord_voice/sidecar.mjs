@@ -55,13 +55,17 @@ export function handleControlMessage(
         emit({ type: 'floor_denied', role, reason: grant.reason });
         return { handled: false, reason: grant.reason };
       }
+      let asyncStarted = false;
       try {
-        playAudio(role, msg.audioPath, msg.text ?? '');
+        const playRes = playAudio(role, msg.audioPath, msg.text ?? '');
+        asyncStarted = Boolean(playRes && typeof playRes === 'object' && playRes.async === true);
       } finally {
-        floorLock.releaseAgentFloor(role);
+        if (!asyncStarted) {
+          floorLock.releaseAgentFloor(role);
+        }
       }
-      emit({ type: 'spoke', role, consecutiveAgentTurns: grant.consecutiveAgentTurns });
-      return { handled: true, role, consecutiveAgentTurns: grant.consecutiveAgentTurns };
+      emit({ type: 'spoke', role, consecutiveAgentTurns: grant.consecutiveAgentTurns, async: asyncStarted });
+      return { handled: true, role, consecutiveAgentTurns: grant.consecutiveAgentTurns, async: asyncStarted };
     }
     case 'post_text': {
       const role = String(msg.role ?? 'cos').trim().toLowerCase();
@@ -133,6 +137,9 @@ export async function startSidecar(env = process.env) {
     player.on(AudioPlayerStatus.Idle, () => {
       floorLock.releaseAgentFloor(bot.role);
     });
+    player.on('error', () => {
+      floorLock.releaseAgentFloor(bot.role);
+    });
     clients.set(bot.role, client);
     players.set(bot.role, player);
 
@@ -182,8 +189,9 @@ export async function startSidecar(env = process.env) {
 
   const playAudio = (role, audioPath) => {
     const player = players.get(role);
-    if (!player || !audioPath) return;
+    if (!player || !audioPath) return { async: false };
     player.play(createAudioResource(audioPath));
+    return { async: true };
   };
 
   emit({

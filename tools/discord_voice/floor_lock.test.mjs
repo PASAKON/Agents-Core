@@ -154,3 +154,33 @@ test('sidecar handleControlMessage enforces packet filter and barge-in offline',
   assert.equal(bi.bargedIn, true);
   assert.deepEqual(stopped, ['cto']);
 });
+
+test('async AudioPlayer playback holds FloorLock against second bot and barges in mid-speech', () => {
+  const stopped = [];
+  const floorLock = new FloorLock({ stopPlayback: (r) => stopped.push(r) });
+
+  const spk1 = handleControlMessage(
+    { type: 'speak', role: 'cos', audioPath: '/tmp/cos.mp3', text: 'speaking live' },
+    { floorLock, playAudio: () => ({ async: true }) },
+  );
+  assert.equal(spk1.handled, true);
+  assert.equal(spk1.async, true);
+  assert.equal(floorLock.state().holder, 'cos');
+
+  // Second bot cannot talk over live async playback.
+  const spk2 = handleControlMessage(
+    { type: 'speak', role: 'cto', audioPath: '/tmp/cto.mp3', text: 'overlap' },
+    { floorLock, playAudio: () => ({ async: true }) },
+  );
+  assert.equal(spk2.handled, false);
+  assert.equal(spk2.reason, 'floor_held_by:cos');
+
+  // CEO speaking mid-playback immediately stops cos player (<200ms).
+  const barge = handleControlMessage(
+    { type: 'ceo_speaking_start', userId: CEO_ID },
+    { ceoUserId: CEO_ID, knownBotIds: [BOT_COS_ID], floorLock },
+  );
+  assert.equal(barge.bargedIn, true);
+  assert.deepEqual(stopped, ['cos']);
+  assert.equal(floorLock.state().holder, 'ceo');
+});

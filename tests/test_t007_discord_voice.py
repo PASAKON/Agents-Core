@@ -342,6 +342,36 @@ def test_serve_stdio_refuses_missing_isolated_key(tmp_path: Path):
     assert rc == 2
 
 
+def test_dispatch_ready_replies_emits_post_text_and_speak_on_path(tmp_path: Path):
+    import io
+
+    bdir = tmp_path / "voice-bridge"
+    bridge = bridge_mod.AdvisoryBridge(bdir)
+    write_private_json(
+        bdir / "replies" / "q-speak-1.json",
+        {
+            "role": "cto",
+            "full_text": "Full technical answer.",
+            "spoken_summary": "สรุปสั้นสองประโยคครับ",
+            "run_card_url": "https://terminal.mooniex.com/run#Q-20261230-2105-bbc0",
+        },
+    )
+    out = io.StringIO()
+
+    def _fake_tts(text: str, role: str, dest: Path) -> Path:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"ID3")
+        return dest
+
+    n = bridge_mod.dispatch_ready_replies(bridge, out, tts_fn=_fake_tts)
+    assert n == 1
+    msgs = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
+    assert [m["type"] for m in msgs] == ["post_text", "speak"]
+    assert msgs[0]["role"] == "cto" and "/run Card:" in msgs[0]["text"]
+    assert msgs[1]["role"] == "cto" and msgs[1]["audioPath"].endswith("q-speak-1-cto.mp3")
+    assert bridge_mod.dispatch_ready_replies(bridge, out, tts_fn=_fake_tts) == 0
+
+
 def test_node_floor_lock_and_sidecar_offline():
     test_file = ROOT / "tools" / "discord_voice" / "floor_lock.test.mjs"
     res = subprocess.run(

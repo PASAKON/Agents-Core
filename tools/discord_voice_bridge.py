@@ -487,6 +487,40 @@ def _emit_jsonl(stream: Any, payload: Mapping[str, Any]) -> None:
     stream.flush()
 
 
+def dispatch_ready_replies(
+    bridge: AdvisoryBridge,
+    out_stream: Any,
+    *,
+    tts_dir: Path | None = None,
+    tts_fn: Callable[[str, str, Path], Path] = synthesize_edge_tts,
+) -> int:
+    """Post full_text to Discord text channel AND synthesize spoken_summary via edge-tts for voice playback."""
+    audio_dir = (bridge.bridge_dir / "tts") if tts_dir is None else Path(tts_dir)
+    sent = 0
+    for reply in bridge.collect_ready_replies():
+        body = reply["full_text"]
+        if reply["run_card_url"]:
+            body = f"{body}\n/run Card: {reply['run_card_url']}"
+        _emit_jsonl(out_stream, {"type": "post_text", "role": reply["role"], "text": body})
+        audio_out = audio_dir / f"{reply['query_id']}-{reply['role']}.mp3"
+        try:
+            mp3_path = tts_fn(reply["spoken_summary"], reply["role"], audio_out)
+            _emit_jsonl(
+                out_stream,
+                {
+                    "type": "speak",
+                    "role": reply["role"],
+                    "audioPath": str(mp3_path),
+                    "text": reply["spoken_summary"],
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 -- text reply already delivered; log TTS degradation safely
+            _emit_jsonl(sys.stderr, {"type": "tts_degraded", "query_id": reply["query_id"], "error": type(exc).__name__})
+        bridge.mark_reply_dispatched(reply["query_id"])
+        sent += 1
+    return sent
+
+
 def serve_stdio(environ: Mapping[str, str] | None = None, *, bridge_dir: Path | None = None) -> int:
     """Run preflight, then supervise the Node v22 Discord sidecar over stdio JSONL."""
     env = os.environ if environ is None else environ
@@ -544,12 +578,7 @@ def serve_stdio(environ: Mapping[str, str] | None = None, *, bridge_dir: Path | 
                             "text": f"Query {qid} parked for {role} ({res['reason']}).",
                         },
                     )
-            for reply in bridge.collect_ready_replies():
-                body = reply["full_text"]
-                if reply["run_card_url"]:
-                    body = f"{body}\n/run Card: {reply['run_card_url']}"
-                _emit_jsonl(proc.stdin, {"type": "post_text", "role": reply["role"], "text": body})
-                bridge.mark_reply_dispatched(reply["query_id"])
+            dispatch_ready_replies(bridge, proc.stdin)
     finally:
         if proc.poll() is None:
             proc.terminate()
