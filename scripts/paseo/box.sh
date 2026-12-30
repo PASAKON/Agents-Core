@@ -66,7 +66,8 @@ fi
 secrets() {
   find "$1" \( -path "$HQ/Archive" -o -name node_modules -o -name .venv -o -name objects -path '*/.git/*' \
     -o -type d ! -readable ! -executable \
-    -o -type d ! -user "$(id -u)" ! -perm -0001 \) -prune -o \
+    -o -type d ! -user "$(id -u)" ! -perm -0001 \
+    -o -type d -name venv -exec test '!' -L '{}/pyvenv.cfg' -a -f '{}/pyvenv.cfg' ';' \) -prune -o \
     -type f \( -iname '.env' -o -iname '.env.*' -o -iname '*.env' -o -iname '*.key' -o -iname '*.pem' -o -iname '*.p12' \
     -o -iname '.git-credentials' -o -iname '.netrc' -o -iname 'rclone.conf' -o -iname 'credentials*.json' \
     -o -iname '.credentials.json' -o -iname 'auth.json' -o -iname '*oauth-token' -o -iname 'org-coo.json' \) \
