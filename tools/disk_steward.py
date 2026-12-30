@@ -151,8 +151,8 @@ class ProtectedPath(ValueError):
     """Permanent safety exclusion; requires human review before retrying."""
 
 
-def guard_path(path, *, cwds=None, in_use_image=False):
-    """Reject secrets, login state, Docker data, and live cwd ancestors.
+def guard_path(path, *, cwds=None, in_use_image=False, unit_dir=None):
+    """Reject secrets, login state, Docker data, locked/unit-referenced worktrees, and live cwd ancestors.
 
     PureWindowsPath stays lexical even on Unix. Archive/mooniex-vps protects
     secret names; Archive secret/key/presync bundles are protected in full.
@@ -179,6 +179,23 @@ def guard_path(path, *, cwds=None, in_use_image=False):
             raise ProtectedPath(f'NEVER: {path}')
     if 'tmp/claude-0' in text or 'docker/volumes' in text or 'docker/image' in text or 'docker/overlay2' in text:
         raise ProtectedPath(f'NEVER: {path}')
+    if not windows:
+        from tools import systemd_health
+        candidates = [p, *p.parents]
+        for cand in candidates:
+            if cand == Path('/'):
+                break
+            is_wt = cand.parent.name == 'worktrees' or (cand / '.git').is_file()
+            if not is_wt and unit_dir is None:
+                continue
+            if is_wt:
+                lock_reason = systemd_health.is_worktree_locked(cand)
+                if lock_reason is not None:
+                    raise ProtectedPath(f'NEVER: locked worktree {cand} ({lock_reason})')
+            if is_wt or cand == p:
+                units = systemd_health.systemd_unit_mentions_path(cand, unit_dir=unit_dir)
+                if units:
+                    raise ProtectedPath(f'NEVER: systemd unit {",".join(units)} references {cand}')
     for cwd in live_cwds() if cwds is None else cwds:
         c = PureWindowsPath(cwd) if windows else Path(cwd).resolve()
         if c == p or p in c.parents:
