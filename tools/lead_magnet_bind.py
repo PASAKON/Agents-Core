@@ -148,6 +148,52 @@ def save_config(path: Path, channels: Mapping[str, list[dict[str, Any]]]) -> Non
     os.replace(tmp, path)
 
 
+def drive_pdf_url(entry: Mapping[str, Any]) -> str:
+    """Build the shareable Google Drive view URL from a validated `drive_file_id`."""
+    return f"https://drive.google.com/file/d/{entry['drive_file_id']}/view"
+
+
+def resolve_binding(
+    channel: str,
+    keyword: str,
+    *,
+    lead_magnets_path: Path = DEFAULT_CONFIG,
+    clip_keywords_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Resolve a lead-magnet binding from `lead-magnets.yaml` (or a CMO-confirmed clip keyword alias).
+
+    Fail-safe: returns `None` on missing/bad YAML or unconfirmed clip keyword.
+    """
+    try:
+        slug = validate_channel(channel)
+        channels = load_config(lead_magnets_path)
+    except Exception:  # noqa: BLE001 -- bad/missing YAML falls back cleanly
+        return None
+    kw_norm = (keyword or "").strip().casefold()
+    if not kw_norm:
+        return None
+    for entry in channels.get(slug) or ():
+        if str(entry.get("keyword") or "").strip().casefold() == kw_norm:
+            return dict(entry)
+    try:
+        from lib import clip_keywords
+
+        hit = clip_keywords.match_unique_clip_keyword(
+            keyword,
+            channel=slug,
+            config_path=clip_keywords_path,
+            whole_only=True,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    if hit and clip_keywords.is_confirmed_ebook_entry(hit):
+        target_kw = str(hit.get("lead_magnet_keyword") or "").strip().casefold()
+        for entry in channels.get(slug) or ():
+            if target_kw and str(entry.get("keyword") or "").strip().casefold() == target_kw:
+                return dict(entry)
+    return None
+
+
 def bind_keyword(
     *,
     config_path: Path = DEFAULT_CONFIG,

@@ -37,7 +37,29 @@ settings:
 #     keyword: "คืนสเปรด86"
 #     intent: rebate
 #     fuzzy_aliases: ["BL86", "คืนเสปรด86"]
-unique_clip_keywords: []
+unique_clip_keywords:
+  - channel: black_liquidity
+    clip_id: K-20261230-005
+    video_id: null
+    arm: K-20261230-005
+    keyword: "ตรุษจีน88"
+    intent: rebate
+    fuzzy_aliases: []
+    route: rebate
+    enabled: true
+  - channel: mypasakon
+    clip_id: K-20261230-008
+    video_id: null
+    arm: K-20261230-008
+    keyword: "ทองตรุษจีน"
+    intent: value_magnet
+    fuzzy_aliases: []
+    # Pending CMO confirmation that this clip promises the same E-Book (`ชีททอง1`).
+    # Flip `ebook_confirmed: true` once CMO confirms; zero code edits needed.
+    route: sheet_gold_1
+    lead_magnet_keyword: "ชีททอง1"
+    ebook_confirmed: false
+    enabled: true
 
 # Generic overlapping keywords mapped to clip_id "unattributed_generic".
 generic_intent_keywords:
