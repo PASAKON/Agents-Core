@@ -1,7 +1,7 @@
-# Daily zero-model CGO viral-loop data pull + digest (06:30 Asia/Bangkok).
+# Daily zero-model CGO viral-loop data pull + digest (00:05 Asia/Bangkok).
 # Secrets load at spawn time via with-org-db-env.sh (infisical run Agents-Core prod).
 [Unit]
-Description=CGO Daily Zero-Model Viral-Loop Pull and Digest (06:30 TH)
+Description=CGO Daily Zero-Model Viral-Loop Pull and Digest (00:05 TH)
 After=network-online.target
 Wants=network-online.target
 

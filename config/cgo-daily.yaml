@@ -1,8 +1,8 @@
 # Daily zero-model CGO viral-loop pipeline config (shared CGO + CMO pipeline).
-# Schedule: pull + digest at 06:30 Asia/Bangkok; wake CGO at 08:50 Asia/Bangkok.
+# Schedule: pull + digest at 00:05 Asia/Bangkok; wake CGO at 08:50 Asia/Bangkok.
 # Competitor channels stay out of scope until CEO/COS confirm; rebate_leads.json wired (#107).
 timezone: Asia/Bangkok
-pull_schedule: "06:30"
+pull_schedule: "00:05"
 wake_schedule: "08:50"
 cgo_target_role: cgo
 cgo_preferred_sid: a5da7403

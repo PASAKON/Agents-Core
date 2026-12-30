@@ -1,4 +1,4 @@
-"""Offline tests for the zero-model daily CGO viral-loop pipeline (06:30 TH pull + digest + 08:50 TH wake)."""
+"""Offline tests for the zero-model daily CGO viral-loop pipeline (00:05 TH pull + digest + 08:50 TH wake)."""
 from __future__ import annotations
 
 import configparser
@@ -253,7 +253,7 @@ def test_wake_gate_silent_when_clean_wakes_on_failure_and_dedupes(tmp_path: Path
 
 def test_systemd_units_and_installer_lifecycle(tmp_path: Path) -> None:
     for fname, cal in (
-        ("org-cgo-daily.timer", "*-*-* 06:30:00 Asia/Bangkok"),
+        ("org-cgo-daily.timer", "*-*-* 00:05:00 Asia/Bangkok"),
         ("org-cgo-daily-wake.timer", "*-*-* 08:50:00 Asia/Bangkok"),
     ):
         cp = configparser.ConfigParser(interpolation=None, strict=False)
@@ -521,4 +521,187 @@ def test_intel_never_overwrites_good_latest_on_failure_or_older_date_and_wake_re
     assert latest_path.read_text(encoding="utf-8") == good_yaml
     assert d_older["step_statuses"]["intel_export_latest"]["status"] == "failed"
     assert "existing_latest_newer:2026-12-29>2026-12-28" == d_older["step_statuses"]["intel_export_latest"]["reason"]
+
+
+def test_elapsed_hour_maturity_iso_snowflake_and_pre_noon_date_only(tmp_path: Path) -> None:
+    cfg = _cfg()
+    date_str = "2026-12-30"
+    # 2026-12-30 00:05 TH == 2026-12-29 17:05 UTC
+    now_0005 = datetime(2026, 12, 29, 17, 5, tzinfo=timezone.utc)
+    # 2026-12-29 21:00 TH == 2026-12-29 14:00 UTC (only 3.08h before 00:05 TH!)
+    post_2100 = datetime(2026, 12, 29, 14, 0, tzinfo=timezone.utc)
+    sf_2100_vid = str((int(post_2100.timestamp()) << 32) | 0x12345678)
+    # Exact 71h old post (calendar delta = 3 or 4 depending on clock, NOT >=72h yet!)
+    post_71h = now_0005 - timedelta(hours=71)
+    # Exact 73h old post (>= 72h -> D+3 mature!)
+    post_73h = now_0005 - timedelta(hours=73)
+    # Exact 25h old post (>= 24h -> D+1 mature!)
+    post_25h = now_0005 - timedelta(hours=25)
+    # Exact 168h / 720h posts -> D+7 / D+30 mature
+    post_168h = now_0005 - timedelta(hours=168)
+    post_720h = now_0005 - timedelta(hours=720)
+
+    _write_json(tmp_path / "state" / "cgo" / "bl" / f"pull-{date_str}.json", {
+        "videos": [
+            {"video_id": "v_iso_2100", "post_time_utc": post_2100.isoformat().replace("+00:00", "Z"), "views": 500},
+            {"video_id": sf_2100_vid, "post_time_utc": "2026-12-29", "views": 600},
+            {"video_id": "v_date_only_prev", "post_time_utc": "2026-12-29", "views": 700},
+            {"video_id": "v_25h", "post_time_utc": post_25h.isoformat().replace("+00:00", "Z"), "views": 800},
+            {"video_id": "v_71h", "post_time_utc": post_71h.isoformat().replace("+00:00", "Z"), "views": 900},
+            {"video_id": "v_73h", "post_time_utc": post_73h.isoformat().replace("+00:00", "Z"), "views": 1200},
+            {"video_id": "v_168h", "post_time_utc": post_168h.isoformat().replace("+00:00", "Z"), "views": 2000},
+            {"video_id": "v_720h", "post_time_utc": post_720h.isoformat().replace("+00:00", "Z"), "views": 3000},
+        ],
+    })
+
+    d = cgo_daily.build_daily_digest(date_str=date_str, cfg=cfg, root=tmp_path, now=now_0005)
+    new_map = {x["video_id"]: x for x in d["new_clips"]}
+    d1_ids = {x["video_id"] for x in d["d1_due"]}
+    d3_ids = {x["video_id"] for x in d["d3_due"]}
+    d7_ids = {x["video_id"] for x in d["d7_due"]}
+    d30_ids = {x["video_id"] for x in d["d30_due"]}
+
+    # 21:00 TH posts (ISO and TikTok Snowflake ID) are ~3.08h old -> NOT D+1 mature
+    assert new_map["v_iso_2100"]["age_hours"] == 3.08
+    assert new_map["v_iso_2100"]["d1_mature"] is False
+    assert new_map[sf_2100_vid]["age_hours"] == 3.08
+    assert new_map[sf_2100_vid]["d1_mature"] is False
+    assert new_map[sf_2100_vid]["maturity_source"] == "elapsed_hours"
+    assert "v_iso_2100" not in d1_ids
+    assert sf_2100_vid not in d1_ids
+    # Date-only previous-day post at 00:05 TH (pre-noon) -> guarded, NOT D+1 mature
+    assert "v_date_only_prev" not in d1_ids
+    # >= 24h post IS D+1 mature
+    assert "v_25h" in d1_ids
+    # 71h post is NOT D+3 mature; 73h post IS D+3 mature
+    assert "v_71h" not in d3_ids
+    assert "v_73h" in d3_ids
+    assert "v_168h" in d7_ids
+    assert "v_720h" in d30_ids
+
+    # Re-evaluate at +24h (2026-12-30 17:05 UTC = 27.08h elapsed): now both 21:00 TH posts ARE D+1 mature
+    d_later = cgo_daily.build_daily_digest(
+        date_str=date_str, cfg=cfg, root=tmp_path, now=now_0005 + timedelta(hours=24)
+    )
+    later_d1_ids = {x["video_id"] for x in d_later["d1_due"]}
+    assert "v_iso_2100" in later_d1_ids
+    assert sf_2100_vid in later_d1_ids
+
+    # Re-evaluate at +72h (75.08h elapsed): now both 21:00 TH posts ARE D+3 mature
+    d_d3 = cgo_daily.build_daily_digest(
+        date_str=date_str, cfg=cfg, root=tmp_path, now=now_0005 + timedelta(hours=72)
+    )
+    later_d3_ids = {x["video_id"] for x in d_d3["d3_due"]}
+    assert "v_iso_2100" in later_d3_ids
+    assert sf_2100_vid in later_d3_ids
+
+
+def test_captcha_exit3_non_blocking_fallback_json_and_csv_plus_live_feeds(tmp_path: Path, monkeypatch: Any) -> None:
+    cfg = _cfg()
+    date_str = "2026-12-30"
+    # 2026-12-30 00:05 TH == 2026-12-29 17:05 UTC
+    now = datetime(2026, 12, 29, 17, 5, tzinfo=timezone.utc)
+    # Previous BL snapshot (JSON) pulled 24h earlier
+    _write_json(tmp_path / "state" / "cgo" / "bl" / "pull-2026-12-29.json", {
+        "pull_date": "2026-12-29",
+        "pulled_at_utc": "2026-12-28T17:05:00Z",
+        "videos": [{
+            "video_id": "v_bl_prev",
+            "post_time_utc": "2026-12-26T16:00:00Z",
+            "views": 1800,
+            "saves": 36,
+        }],
+    })
+    # Previous MPK snapshot (CSV only) from 2026-12-28
+    mpk_dir = tmp_path / "state" / "cgo" / "mpk"
+    mpk_dir.mkdir(parents=True, exist_ok=True)
+    (mpk_dir / "pull-2026-12-28.csv").write_text(
+        "video_id,post_time_utc,views,saves,traffic_search_pct\n"
+        "v_mpk_csv,2026-12-26T16:00:00Z,2500,50,11.5\n",
+        encoding="utf-8",
+    )
+
+    # Mock live #140 rebate_leads export + competitor_fetch (non-blocking)
+    def fake_rebate_leads(*, date_str: str, out_path: Path, **_: Any) -> tuple[dict[str, Any], Path]:
+        payload = {
+            "date": date_str,
+            "sources": {"tiktok_dm": {"status": "ok"}, "tiktok_comments": {"status": "ok"}},
+            "data_quality_flags": [],
+        }
+        _write_json(out_path, payload)
+        return payload, out_path
+
+    comp_payload = {
+        "schema_version": "competitor-fetch.v2.1",
+        "snapshot_date_th": date_str,
+        "sources": {"competitor_youtube": {"status": "ok"}, "competitor_tiktok": {"status": "awaiting_api_key"}},
+        "items": [{
+            "channel_id": "comp_a",
+            "platform": "yt_shorts",
+            "content_id": "yt_live_1",
+            "post_time_utc": "2026-12-28T08:00:00Z",
+            "views": 1900,
+            "likes": 88,
+        }],
+    }
+
+    def fake_comp_fetch(*, date_th: str | None = None, out_path: Path | None = None, **_: Any) -> dict[str, Any]:
+        if out_path is not None:
+            _write_json(out_path, comp_payload)
+        return comp_payload
+
+    monkeypatch.setattr("tools.rebate_leads_export.export_rebate_leads", fake_rebate_leads)
+    monkeypatch.setattr("tools.competitor_fetch.run_competitor_fetch", fake_comp_fetch)
+
+    alerts: list[tuple[str, str]] = []
+
+    def fake_run(cmd: list[str], *, timeout: float) -> Any:
+        if "--account" in cmd:
+            return SimpleNamespace(returncode=3, stdout="", stderr="CAPTCHA")
+        if "--channel" in cmd and "jadetally" in cmd:
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"summary": {"views": 999}}), stderr="")
+        return SimpleNamespace(returncode=2, stdout="", stderr="skip")
+
+    digest = cgo_daily.run_pull_pipeline(
+        date_str=date_str,
+        cfg=cfg,
+        root=tmp_path,
+        run_cmd=fake_run,
+        alert_sender=lambda s, b: alerts.append((s, b)) or True,
+        now=now,
+    )
+
+    # Pipeline succeeded non-blockingly with CAPTCHA fallback metadata
+    assert digest["studio_pull_status"] == "captcha_fallback"
+    assert digest["relay_login_needed"] is True
+    cap_map = {c["account"]: c for c in digest["captcha_channels"]}
+    assert set(cap_map.keys()) == {"black_liquidity", "mypasakon"}
+    assert cap_map["black_liquidity"]["fallback_format"] == "json"
+    assert cap_map["black_liquidity"]["fallback_date"] == "2026-12-29"
+    assert cap_map["black_liquidity"]["stale_hours"] == 24.0
+    assert cap_map["mypasakon"]["fallback_format"] == "csv"
+    assert cap_map["mypasakon"]["fallback_date"] == "2026-12-28"
+    assert cap_map["mypasakon"]["stale_hours"] == 48.0
+
+    # Prior snapshots loaded into accounts summary with stale flags and live #140 + YT feeds merged
+    assert digest["accounts"]["black_liquidity"]["is_stale_fallback"] is True
+    assert digest["accounts"]["black_liquidity"]["video_count"] == 1
+    assert digest["accounts"]["mypasakon"]["is_stale_fallback"] is True
+    assert digest["accounts"]["mypasakon"]["video_count"] == 1
+    assert digest["rebate_leads"]["available"] is True
+    assert digest["rebate_leads"]["sources"]["tiktok_dm"] == "ok"
+    assert digest["youtube"]["jadetally"]["available"] is True
+
+    # latest.yaml emitted from live competitor feed carries captcha_fallback + relay_login_needed flags
+    import yaml
+
+    latest_path = tmp_path / "state" / "cgo" / "daily-intel" / "latest.yaml"
+    assert latest_path.is_file()
+    latest_doc = yaml.safe_load(latest_path.read_text(encoding="utf-8"))
+    assert latest_doc["studio_pull_status"] == "captcha_fallback"
+    assert latest_doc["relay_login_needed"] is True
+    assert len(latest_doc["captcha_channels"]) == 2
+    assert len(alerts) == 2
+    assert all("relay_login_needed=true" in body for _, body in alerts)
+
 

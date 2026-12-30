@@ -1,8 +1,8 @@
 [Unit]
-Description=Run CGO daily zero-model viral-loop pull at 06:30 Asia/Bangkok
+Description=Run CGO daily zero-model viral-loop pull at 00:05 Asia/Bangkok
 
 [Timer]
-OnCalendar=*-*-* 06:30:00 Asia/Bangkok
+OnCalendar=*-*-* 00:05:00 Asia/Bangkok
 Persistent=true
 AccuracySec=30s
 
