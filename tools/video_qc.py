@@ -752,6 +752,514 @@ def measure_text_ink_width(text: str, font_path: Path | None, size_px: int) -> i
     return int(bb[2] - bb[0])
 
 
+_THAI_COMBINING_RE = re.compile(r"[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E]")
+_REAL_FOOTAGE_TAGS = frozenset({
+    "real_footage", "screen_record", "screen_recording", "mt5", "tradingview",
+    "live_chart", "real_chart", "real_web", "news_clip", "real_photo", "capture_pack",
+})
+
+
+def visible_base_char_count(text: str) -> int:
+    """Count visible horizontal base characters (stripping above/below Thai combining vowels & tone marks)."""
+    return len(_THAI_COMBINING_RE.sub("", (text or "").strip()))
+
+
+def _resolve_pill_font_path(channel_cfg: dict[str, Any], repo_root: Path | None = None) -> Path | None:
+    root = Path(repo_root or ROOT)
+    rels = ((channel_cfg.get("fonts") or {}).get("pill_font_rel_paths") or []) + [
+        "assets/fonts/Kanit-Bold.ttf",
+        "assets/fonts/mypasakon/Kanit-Bold.ttf",
+        "/usr/share/fonts/truetype/kanit/Kanit-Bold.ttf",
+        "/opt/MoonieXHQ/Work/mpk-ebook-30dec/fonts/Kanit-Bold.ttf",
+    ]
+    for rel in rels:
+        cand = Path(rel) if Path(rel).is_absolute() else root / str(rel)
+        if cand.is_file():
+            return cand
+    return None
+
+
+def estimate_or_measure_text_width_px(
+    text: str,
+    size_px: int,
+    *,
+    font_path: Path | None = None,
+    fallback_ratio: float = 0.62,
+) -> tuple[int, str]:
+    """Return (ink_width_px, method='pillow_truetype'|'base_char_estimate')."""
+    measured = measure_text_ink_width(text, font_path, size_px)
+    if measured is not None:
+        return measured, "pillow_truetype"
+    base_n = visible_base_char_count(text)
+    return int(math.ceil(base_n * float(size_px) * float(fallback_ratio))), "base_char_estimate"
+
+
+def auto_fit_pill_box(
+    text: str,
+    *,
+    font_size_px: int = 34,
+    min_w_px: int = 148,
+    max_w_px: int = 340,
+    pad_x_px: int = 22,
+    min_font_size_px: int = 22,
+    font_path: Path | None = None,
+    fallback_ratio: float = 0.62,
+) -> dict[str, Any]:
+    """Deterministic pre-render helper (CEO Q-20261230-0328-0c03):
+    1) Counts base characters + measures true ink width BEFORE placing text in a badge/pill.
+    2) Auto-expands container width up to max_w_px first; if still wider, auto-steps font_size_px down.
+    """
+    cur_size = int(font_size_px)
+    ink_w, method = estimate_or_measure_text_width_px(
+        text, cur_size, font_path=font_path, fallback_ratio=fallback_ratio,
+    )
+    needed_w = ink_w + 2 * int(pad_x_px)
+    while needed_w > int(max_w_px) and cur_size > int(min_font_size_px):
+        cur_size -= 1
+        ink_w, method = estimate_or_measure_text_width_px(
+            text, cur_size, font_path=font_path, fallback_ratio=fallback_ratio,
+        )
+        needed_w = ink_w + 2 * int(pad_x_px)
+    box_w = max(int(min_w_px), min(int(max_w_px), needed_w))
+    return {
+        "text": text,
+        "base_chars": visible_base_char_count(text),
+        "font_size_px": cur_size,
+        "ink_w_px": ink_w,
+        "pad_x_px": int(pad_x_px),
+        "box_w_px": box_w,
+        "fits": (ink_w + 2 * int(pad_x_px)) <= box_w,
+        "method": method,
+    }
+
+
+def check_text_box_overflow_gate(
+    *,
+    spec: dict[str, Any] | None,
+    timeline: dict[str, Any] | None,
+    channel_cfg: dict[str, Any],
+    rule_meta: dict[str, Any],
+    version: str,
+    repo_root: Path | None = None,
+) -> list[dict[str, Any]]:
+    """CEO Q-20261230-0328-0c03 Gate 2: BLOCK any bounded pill/badge/box whose text exceeds max_base_chars or box_w."""
+    min_pad_x = int(rule_meta.get("min_pad_x_px", 18))
+    default_sz = int(rule_meta.get("default_font_size_px", 34))
+    fb_ratio = float(rule_meta.get("fallback_px_per_base_char_ratio", 0.62))
+    font_p = _resolve_pill_font_path(channel_cfg, repo_root=repo_root)
+
+    candidates: list[dict[str, Any]] = []
+    for src in (spec, timeline):
+        if not isinstance(src, dict):
+            continue
+        for key in ("text_boxes", "drawn_boxes", "pills", "overlays", "layers"):
+            seq = src.get(key)
+            if isinstance(seq, list):
+                for idx, item in enumerate(seq):
+                    if isinstance(item, dict) and isinstance(item.get("text"), str) and item["text"].strip():
+                        if any(k in item for k in ("w", "box_w", "width", "max_base_chars")):
+                            row = dict(item)
+                            row.setdefault("_src", f"{key}[{idx}]")
+                            candidates.append(row)
+
+    findings: list[dict[str, Any]] = []
+    for row in candidates:
+        txt = row["text"].strip()
+        label = str(row.get("id") or row.get("_src") or "pill_box")
+        tr = _span(row)
+        tr_list = [tr[0], tr[1]] if tr is not None else row.get("time_range")
+        base_n = visible_base_char_count(txt)
+        max_chars = row.get("max_base_chars")
+        if max_chars is not None and base_n > int(max_chars):
+            findings.append(make_finding(
+                result="BLOCK",
+                rule_id="TEXT_BOX_OVERFLOW_GATE",
+                version=version,
+                scope="core",
+                shot_or_layer=label,
+                time_range=tr_list,
+                expected=f"visible base chars <= {int(max_chars)} before placing in box",
+                actual=f"{txt!r} has {base_n} base chars (> {int(max_chars)})",
+                method="pre_box_base_char_count",
+                owner="cmo",
+                fix_action="Shorten pill label or use auto_fit_pill_box() to expand box width.",
+            ))
+        raw_w = row.get("w", row.get("box_w", row.get("width")))
+        if raw_w is not None:
+            box_w = float(raw_w)
+            sz = int(row.get("font_size_px") or row.get("size_px") or default_sz)
+            pad_x = int(row.get("pad_x_px", min_pad_x))
+            ink_w, m_used = estimate_or_measure_text_width_px(
+                txt, sz, font_path=font_p, fallback_ratio=fb_ratio,
+            )
+            req_w = ink_w + 2 * pad_x
+            if req_w > box_w:
+                findings.append(make_finding(
+                    result="BLOCK",
+                    rule_id="TEXT_BOX_OVERFLOW_GATE",
+                    version=version,
+                    scope="core",
+                    shot_or_layer=label,
+                    time_range=tr_list,
+                    expected=f"ink_w + 2*{pad_x}px <= box_w ({box_w:.0f}px)",
+                    actual=f"{txt!r} ({base_n} base chars @ {sz}px) needs {req_w}px (ink={ink_w}px) > box_w={box_w:.0f}px",
+                    method=m_used,
+                    owner="cmo",
+                    fix_action=f"Expand {label} width to >= {req_w}px via auto_fit_pill_box() or shorten text.",
+                ))
+
+    if candidates and not findings:
+        findings.append(make_finding(
+            result="PASS",
+            rule_id="TEXT_BOX_OVERFLOW_GATE",
+            version=version,
+            scope="core",
+            shot_or_layer="text_boxes",
+            time_range=None,
+            expected="all bounded pills/boxes fit text ink width + horizontal padding",
+            actual=f"checked {len(candidates)} bounded text box(es)",
+            method="text_box_overflow_gate",
+            owner="cmo",
+        ))
+    return findings
+
+
+def _is_real_footage_item(item: dict[str, Any]) -> bool:
+    if item.get("is_real_footage") is True:
+        return True
+    for k in ("kind", "type", "asset_type", "role", "source_kind", "chosen_type", "lane"):
+        v = str(item.get(k) or "").strip().lower()
+        if v in _REAL_FOOTAGE_TAGS:
+            return True
+    return False
+
+
+def scan_video_non_fullbleed_bars(
+    video_path: Path,
+    *,
+    sample_fps: float = 2.0,
+    edge_strip_px: int = 54,
+    top_strip_px: int = 180,
+    bottom_strip_px: int = 180,
+    max_flat_bar_std: float = 8.5,
+    max_flat_bar_luma: float = 38.0,
+    min_center_activity_std: float = 35.0,
+    min_flagged_span_s: float = 1.0,
+) -> list[dict[str, Any]]:
+    """Deterministic MP4 pixel-border scanner (CEO Q-20261230-0328-0c03):
+    Detects pillarboxed or letterboxed non-full-bleed footage spans directly from decoded frames.
+    """
+    import tempfile
+    from PIL import Image, ImageStat
+
+    spans: list[dict[str, Any]] = []
+    dt_s = 1.0 / float(sample_fps)
+    with tempfile.TemporaryDirectory(prefix="vqc_fb_") as tmpd:
+        out_pat = str(Path(tmpd) / "f_%05d.jpg")
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(video_path),
+            "-vf", f"fps={sample_fps}",
+            out_pat,
+        ]
+        subprocess.run(cmd, check=True, timeout=180)
+        frames = sorted(Path(tmpd).glob("f_*.jpg"))
+        flagged_samples: list[tuple[float, str]] = []
+        for idx, fp in enumerate(frames):
+            t_s = idx * dt_s
+            with Image.open(fp) as im:
+                gray = im.convert("L")
+                w, h = gray.size
+                ex = min(int(edge_strip_px), max(8, w // 12))
+                ty = min(int(top_strip_px), max(12, h // 8))
+                by = min(int(bottom_strip_px), max(12, h // 8))
+                c_box = (int(w * 0.14), int(h * 0.24), int(w * 0.86), int(h * 0.72))
+                c_stat = ImageStat.Stat(gray.crop(c_box))
+                c_std = float(c_stat.stddev[0])
+                if c_std < float(min_center_activity_std):
+                    continue
+                l_stat = ImageStat.Stat(gray.crop((0, int(h * 0.16), ex, int(h * 0.75))))
+                r_stat = ImageStat.Stat(gray.crop((w - ex, int(h * 0.16), w, int(h * 0.75))))
+                t_stat = ImageStat.Stat(gray.crop((int(w * 0.12), 0, int(w * 0.88), ty)))
+                b_stat = ImageStat.Stat(gray.crop((int(w * 0.12), h - by - 40, int(w * 0.88), h - 40)))
+
+                pillar = (
+                    l_stat.stddev[0] <= max_flat_bar_std
+                    and r_stat.stddev[0] <= max_flat_bar_std
+                    and l_stat.mean[0] <= max_flat_bar_luma
+                    and r_stat.mean[0] <= max_flat_bar_luma
+                )
+                letter_top = (
+                    t_stat.stddev[0] <= (max_flat_bar_std * 0.75)
+                    and t_stat.mean[0] <= max_flat_bar_luma
+                    and c_std >= (min_center_activity_std * 1.35)
+                )
+                letter_both = (
+                    t_stat.stddev[0] <= max_flat_bar_std
+                    and b_stat.stddev[0] <= max_flat_bar_std
+                    and t_stat.mean[0] <= max_flat_bar_luma
+                    and b_stat.mean[0] <= max_flat_bar_luma
+                )
+                if pillar or letter_both or letter_top:
+                    reasons = []
+                    if pillar:
+                        reasons.append(f"pillarbox(L_std={l_stat.stddev[0]:.1f},R_std={r_stat.stddev[0]:.1f})")
+                    if letter_both or letter_top:
+                        reasons.append(f"letterbox(T_std={t_stat.stddev[0]:.1f},B_std={b_stat.stddev[0]:.1f})")
+                    flagged_samples.append((t_s, "+".join(reasons)))
+
+        cur_start: float | None = None
+        cur_end: float | None = None
+        cur_reason = ""
+        for t_s, reason in flagged_samples:
+            if cur_start is None:
+                cur_start, cur_end, cur_reason = t_s, t_s + dt_s, reason
+            elif t_s <= (cur_end or 0.0) + dt_s * 0.55:
+                cur_end = t_s + dt_s
+            else:
+                if (cur_end - cur_start) >= float(min_flagged_span_s):
+                    spans.append({"start_s": round(cur_start, 2), "end_s": round(cur_end, 2), "reason": cur_reason})
+                cur_start, cur_end, cur_reason = t_s, t_s + dt_s, reason
+        if cur_start is not None and cur_end is not None and (cur_end - cur_start) >= float(min_flagged_span_s):
+            spans.append({"start_s": round(cur_start, 2), "end_s": round(cur_end, 2), "reason": cur_reason})
+    return spans
+
+
+def check_real_footage_fullbleed_gate(
+    *,
+    spec: dict[str, Any] | None,
+    timeline: dict[str, Any] | None,
+    format_cfg: dict[str, Any],
+    rule_meta: dict[str, Any],
+    version: str,
+    video_path: Path | None = None,
+    scan_video: bool = False,
+) -> list[dict[str, Any]]:
+    """CEO Q-20261230-0328-0c03 Gate 1: BLOCK any real-footage beat that is not 100% full-bleed."""
+    cw = float(format_cfg.get("width", 1080))
+    ch = float(format_cfg.get("height", 1920))
+    findings: list[dict[str, Any]] = []
+    checked_manifest = 0
+
+    for src in (spec, timeline):
+        if not isinstance(src, dict):
+            continue
+        for sk in ("shots", "segments", "scenes", "layers"):
+            seq = src.get(sk)
+            if not isinstance(seq, list):
+                continue
+            for idx, item in enumerate(seq):
+                if not isinstance(item, dict) or not _is_real_footage_item(item):
+                    continue
+                checked_manifest += 1
+                label, tr = _shot_label_and_range(item, idx)
+                if item.get("desktop_smart_zoom_establish") is True and item.get("ambient_backdrop_fullbleed") is True:
+                    continue
+                fit_mode = str(item.get("fit") or "").strip().lower()
+                box = item.get("box") or item.get("rect")
+                if fit_mode == "contain" or item.get("full_bleed") is False:
+                    findings.append(make_finding(
+                        result="BLOCK",
+                        rule_id="REAL_FOOTAGE_FULLBLEED_GATE",
+                        version=version,
+                        scope="channel",
+                        shot_or_layer=label,
+                        time_range=tr,
+                        expected=f"100% full-bleed cover [0, 0, {int(cw)}, {int(ch)}] (zero black bars)",
+                        actual=f"fit={fit_mode or 'unset'!r}, full_bleed={item.get('full_bleed')!r}",
+                        method="manifest_fullbleed_gate",
+                        owner="cmo",
+                        fix_action="Render real footage edge-to-edge with fit='cover' (or blurred ambient backdrop for 16:9 desktop establish).",
+                    ))
+                    continue
+                if isinstance(box, (list, tuple)) and len(box) == 4:
+                    bx, by, bw, bh = (float(v) for v in box)
+                    if abs(bx) > 2.0 or abs(by) > 2.0 or bw < (cw - 4.0) or bh < (ch - 4.0):
+                        findings.append(make_finding(
+                            result="BLOCK",
+                            rule_id="REAL_FOOTAGE_FULLBLEED_GATE",
+                            version=version,
+                            scope="channel",
+                            shot_or_layer=label,
+                            time_range=tr,
+                            expected=f"full-bleed box [0, 0, {int(cw)}, {int(ch)}]",
+                            actual=f"non-full-bleed box={[round(bx,1), round(by,1), round(bw,1), round(bh,1)]}",
+                            method="manifest_fullbleed_gate",
+                            owner="cmo",
+                            fix_action=f"Scale/crop real footage to full {int(cw)}x{int(ch)} canvas with zero pillarbox/letterbox margins.",
+                        ))
+
+    if scan_video and video_path is not None and Path(video_path).is_file():
+        bar_spans = scan_video_non_fullbleed_bars(
+            Path(video_path),
+            sample_fps=float(rule_meta.get("sample_fps", 2.0)),
+            edge_strip_px=int(rule_meta.get("edge_strip_px", 54)),
+            top_strip_px=int(rule_meta.get("top_strip_px", 180)),
+            bottom_strip_px=int(rule_meta.get("bottom_strip_px", 180)),
+            max_flat_bar_std=float(rule_meta.get("max_flat_bar_std", 8.5)),
+            max_flat_bar_luma=float(rule_meta.get("max_flat_bar_luma", 38.0)),
+            min_center_activity_std=float(rule_meta.get("min_center_activity_std", 35.0)),
+            min_flagged_span_s=float(rule_meta.get("min_flagged_span_s", 1.0)),
+        )
+        for spn in bar_spans:
+            findings.append(make_finding(
+                result="BLOCK",
+                rule_id="REAL_FOOTAGE_FULLBLEED_GATE",
+                version=version,
+                scope="channel",
+                shot_or_layer="video_frame_borders",
+                time_range=[spn["start_s"], spn["end_s"]],
+                expected="0 black pillarbox/letterbox bars on rendered footage",
+                actual=f"non-full-bleed border bars at {spn['start_s']:.1f}s..{spn['end_s']:.1f}s ({spn['reason']})",
+                method="mp4_border_bar_scan",
+                owner="cmo",
+                fix_action="Replace contain+pad black bars with full-bleed cover scaling (1080x1920 edge-to-edge).",
+            ))
+
+    if (checked_manifest > 0 or scan_video) and not findings:
+        findings.append(make_finding(
+            result="PASS",
+            rule_id="REAL_FOOTAGE_FULLBLEED_GATE",
+            version=version,
+            scope="channel",
+            shot_or_layer="real_footage",
+            time_range=None,
+            expected="100% full-bleed real footage (0 black border bars)",
+            actual=f"manifest_real_shots={checked_manifest}, video_scan={bool(scan_video)}",
+            method="real_footage_fullbleed_gate",
+            owner="cmo",
+        ))
+    return findings
+
+
+def check_presenter_wardrobe_rotation_gate(
+    *,
+    spec: dict[str, Any] | None,
+    timeline: dict[str, Any] | None,
+    channel_cfg: dict[str, Any],
+    rule_meta: dict[str, Any],
+    version: str,
+) -> list[dict[str, Any]]:
+    """CEO Q-20261230-0328-0c03 Gate 3: Enforce 4-preset raw 4K master MD5 provenance & consecutive-episode rotation."""
+    w_cfg = channel_cfg.get("wardrobe_presets") or {}
+    approved_md5s: dict[str, str] = {str(k): str(v).lower() for k, v in (w_cfg.get("approved_raw_4k_md5") or {}).items()}
+    if not approved_md5s:
+        return []
+
+    pres: dict[str, Any] | None = None
+    presenter_shots_present = False
+    for src in (spec, timeline):
+        if not isinstance(src, dict):
+            continue
+        if isinstance(src.get("presenter"), dict):
+            pres = dict(src["presenter"])
+        for sk in ("shots", "segments", "scenes", "layers"):
+            for it in (src.get(sk) or []):
+                if isinstance(it, dict) and (
+                    it.get("is_presenter") is True
+                    or str(it.get("kind") or it.get("type") or "").lower() in ("presenter", "lipsync", "aroll", "a_roll")
+                ):
+                    presenter_shots_present = True
+
+    if pres is None and not presenter_shots_present:
+        return []
+
+    findings: list[dict[str, Any]] = []
+    if pres is None:
+        return [make_finding(
+            result="BLOCK",
+            rule_id="PRESENTER_WARDROBE_ROTATION_GATE",
+            version=version,
+            scope="channel",
+            shot_or_layer="presenter",
+            time_range=None,
+            expected="presenter.{preset_id, raw_master_md5, previous_episode_preset_id} declared",
+            actual="presenter/lipsync shot present without presenter manifest block",
+            method="wardrobe_manifest_gate",
+            owner="cmo",
+            fix_action="Declare presenter preset_id (01..04) and raw_master_md5 from masters.json.",
+        )]
+
+    if pres.get("client_wardrobe_override") is True:
+        return [make_finding(
+            result="PASS",
+            rule_id="PRESENTER_WARDROBE_ROTATION_GATE",
+            version=version,
+            scope="channel",
+            shot_or_layer="presenter",
+            time_range=None,
+            expected="approved client wardrobe override",
+            actual="client_wardrobe_override=True",
+            method="wardrobe_manifest_gate",
+            owner="cmo",
+        )]
+
+    pid = str(pres.get("preset_id") or "").strip().zfill(2) if pres.get("preset_id") is not None else ""
+    raw_md5 = str(pres.get("raw_master_md5") or pres.get("md5") or "").strip().lower()
+    prev_pid = str(pres.get("previous_episode_preset_id") or "").strip().zfill(2) if pres.get("previous_episode_preset_id") else ""
+
+    if pid not in approved_md5s:
+        findings.append(make_finding(
+            result="BLOCK",
+            rule_id="PRESENTER_WARDROBE_ROTATION_GATE",
+            version=version,
+            scope="channel",
+            shot_or_layer="presenter.preset_id",
+            time_range=None,
+            expected=f"preset_id in {sorted(approved_md5s)}",
+            actual=f"preset_id={pid!r}",
+            method="wardrobe_manifest_gate",
+            owner="cmo",
+            fix_action="Pick one of the 4 approved 4K presenter presets (01, 02, 03, 04) from masters.json.",
+        ))
+    elif bool(rule_meta.get("require_raw_master_md5", True)):
+        exp_md5 = approved_md5s[pid]
+        if pres.get("from_raw_master") is False or raw_md5 != exp_md5:
+            findings.append(make_finding(
+                result="BLOCK",
+                rule_id="PRESENTER_WARDROBE_ROTATION_GATE",
+                version=version,
+                scope="channel",
+                shot_or_layer="presenter.raw_master_md5",
+                time_range=None,
+                expected=f"clean silent 4K raw master MD5 {exp_md5} for preset {pid} (no lipsync-on-lipsync)",
+                actual=f"raw_master_md5={raw_md5!r}, from_raw_master={pres.get('from_raw_master')!r}",
+                method="raw_master_md5_gate",
+                owner="cmo",
+                fix_action="Pull the original silent 4K master from Drive (masters.json) for fal_lipsync; never re-lipsync an old episode clip.",
+            ))
+
+    if bool(rule_meta.get("forbid_consecutive_same_preset", True)) and pid and prev_pid and pid == prev_pid:
+        findings.append(make_finding(
+            result="BLOCK",
+            rule_id="PRESENTER_WARDROBE_ROTATION_GATE",
+            version=version,
+            scope="channel",
+            shot_or_layer="presenter.rotation",
+            time_range=None,
+            expected=f"rotated preset != previous_episode_preset_id ({prev_pid})",
+            actual=f"consecutive repeat of preset {pid}",
+            method="wardrobe_rotation_gate",
+            owner="cmo",
+            fix_action=f"Rotate to another approved 4K preset in {sorted(k for k in approved_md5s if k != prev_pid)}.",
+        ))
+
+    if not findings:
+        findings.append(make_finding(
+            result="PASS",
+            rule_id="PRESENTER_WARDROBE_ROTATION_GATE",
+            version=version,
+            scope="channel",
+            shot_or_layer="presenter",
+            time_range=None,
+            expected="verified raw 4K master MD5 + rotated wardrobe preset",
+            actual=f"preset_id={pid}, prev={prev_pid or 'none'}, md5_ok=True",
+            method="wardrobe_manifest_gate",
+            owner="cmo",
+        ))
+    return findings
+
+
 def _boxes_overlap(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> bool:
     ax0, ay0, ax1, ay1 = a
     bx0, by0, bx1, by1 = b
@@ -1977,6 +2485,44 @@ def evaluate_qc(
             require_on_screen_when_timeline=bool(hv_meta.get("require_on_screen_texts_when_timeline", True)),
             require_manifest_coverage=bool(hv_meta.get("require_manifest_coverage", False)),
             forbid_public_links_and_codes=bool(hv_meta.get("forbid_public_links_and_codes", True)),
+        ))
+
+    # v1.3.0 (CEO Q-20261230-0328-0c03): 1) Full-bleed real footage, 2) Pre-box char/ink overflow, 3) 4-preset raw 4K rotation
+    fb_meta = rules.get("REAL_FOOTAGE_FULLBLEED_GATE") or {}
+    if fb_meta.get("enabled", False):
+        want_video_scan = bool(
+            sp.get("scan_fullbleed_frames")
+            or (isinstance(tl_data, dict) and tl_data.get("scan_fullbleed_frames"))
+            or (media_info is not None and float(media_info.get("duration_s") or 0.0) >= 3.0)
+        )
+        findings.extend(check_real_footage_fullbleed_gate(
+            spec=sp,
+            timeline=tl_data,
+            format_cfg=fmt_cfg,
+            rule_meta=fb_meta,
+            version=ver,
+            video_path=Path(video_path) if video_path else None,
+            scan_video=bool(want_video_scan and run_media_probes),
+        ))
+
+    tb_meta = rules.get("TEXT_BOX_OVERFLOW_GATE") or {}
+    if tb_meta.get("enabled", False):
+        findings.extend(check_text_box_overflow_gate(
+            spec=sp,
+            timeline=tl_data,
+            channel_cfg=ch_cfg,
+            rule_meta=tb_meta,
+            version=ver,
+        ))
+
+    wr_meta = rules.get("PRESENTER_WARDROBE_ROTATION_GATE") or {}
+    if wr_meta.get("enabled", False):
+        findings.extend(check_presenter_wardrobe_rotation_gate(
+            spec=sp,
+            timeline=tl_data,
+            channel_cfg=ch_cfg,
+            rule_meta=wr_meta,
+            version=ver,
         ))
 
     # Extra pluggable detectors (always wrapped fail-closed)
