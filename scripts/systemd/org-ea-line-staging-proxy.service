@@ -1,0 +1,29 @@
+[Unit]
+Description=MX-EA-LINE-01 Isolated Staging Webhook, LIFF Verify & Scoped Test Proxy (#161 Stage B)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+UMask=0027
+StateDirectory=org-ea-line-staging
+StateDirectoryMode=0750
+WorkingDirectory=/opt/MoonieXHQ/Agents/Core
+Environment=HOME=/root
+Environment=PYTHONUNBUFFERED=1
+Environment=ORG_HOST=contabo
+Environment=PYTHONPATH=/opt/MoonieXHQ/Agents/Core
+Environment=EA_LAB_BIND_HOST=127.0.0.1
+Environment=EA_LAB_BIND_PORT=18795
+Environment=EA_LAB_STAGING_DB=/var/lib/org-ea-line-staging/ea_lab_staging.sqlite3
+ExecStart=/usr/bin/python3 /opt/MoonieXHQ/Agents/Core/tools/infisical_setup.py run Agents-Core prod --as contabo -- /opt/MoonieXHQ/Agents/Core/.venv/bin/python -m tools.ea_line_staging_proxy serve
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+CPUQuota=30%
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target
