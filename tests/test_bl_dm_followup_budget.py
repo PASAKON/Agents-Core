@@ -129,3 +129,61 @@ def test_a_backlog_of_cold_threads_never_holds_up_one_that_is_due(tmp_path):
         browser = Browser()
         out = follow(ledger, browser, live=True)
         assert browser.sent == ["due_sooner", "due_later"] and out["followed_up_count"] == 2
+
+
+def test_hard_stop_releases_browser_assigned_later_in_progress(monkeypatch):
+    codes: list[int] = []
+    released: list[str] = []
+    monkeypatch.setattr(cli, "_hard_exit", codes.append)
+
+    class LateBrowser:
+        def _release_home_lock(self):
+            released.append("released")
+
+    progress: dict = {"checked": [], "sending": False, "live": False}
+    disarm = cli._start_followup_hard_stop(0.05, progress, None)
+    progress["browser"] = LateBrowser()
+    for _ in range(100):
+        if codes:
+            break
+        time.sleep(0.05)
+    disarm()
+    assert released == ["released"]
+    assert codes == [cli.EXIT_OK]
+
+
+def test_followup_arms_before_build_browser_and_disarms_after_close(tmp_path, monkeypatch):
+    events: list[str] = []
+
+    class FakeBrowser:
+        def close(self):
+            events.append("close")
+
+    def fake_arm(_seconds, progress, browser):
+        assert browser is None
+        events.append("arm")
+
+        def cancel():
+            events.append("disarm")
+
+        return cancel
+
+    def fake_build(_args, _cfg):
+        events.append("build")
+        return FakeBrowser()
+
+    def fake_run(**kw):
+        assert kw["progress"].get("browser") is not None
+        events.append("run")
+        return {"stopped_reason": "", "checked": [], "followed_up_count": 0}
+
+    with seed(tmp_path):
+        monkeypatch.setattr(cli, "load_config", lambda *_a, **_k: {})
+        monkeypatch.setattr(cli, "load_private_vars", lambda *_a, **_k: {})
+        monkeypatch.setattr(cli, "filter_due_followup_candidates", lambda cands, _now: (cands[:1], []))
+        monkeypatch.setattr(cli, "_start_followup_hard_stop", fake_arm)
+        monkeypatch.setattr(cli, "_build_browser", fake_build)
+        monkeypatch.setattr(cli, "run_followup", fake_run)
+        rc = cli.main(["followup", "--state-dir", str(tmp_path), "--limit", "1", "--time-budget-sec", "30"])
+    assert rc == cli.EXIT_OK
+    assert events == ["arm", "build", "run", "close", "disarm"]

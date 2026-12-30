@@ -2,10 +2,10 @@
 Description=Drain MoonieX Care Drive filing queue every 10 minutes (PM-20261227-039)
 
 [Timer]
-OnBootSec=3min
-OnUnitActiveSec=10min
+OnCalendar=*-*-* *:7/10:25
+RandomizedDelaySec=30s
 Persistent=true
-AccuracySec=30s
+AccuracySec=15s
 
 [Install]
 WantedBy=timers.target

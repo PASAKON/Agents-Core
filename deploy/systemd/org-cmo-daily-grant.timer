@@ -2,10 +2,10 @@
 Description=Run CMO Daily Standing Grant queue check every 5 minutes
 
 [Timer]
-OnBootSec=3min
-OnUnitActiveSec=5min
+OnCalendar=*-*-* *:4/5:47
+RandomizedDelaySec=25s
 Persistent=true
-AccuracySec=30s
+AccuracySec=10s
 
 [Install]
 WantedBy=timers.target

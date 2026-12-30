@@ -2,8 +2,9 @@
 Description=Run org-snapshot.service every 15 minutes (Org Mesh W1.7)
 
 [Timer]
-OnBootSec=2min
-OnUnitActiveSec=15min
+OnCalendar=*-*-* *:11/15:51
+RandomizedDelaySec=45s
+AccuracySec=15s
 Persistent=true
 
 [Install]

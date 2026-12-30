@@ -62,6 +62,7 @@ from lib import db
 from lib.config import host as get_host, self_host
 from runners.branch_poller import remote_pid_alive
 from tools import disk_queue, budget_queue
+from tools import systemd_health
 from tools import worktree as worktree_mod
 from tools.worker_reap import (_pid_alive, is_dispatched_here, is_local_row,
                                is_remote_row, row_host)
@@ -155,14 +156,24 @@ def _worktree_git_status(wt: Path) -> str | None:
     return r.stdout
 
 
+def _protected_worktree_reason(wt: Path) -> tuple[str, str] | None:
+    lock_reason = systemd_health.is_worktree_locked(wt)
+    if lock_reason is not None:
+        return "skipped_locked", f"worktree is locked ({lock_reason})"
+    units = systemd_health.systemd_unit_mentions_path(wt)
+    if units:
+        return "skipped_systemd_unit", f"referenced by systemd unit(s): {', '.join(units)}"
+    return None
+
+
 def _reclaim_worktree(task: dict, *, dry_run: bool) -> dict | None:
-    """Remove a terminal-status task's worktree unless it's dirty or missing.
+    """Remove a terminal-status task's worktree unless it's locked, unit-referenced, dirty, or missing.
 
     Reuses tools.worktree.remove_worktree — never reimplements the git
     plumbing. Returns None when there's nothing to reclaim (no worktree
     recorded, or the path is already gone). Otherwise a dict with an
-    `action` of 'removed' / 'would_remove' / 'skipped_dirty' /
-    'skipped_unverifiable' / 'error'.
+    `action` of 'removed' / 'would_remove' / 'skipped_locked' /
+    'skipped_systemd_unit' / 'skipped_dirty' / 'skipped_unverifiable' / 'error'.
     """
     wt_str = task.get("worktree")
     if not wt_str:
@@ -170,6 +181,14 @@ def _reclaim_worktree(task: dict, *, dry_run: bool) -> dict | None:
     wt = Path(wt_str)
     if not wt.exists():
         return None
+
+    protected = _protected_worktree_reason(wt)
+    if protected is not None:
+        action, reason = protected
+        print(f"[gc] skip worktree reclaim for {task['id']}: {reason} at {wt}",
+              file=sys.stderr)
+        return {"task_id": task["id"], "worktree": wt_str,
+                "action": action, "reason": reason}
 
     status = _worktree_git_status(wt)
     if status is None:
@@ -883,6 +902,9 @@ def _removal_check(t: dict, repo: Path) -> tuple[str, str | None, dict]:
     wt, problem = _verified_path(t)
     if wt is None:
         return "skipped_path_mismatch", problem, {}
+    protected = _protected_worktree_reason(wt)
+    if protected is not None:
+        return protected[0], protected[1], {}
     problem = _repo_problem(wt, repo)
     if problem:
         return "skipped_unverifiable", problem, {}

@@ -1470,16 +1470,30 @@ def tell_restarted(gap_s: float = 20, wait_s: float = 900) -> int:
             print("[paseo_ph] the daemon does not answer; nobody was told", file=sys.stderr)
             return 1
         time.sleep(3)
+    told = 0
+    closed = 0
     failed = 0
     for path in sorted(LOCKS_DIR.glob("*.paseo")):
         role, _, sid = path.stem.rpartition("-")
         if role == "coo":
             continue  # untagged text would run with the CEO's rights; its bridge sends the open messages again
-        got = wake(sid, RESTARTED, role=role)
-        print(f"[paseo_ph] {role}-{sid}: {'told' if got else 'closed' if got is None else 'NOT told'}")
-        failed += got is False
-        if got:
+        try:
+            detail = wake_detail(sid, RESTARTED, role=role)
+        except Exception as exc:  # noqa: BLE001 -- one broken room must not hide the others
+            detail = {"woke": False, "error": f"{type(exc).__name__}: {exc}"}
+        if detail is None:
+            closed += 1
+            print(f"[paseo_ph] {role}-{sid}: closed", flush=True)
+        elif detail.get("woke"):
+            told += 1
+            print(f"[paseo_ph] {role}-{sid}: told", flush=True)
             time.sleep(gap_s)
+        else:
+            failed += 1
+            reason = str(detail.get("error") or "").strip()
+            suffix = f" ({reason})" if reason else ""
+            print(f"[paseo_ph] {role}-{sid}: NOT told{suffix}", flush=True)
+    print(f"[paseo_ph] summary: told={told} closed={closed} not_told={failed}", flush=True)
     return 1 if failed else 0
 
 

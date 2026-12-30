@@ -162,7 +162,7 @@ def apply_channel_extra_keywords(
     extras = tuple(str(t).strip() for t in (preset.get("extra_keywords") or ()) if str(t).strip())
     if not extras:
         return reg
-    existing_norm = {normalize_th(t) for it in reg.intents for t in it.terms}
+    existing_norm = {normalize_th(t) for it in reg.intents if it.live for t in it.terms}
     missing = tuple(t for t in extras if normalize_th(t) not in existing_norm)
     if not missing:
         return reg
@@ -811,6 +811,8 @@ def classify(
     context: str = "",
     approved: frozenset[str] = frozenset(),
     live: bool = False,
+    keyword_only: bool = False,
+    keyword_allowlist: frozenset[str] = frozenset(),
 ) -> Decision:
     def skip(reason: str, unsure: bool = False) -> Decision:
         return Decision(c, "skipped", reason, unsure=unsure)
@@ -856,10 +858,22 @@ def classify(
         it, term, edits = hit
         if live and not it.live and it.short not in approved and it.name not in approved:
             return skip(f"intent_not_approved:{it.short}")
+        if keyword_only:
+            if not keyword_allowlist:
+                return skip("keyword_allowlist_empty")
+            if normalize_th(term) not in keyword_allowlist:
+                return skip(f"keyword_not_allowlisted:{term}")
+            if edits > 0:
+                return skip(f"keyword_fuzzy_blocked:{term}")
+            return Decision(c, "keyword", f"matched {term!r} (edits=0; allowlisted)",
+                            intent=it.name, term=term, edits=0, would_dm=False,
+                            dm_reason="keyword_only_no_dm")
         argues = is_argumentative(c.text)
         return Decision(c, "keyword", f"matched {term!r} (edits={edits})" + (f"; argues:{argues}" if argues else ""),
                         intent=it.name, term=term, edits=edits, would_dm=not argues,
                         dm_reason=f"no_dm_argumentative:{argues}" if argues else f"keyword:{term}")
+    if keyword_only:
+        return skip("keyword_only")
     phrase = shows_interest(c.text)
     if phrase:
         return Decision(c, "general", "no keyword; clear interest", would_dm=True, dm_reason=f"interest:{phrase}")
@@ -1274,6 +1288,18 @@ _BODY_DEFAULT = (
     "ทักมาทาง inbox ได้เลยครับ เดี๋ยวแอดมินตอบให้", "inbox เปิดอยู่ครับ ทักมาคุยกันได้เลย",
     "รบกวนทัก inbox มาก่อนนะครับ เดี๋ยวดูให้", "อยากคุยต่อ ทักมาที่ inbox ได้เลยครับ", "คุยกันต่อใน inbox ได้เลยนะครับ",
 )
+# Personal-account voice for @mypasakon fixed keyword replies (no แอดมิน / ทีมงาน, no links/codes).
+_PERSONAL_OPEN = ("ยินดีครับ", "ได้เลยครับ", "ขอบคุณที่สนใจครับ", "ครับผม", "ขอบคุณที่ทักมาครับ", "สวัสดีครับ", "")
+_PERSONAL_BODY_DEFAULT = (
+    "ทัก inbox มาได้เลยครับ เดี๋ยวผมส่งให้",
+    "ส่งข้อความมาที่ inbox ได้เลยครับ เดี๋ยวผมดูแลต่อให้",
+    "ทักมาทาง inbox ได้เลยครับ เดี๋ยวผมส่งรายละเอียดให้",
+    "inbox เปิดอยู่ครับ ทักมาได้เลย เดี๋ยวผมส่งต่อให้",
+    "รบกวนทัก inbox มาก่อนครับ เดี๋ยวผมส่งให้ในนั้น",
+    "คุยต่อทาง inbox ได้เลยครับ ผมรอตอบให้อยู่",
+    "ถ้าสะดวกทัก inbox มาได้เลยครับ เดี๋ยวผมส่งข้อมูลให้",
+    "ทักส่วนตัวมาที่ inbox ได้เลยครับ เดี๋ยวผมช่วยดูให้",
+)
 _GENERAL = (
     "ขอบคุณที่แชร์มุมมองนะครับ", "ขอบคุณที่ติดตามและคอมเมนต์ครับ", "ขอบคุณที่เข้ามาแลกเปลี่ยนครับ",
     "รับทราบครับ ขอบคุณที่บอกนะครับ", "ขอบคุณที่ดูคลิปครับ ถ้ามีคำถามเพิ่ม คอมเมนต์ไว้ได้เลยครับ",
@@ -1296,12 +1322,15 @@ class TemplateWriter:
 
     name = "template"
 
-    def __init__(self, rng: random.Random | None = None, *, tries: int = 80):
+    def __init__(self, rng: random.Random | None = None, *, tries: int = 80, personal_voice: bool = False):
         self.rng = rng or random.Random()
         self.tries = tries
+        self.personal_voice = personal_voice
 
     def _compose(self, kind: str, intent: str) -> str:
         if kind == "keyword":
+            if self.personal_voice:
+                return f"{self.rng.choice(_PERSONAL_OPEN)} {self.rng.choice(_PERSONAL_BODY_DEFAULT)}".strip()
             short = intent.split("/")[-1].strip().lower()
             body = self.rng.choice(_BODY_BY_INTENT.get(short, _BODY_DEFAULT))
             return f"{self.rng.choice(_OPEN)} {body} {self.rng.choice(_END)}".strip()
@@ -5169,6 +5198,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--keywords", type=Path, default=DEFAULT_KEYWORDS)
     p.add_argument("--inbox-replies", type=Path, default=DEFAULT_INBOX)
     p.add_argument("--no-model", action="store_true", help="templates only; spend nothing")
+    p.add_argument("--keyword-only", action="store_true",
+                   help="reply only to allowlisted exact keyword comments using fixed templates; skip general, "
+                        "non-allowlisted keywords, and interest-only comments (no DMs, no model calls)")
+    p.add_argument("--keyword-allowlist", default="",
+                   help="with --keyword-only: comma-separated allowed keyword terms (fail closed when empty)")
     p.add_argument("--no-dm-probe", action="store_true", help="dry-run: skip visiting user profiles to probe DM state")
     p.add_argument("--max-usd", type=float, default=DEFAULT_MAX_USD, help="spend cap for the writer model")
     p.add_argument("--model", default=MODEL)
@@ -5300,6 +5334,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.live_dm and not live:
         print("LIVE REFUSED: --live-dm only works together with --live", file=sys.stderr)
         return EXIT_LIVE_REFUSED
+    keyword_only = bool(getattr(args, "keyword_only", False))
+    if keyword_only and (args.live_dm or getattr(args, "offense_dm_first", False)):
+        print("LIVE REFUSED: --keyword-only cannot be combined with --live-dm or --offense-dm-first", file=sys.stderr)
+        return EXIT_LIVE_REFUSED
+    keyword_allowlist = frozenset(
+        normalize_th(t)
+        for t in str(getattr(args, "keyword_allowlist", "") or "").split(",")
+        if normalize_th(t)
+    )
     if live:
         refusal = check_live_gate(args.state_dir) or (check_live_dm_gate(args.state_dir) if args.live_dm else None)
         if refusal:
@@ -5311,9 +5354,13 @@ def main(argv: list[str] | None = None) -> int:
     clip = match_clip(args.clip_title, reg)
 
     writer: Any
-    writer_name = "template (--no-model)"
-    if args.no_model:
-        writer = TemplateWriter()
+    writer_name = (
+        f"template (--keyword-only, allowlist={','.join(sorted(keyword_allowlist)) or '<empty>'})"
+        if keyword_only
+        else "template (--no-model)"
+    )
+    if args.no_model or keyword_only:
+        writer = TemplateWriter(personal_voice=(keyword_only and ch_preset["account"] == "mypasakon"))
     else:
         gkey = load_gemini_api_key()
         okey = load_api_key()
@@ -5613,6 +5660,8 @@ def main(argv: list[str] | None = None) -> int:
                                     d_pre = classify(
                                         c_pre, reg=reg, clip=g_clip_pre, ledger=ledger_pre,
                                         account=args.account, context=ctx_pre, approved=approved_pre, live=True,
+                                        keyword_only=keyword_only,
+                                        keyword_allowlist=keyword_allowlist,
                                     )
                                     if d_pre.category in ("keyword", "general"):
                                         scanned_candidates += 1
@@ -5808,7 +5857,9 @@ def main(argv: list[str] | None = None) -> int:
                         if (ledger.get(args.account, c.comment_id, "reply") or {}).get("status") == STATUS_SENT
                     }
                 decisions = [classify(c, reg=reg, clip=g_clip, ledger=ledger, account=args.account, context=context,
-                                      approved=approved, live=live) for c in expanded_group]
+                                      approved=approved, live=live,
+                                      keyword_only=keyword_only,
+                                      keyword_allowlist=keyword_allowlist) for c in expanded_group]
                 g_props = propose(
                     decisions, writer=writer, ledger=ledger, account=args.account, blocks=blocks,
                     clip=g_clip, clip_title=g_title, extra_avoid=run_proposed_texts,
@@ -5917,7 +5968,7 @@ def main(argv: list[str] | None = None) -> int:
                                     comment_text=c_obj.text,
                                     source_comment_id=c_obj.comment_id,
                                     context=ctx_id,
-                                    use_llm=not bool(args.no_model),
+                                    use_llm=not bool(args.no_model or getattr(args, "keyword_only", False)),
                                     extra_avoid_openers=seen_dm_openers,
                                 )
                                 if out_dm.get("opener_text"):

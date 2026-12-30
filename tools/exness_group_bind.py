@@ -24,6 +24,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -38,8 +39,14 @@ CHECK_LEDGER = LEDGER.with_name("exness-group-check.jsonl")
 CLAUDEFLOW = Path("/opt/MoonieXHQ/Projects/MoonieX/ClaudeFlow")
 NODE = "/opt/node-v22/bin/node"
 MAX_PER_RUN = 10
+HUB_WAIT_MAX_S = 600.0
+HUB_WAIT_STEP_S = 15.0
 
 Exness = Callable[..., dict[str, Any]]
+
+
+class HubUnreachableError(RuntimeError):
+    """ORG_DB_URL is set and the Postgres hub did not answer within the wait window."""
 
 
 def call_exness(verb: str, *args: str) -> dict[str, Any]:
@@ -51,13 +58,47 @@ def call_exness(verb: str, *args: str) -> dict[str, Any]:
         return {"ok": False, "error": f"no answer (exit {proc.returncode})"}
 
 
-def crm_claims() -> dict[str, set[str]]:
-    """MT5 number -> the channels whose CRM cases name it as an Exness account."""
-    from lib import db
+def crm_claims(
+    *,
+    wait_max_s: float = HUB_WAIT_MAX_S,
+    wait_step_s: float = HUB_WAIT_STEP_S,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+) -> dict[str, set[str]]:
+    """MT5 number -> the channels whose CRM cases name it as an Exness account.
 
+    When ORG_DB_URL is set, waits up to `wait_max_s` (10 min) for the Postgres hub directly and
+    never falls back to lib.db's SQLite snapshot (which lacks crm_cases).
+    """
+    from lib import db, db_pg
+
+    sql = "SELECT channel_slug, mt5_account_id FROM crm_cases WHERE broker='exness' AND mt5_account_id<>''"
+    url = db.pg_url()
+    if url:
+        deadline = monotonic_fn() + max(0.0, float(wait_max_s))
+        rows = None
+        while True:
+            try:
+                conn = db_pg.get_pooled(url, timeout=db.HUB_CONNECT_TIMEOUT_S)
+                rows = conn.execute(sql).fetchall()
+                conn.commit()
+                break
+            except Exception as exc:
+                is_hub_err = isinstance(exc, db_pg.HubConnectError) or db_pg.is_operational_error(exc)
+                if not is_hub_err:
+                    raise
+                try:
+                    db_pg.evict(url)
+                except Exception:
+                    pass
+                remaining = deadline - monotonic_fn()
+                if remaining <= 0:
+                    raise HubUnreachableError("hub unreachable") from exc
+                sleep_fn(min(max(0.0, float(wait_step_s)), remaining))
+    else:
+        with db.get_conn(readonly=True) as conn:
+            rows = conn.execute(sql).fetchall()
     claims: dict[str, set[str]] = {}
-    with db.get_conn(readonly=True) as conn:
-        rows = conn.execute("SELECT channel_slug, mt5_account_id FROM crm_cases WHERE broker='exness' AND mt5_account_id<>''").fetchall()
     for channel, ports in (tuple(r) for r in rows):
         for port in re.findall(r"\d{5,14}", str(ports)):
             claims.setdefault(port, set()).add(str(channel))
@@ -147,9 +188,14 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.go and args.check:
         ap.error("--go and --check do not go together")
-    res = run(json.loads(CONFIG.read_text(encoding="utf-8")), crm_claims(), go=args.go, expect=args.expect)
-    if args.check and res["ok"]:
-        res["problems"] = standing(res)
+    try:
+        claims = crm_claims()
+    except HubUnreachableError:
+        res = {"ok": False, "error": "hub unreachable", "moved": [], "unclear": [], "problems": []}
+    else:
+        res = run(json.loads(CONFIG.read_text(encoding="utf-8")), claims, go=args.go, expect=args.expect)
+        if args.check and res["ok"]:
+            res["problems"] = standing(res)
     print(json.dumps({**res, "moved": len(res.get("moved", [])), "unclear": len(res.get("unclear", []))}))
     if (args.go or args.check) and (new := note(CHECK_LEDGER if args.check else LEDGER, res)):
         from tools.lunar_watch import tell_coo

@@ -1716,6 +1716,7 @@ def invoke_care_llm_turn(
     http_post_fn: HttpPostJsonFn | None = None,
     funnel_sink: Any = None,
     activation_fn: Any = None,
+    prior_funnel_events: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """Execute one Care turn via `LuNar Agno` primary (`/v1/chat/turn`), deterministic BL KB, or Gemini->OpenRouter."""
     del media_dir  # Staged media files are passed explicitly via `media_files` inline multimodal parts.
@@ -1834,6 +1835,36 @@ def invoke_care_llm_turn(
         if is_sg1_thread and not media_files and not _is_hard_backpay_or_qr(latest_in_joined):
             mpk_followup = _plan_mpk_sheet_gold1_followup(chron_msgs, latest_in_joined)
             if mpk_followup is not None:
+                reason_str = str(mpk_followup.get("reason") or "")
+                if reason_str.startswith("mpk_sheet_gold1_account_check:"):
+                    try:
+                        from lib import cgo_funnel_events as cfe
+
+                        eff_sink = funnel_sink if funnel_sink is not None else cfe.default_funnel_sink_from_env(env)
+                        if eff_sink is not None:
+                            mt5_id = reason_str.split(":", 1)[1].strip()
+                            all_in_text = "\n".join(
+                                str(m.get("text") or "") for m in chron_msgs if str(m.get("direction") or "") == "in"
+                            )
+                            has_xm = bool(_MPK_XM_RE.search(all_in_text))
+                            has_ex = bool(_MPK_EXNESS_RE.search(all_in_text))
+                            broker = "xm" if (has_xm and not has_ex) else ("exness" if (has_ex and not has_xm) else "")
+                            if broker and mt5_id:
+                                cfe.record_account_submission(
+                                    platform="line",
+                                    channel_id=profile.account_slug,
+                                    peer_id=customer_id,
+                                    broker=broker,
+                                    account_id=mt5_id,
+                                    occurred_at_utc=datetime.now(timezone.utc),
+                                    submit_surface="line_chat",
+                                    sink=eff_sink,
+                                    tags_text="ชีททอง1",
+                                    prior_events=prior_funnel_events,
+                                    env=env,
+                                )
+                    except Exception:  # noqa: BLE001 -- fail-closed telemetry must never alter chat delivery
+                        pass
                 return mpk_followup
 
     # Hard media/backpay/account-check escalations on BLACK LIQUIDITY stay zero-guess deterministic

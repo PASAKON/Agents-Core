@@ -761,6 +761,11 @@ def run_tick(
             claude_login_watch.tick(dry_run=dry_run)
         except Exception:
             pass
+        try:
+            from tools import systemd_health
+            systemd_health.tick(dry_run=dry_run)
+        except Exception:
+            pass
     sync_res = sync_hub_orders(reg, conn=hub_conn, now=now_dt) if not dry_run else {"imported": 0, "skipped": 0, "source_missing": False, "pm_ids": []}
     imported = int(sync_res.get("imported") or 0)
     tasks = reg.list_tasks()

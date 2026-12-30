@@ -2,10 +2,10 @@
 Description=Drain G2 clip breakdown and transcribe queue every 2 minutes
 
 [Timer]
-OnBootSec=1min
-OnUnitActiveSec=2min
+OnCalendar=*-*-* *:0/2:12
+RandomizedDelaySec=20s
 Persistent=true
-AccuracySec=30s
+AccuracySec=10s
 
 [Install]
 WantedBy=timers.target

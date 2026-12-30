@@ -2,8 +2,9 @@
 Description=Run quota-snapshot.service every 10 minutes (PLAN-auto-dispatch.md §3)
 
 [Timer]
-OnBootSec=2min
-OnUnitActiveSec=10min
+OnCalendar=*-*-* *:4/10:42
+RandomizedDelaySec=30s
+AccuracySec=15s
 Persistent=true
 
 [Install]

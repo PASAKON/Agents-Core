@@ -84,4 +84,4 @@ def test_worktree_refused(setup):
 
 def test_timer_contract():
     timer = (ROOT / 'deploy/systemd/org-disk-steward.timer').read_text()
-    assert all(s in timer for s in ('OnBootSec=10min', 'OnUnitActiveSec=30min', 'Persistent=true'))
+    assert all(s in timer for s in ('OnCalendar=*-*-* *:18/30:37', 'RandomizedDelaySec=60s', 'Persistent=true'))
