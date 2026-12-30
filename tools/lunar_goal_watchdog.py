@@ -24,6 +24,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import traceback
@@ -303,6 +304,186 @@ const acct = process.argv[1];
     return {"ok": False, "error": f"unsupported_broker:{b_clean}"}
 
 
+POST_SIGNUP_CHECKIN_MSG = "เป็นยังไงบ้างครับ ติดปัญหาตรงไหนให้แอดมินช่วยเหลือไหมครับ"
+_VERIFIED_STAGES = frozenset({"verified_active", "first_trade_detected", "rebate_cycle_complete"})
+_OUTBOUND_CRM_EVENTS = (
+    "followup_sent",
+    "outbound_msg",
+    "followup",
+    "reply",
+    "rebate_cycle_complete",
+    "approved_reply",
+    "exness_72h_checkin",
+    "dm_followup",
+)
+
+
+def _care_db_for_channel(channel_slug: str) -> Path | None:
+    slug = str(channel_slug or "").strip().lower()
+    if slug == "black_liquidity":
+        return Path("/opt/MoonieXHQ/Work/MoonieXCare/state/care_bl_runtime.db")
+    if slug == "mooniex":
+        return Path("/opt/MoonieXHQ/Work/MoonieXCare/state/care_runtime.db")
+    return None
+
+
+def _norm_match_name(value: str) -> str:
+    return " ".join(str(value or "").split()).strip().casefold()
+
+
+def sync_verified_to_care_db(
+    channel_slug: str,
+    platform_user_id: str,
+    display_name: str = "",
+    *,
+    care_db_path: Path | None = None,
+) -> bool:
+    """Best-effort sync `verified_done = 1` back into `care_followups` (`#164`), propagating to all sibling rows."""
+    if care_db_path is None and os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    db_file = care_db_path or _care_db_for_channel(channel_slug)
+    if db_file is None or not db_file.is_file():
+        return False
+    puid = str(platform_user_id or "").strip()
+    norm_dname = _norm_match_name(display_name)
+    if not puid and not norm_dname:
+        return False
+    now_iso = _utc_now_iso()
+    conn = sqlite3.connect(str(db_file), timeout=10.0)
+    try:
+        has_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='care_followups' LIMIT 1"
+        ).fetchone()
+        if not has_tbl:
+            return False
+        rows = conn.execute(
+            "SELECT customer_id, display_name, verified_done FROM care_followups"
+        ).fetchall()
+        matched_names: set[str] = {norm_dname} if norm_dname else set()
+        for r_cid, r_dname, _r_ver in rows:
+            if puid and str(r_cid or "").strip() == puid:
+                rn = _norm_match_name(str(r_dname or ""))
+                if rn:
+                    matched_names.add(rn)
+        to_mark = [
+            str(r_cid)
+            for r_cid, r_dname, r_ver in rows
+            if not int(r_ver or 0)
+            and (
+                (puid and str(r_cid or "").strip() == puid)
+                or (_norm_match_name(str(r_dname or "")) in matched_names and bool(_norm_match_name(str(r_dname or ""))))
+            )
+        ]
+        if not to_mark:
+            return False
+        ph = ",".join("?" for _ in to_mark)
+        with conn:
+            cur = conn.execute(
+                f"UPDATE care_followups SET verified_done = 1, updated_at = ? WHERE customer_id IN ({ph})",
+                (now_iso, *to_mark),
+            )
+            return cur.rowcount > 0
+    except Exception:  # noqa: BLE001 -- never break watchdog loop on sidecar DB
+        return False
+    finally:
+        conn.close()
+
+
+def _recent_cross_engine_outbound_hours(
+    crm_store: Any,
+    *,
+    case_id: Any,
+    channel_slug: str,
+    platform_user_id: str,
+    display_name: str,
+    ref_dt: datetime,
+    care_db_path: Path | None = None,
+) -> float | None:
+    """Return hours elapsed since most recent outbound message across CRM & Care DB, or None."""
+    latest: datetime | None = None
+
+    def _consider(raw_ts: Any) -> None:
+        nonlocal latest
+        dt = _parse_iso_utc(str(raw_ts or ""))
+        if dt is not None and (latest is None or dt > latest):
+            latest = dt
+
+    # 1. CRM events
+    if case_id is not None:
+        try:
+            is_pg = bool(getattr(crm_store, "_is_pg", False))
+            ph = "%s" if is_pg else "?"
+            placeholders = ",".join(ph for _ in _OUTBOUND_CRM_EVENTS)
+            sql = f"SELECT MAX(ts) FROM crm_events WHERE case_id = {ph} AND event_type IN ({placeholders})"
+            if is_pg:
+                with crm_store._connect_pg() as pconn:
+                    with pconn.cursor() as cur:
+                        cur.execute(sql, (case_id, *_OUTBOUND_CRM_EVENTS))
+                        row = cur.fetchone()
+                        if row and row[0]:
+                            _consider(row[0])
+            elif hasattr(crm_store, "_connect_sqlite"):
+                sconn = crm_store._connect_sqlite()
+                try:
+                    row = sconn.execute(sql, (case_id, *_OUTBOUND_CRM_EVENTS)).fetchone()
+                    if row and row[0]:
+                        _consider(row[0])
+                finally:
+                    sconn.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    # 2. Care DB (last_out_at / last_followup_at / care_outbox across sibling rows with same normalized display_name)
+    norm_dname = _norm_match_name(display_name)
+    db_file = care_db_path or (None if os.environ.get("PYTEST_CURRENT_TEST") else _care_db_for_channel(channel_slug))
+    if db_file is not None and db_file.is_file():
+        cconn = sqlite3.connect(str(db_file), timeout=10.0)
+        try:
+            sib_ids: set[str] = {platform_user_id} if platform_user_id else set()
+            matched_names: set[str] = {norm_dname} if norm_dname else set()
+            has_fu = cconn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='care_followups' LIMIT 1"
+            ).fetchone()
+            if has_fu:
+                fu_rows = cconn.execute(
+                    "SELECT customer_id, display_name, last_out_at, last_followup_at FROM care_followups"
+                ).fetchall()
+                for r_cid, r_dname, _lo, _lf in fu_rows:
+                    scid = str(r_cid or "").strip()
+                    rn = _norm_match_name(str(r_dname or ""))
+                    if scid == platform_user_id and rn:
+                        matched_names.add(rn)
+                for r_cid, r_dname, r_lo, r_lf in fu_rows:
+                    scid = str(r_cid or "").strip()
+                    rn = _norm_match_name(str(r_dname or ""))
+                    if scid == platform_user_id or (rn and rn in matched_names):
+                        if scid:
+                            sib_ids.add(scid)
+                        _consider(r_lo)
+                        _consider(r_lf)
+            has_ob = cconn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='care_outbox' LIMIT 1"
+            ).fetchone()
+            if has_ob:
+                for r_rid, r_rdn, r_ts in cconn.execute(
+                    "SELECT recipient_id, recipient_display_name, COALESCE(sent_at, created_at) "
+                    "FROM care_outbox WHERE state != 'dropped'"
+                ).fetchall():
+                    if str(r_rid or "").strip() in sib_ids or (
+                        _norm_match_name(str(r_rdn or "")) in matched_names
+                        and bool(_norm_match_name(str(r_rdn or "")))
+                    ):
+                        _consider(r_ts)
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            cconn.close()
+
+    if latest is None:
+        return None
+    return (ref_dt - latest).total_seconds() / 3600.0
+
+
 def build_problem_aware_message(
     *,
     waiting_for: str,
@@ -310,14 +491,18 @@ def build_problem_aware_message(
     blocker_code: str,
     followup_round: int,
     mt5_id: str = "",
+    verified_or_signed_up: bool = False,
 ) -> str:
-    """Return human-voice Thai proactive care message matching `lunar_proactive_goal_engine_spec.md` §3."""
+    """Return human-voice Thai proactive care message matching `lunar_proactive_goal_engine_spec.md` §3.
+
+    CEO 2026-12-30 17:19 TH (`#164`): after signup/verification, NEVER ask 'ยังสนใจอยู่ไหมครับ'
+    or 'สะดวกเทรดโบรกไหน'; use ONLY `POST_SIGNUP_CHECKIN_MSG`.
+    """
+    if verified_or_signed_up or bool(str(mt5_id or "").strip()) or waiting_for == "first_trade":
+        return POST_SIGNUP_CHECKIN_MSG
+
     if next_action_type == "exness_72h_checkin" or waiting_for == "exness_3d_approval":
-        return (
-            "เป็นไงบ้างครับ ได้รับอีเมลยืนยันจากทาง Exness แล้วหรือยังครับ "
-            "ถ้าได้รับแล้วลองเปิดบัญชี MT4/MT5 ใหม่ส่งมาให้แอดมินตรวจสอบได้เลยนะครับ "
-            "พอเริ่มเทรดแล้วก็จะได้รับเงินคืนรีเบตเลยครับ"
-        )
+        return POST_SIGNUP_CHECKIN_MSG
 
     if waiting_for == "blocker_resolution":
         if blocker_code == "exness_bot_no_reason":
@@ -701,6 +886,12 @@ def run_goal_watchdog(
 
         # --- LANE A1: Silent Read-Only Trade Volume Check (0 LLM tokens) ---
         if act_type == "silent_api_trade_check":
+            if (
+                mt5_id
+                or str(case.get("outcome_status") or "").strip().lower() == "success"
+                or str(case.get("stage") or "").strip().lower() in _VERIFIED_STAGES
+            ):
+                sync_verified_to_care_db(c_slug, puid, dname)
             if not mt5_id or broker not in ("exness", "xm"):
                 crm_store.upsert_turn(
                     {
@@ -746,6 +937,7 @@ def run_goal_watchdog(
                     }
                 )
                 stats["first_trade_detected"] += 1
+                sync_verified_to_care_db(c_slug, puid, dname)
                 stats["items"].append({"case_id": case["case_id"], "event": "first_trade_detected", "mt5": mt5_id})
                 return
 
@@ -879,6 +1071,7 @@ def run_goal_watchdog(
                     }
                 )
                 stats["rebate_cycle_completed"] += 1
+                sync_verified_to_care_db(c_slug, puid, dname)
                 stats["items"].append({"case_id": case["case_id"], "event": "rebate_cycle_complete", "mt5": mt5_id})
                 return
 
@@ -918,11 +1111,36 @@ def run_goal_watchdog(
                 )
                 notify_coo_fn(alert_msg)
             stats["traded_but_no_rebate_alerts"] += 1
+            sync_verified_to_care_db(c_slug, puid, dname)
             stats["items"].append({"case_id": case["case_id"], "event": "traded_but_no_rebate_alert", "mt5": mt5_id})
             return
 
         # --- LANE B: Problem-Aware & Exness +72h Proactive Care Check-In ---
         if act_type in ("exness_72h_checkin", "dm_followup"):
+            is_verified_case = (
+                bool(mt5_id)
+                or str(case.get("outcome_status") or "").strip().lower() == "success"
+                or str(case.get("stage") or "").strip().lower() in _VERIFIED_STAGES
+            )
+            if is_verified_case:
+                sync_verified_to_care_db(c_slug, puid, dname)
+            # `#164` Iron Anti-Spam Cap: >=3 trailing outbound bubbles -> HARD STOP
+            if int(case.get("trailing_out_count") or 0) >= 3:
+                stats["items"].append({"case_id": case["case_id"], "event": "suppressed_trailing_out_cap"})
+                return
+            # `#164` Iron Anti-Spam Cap: <24h cross-engine outbound cooldown
+            elapsed_out_h = _recent_cross_engine_outbound_hours(
+                crm_store,
+                case_id=case.get("case_id"),
+                channel_slug=c_slug,
+                platform_user_id=puid,
+                display_name=dname,
+                ref_dt=ref_dt,
+            )
+            if elapsed_out_h is not None and elapsed_out_h < 24.0:
+                stats["silent_rescheduled"] += 1
+                stats["items"].append({"case_id": case["case_id"], "event": "suppressed_24h_cross_engine_cooldown"})
+                return
             cust_key = str(case.get("customer_id") or "")
             if cust_key and cust_key in messaged_customers:
                 # Anti-spam across linked platforms: never send 2 proactive messages to the same human in one sweep
@@ -974,6 +1192,7 @@ def run_goal_watchdog(
                 blocker_code=blocker,
                 followup_round=next_round,
                 mt5_id=mt5_id,
+                verified_or_signed_up=is_verified_case,
             )
             deliv = _deliver_with_cross_platform_fallback(
                 crm_store, case, text=care_msg, live_send=live_send, deliver_fn=deliver_fn

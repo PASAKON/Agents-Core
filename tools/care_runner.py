@@ -206,6 +206,30 @@ CLOSING_COMPLETION_STAGE_RE = re.compile(
     r"(?:^|:)(?:stage3|stage5|closing_sent)\b",
     re.IGNORECASE,
 )
+# `#164` Bi-directional verified detection & iron anti-spam constants (CEO 2026-12-30 17:19 TH).
+VERIFIED_CONFIRM_RE = re.compile(
+    r"(?:ยืนยันพอร์ต|ผูกพอร์ตเรียบร้อย|เริ่มได้รับเงินคืนรีเบต|อยู่ภายใต้พาร์ทเนอร์|"
+    r"อนุมัติเรียบร้อย|ผูกสำเร็จ|ได้รับสิทธิ์รีเบต|ผูกสิทธิ์เรียบร้อย)",
+    re.IGNORECASE,
+)
+POST_SIGNUP_CHECKIN_MSG = "เป็นยังไงบ้างครับ ติดปัญหาตรงไหนให้แอดมินช่วยเหลือไหมครับ"
+_VERIFIED_CRM_STAGES = frozenset({"verified_active", "first_trade_detected", "rebate_cycle_complete"})
+_OUTBOUND_CRM_EVENTS = (
+    "followup_sent",
+    "outbound_msg",
+    "followup",
+    "reply",
+    "rebate_cycle_complete",
+    "approved_reply",
+    "exness_72h_checkin",
+    "dm_followup",
+)
+_CROSS_ENGINE_COOLDOWN_HOURS = 24.0
+_TRAILING_OUT_HARD_CAP = 3
+_DEFAULT_CARE_CASE_DIRS = (
+    Path("/var/lib/org-care-cases"),
+    Path("/opt/MoonieXHQ/Work/MoonieXCare/state/cases"),
+)
 STANDALONE_PARTNER_CODE_RE = re.compile(
     r"^(?:898DY|MNVIP30|MNFUNDS|QPHQ7|1076642734510546315)$",
     re.IGNORECASE,
@@ -2386,6 +2410,311 @@ def run_hourly_batch(
     }
 
 
+def _norm_match_name(value: str) -> str:
+    return " ".join(str(value or "").split()).strip().casefold()
+
+
+def _load_default_crm_store() -> Any | None:
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return None
+    if not (os.environ.get("ORG_DB_URL") or "").strip():
+        return None
+    try:
+        from lib.crm.central_crm import CentralCrmStore
+
+        return CentralCrmStore()
+    except Exception:  # noqa: BLE001 -- best-effort sync; never break care loop
+        return None
+
+
+def _read_crm_verified_and_last_out(
+    crm_store: Any | None,
+) -> tuple[set[str], set[str], dict[str, datetime], dict[str, datetime]]:
+    verified_ids: set[str] = set()
+    verified_names: set[str] = set()
+    last_out_by_id: dict[str, datetime] = {}
+    last_out_by_name: dict[str, datetime] = {}
+    if crm_store is None:
+        return verified_ids, verified_names, last_out_by_id, last_out_by_name
+
+    def _note_out(key_map: dict[str, datetime], key: str, raw_ts: Any) -> None:
+        if not key or not raw_ts:
+            return
+        dt = _parse_iso_utc(str(raw_ts))
+        if dt is None:
+            return
+        prev = key_map.get(key)
+        if prev is None or dt > prev:
+            key_map[key] = dt
+
+    cases: list[Mapping[str, Any]] = []
+    identities: list[Mapping[str, Any]] = []
+    try:
+        cases, identities = crm_store._fetch_all_cases_and_identities()
+    except Exception:  # noqa: BLE001
+        return verified_ids, verified_names, last_out_by_id, last_out_by_name
+
+    ids_by_cust: dict[str, list[str]] = {}
+    for ident in identities:
+        cid_k = str(ident.get("customer_id") or "")
+        puid = str(ident.get("platform_user_id") or "").strip()
+        if cid_k and puid:
+            ids_by_cust.setdefault(cid_k, []).append(puid)
+
+    case_id_to_refs: dict[str, tuple[list[str], str]] = {}
+    for c in cases:
+        cust_id = str(c.get("customer_id") or "")
+        case_id = str(c.get("case_id") or "")
+        dname = _norm_match_name(str(c.get("display_name") or ""))
+        puids = list(ids_by_cust.get(cust_id, ()))
+        if case_id:
+            case_id_to_refs[case_id] = (puids, dname)
+        is_verified = (
+            bool(str(c.get("mt5_account_id") or "").strip())
+            or str(c.get("outcome_status") or "").strip().lower() == "success"
+            or str(c.get("stage") or "").strip().lower() in _VERIFIED_CRM_STAGES
+        )
+        if is_verified:
+            for puid in puids:
+                verified_ids.add(puid)
+            if dname:
+                verified_names.add(dname)
+        # Support stores/mocks that attach `last_outbound_at` directly on case rows.
+        if c.get("last_outbound_at"):
+            for puid in puids:
+                _note_out(last_out_by_id, puid, c.get("last_outbound_at"))
+            if dname:
+                _note_out(last_out_by_name, dname, c.get("last_outbound_at"))
+
+    # Query crm_events for real outbound timestamps across engines (both Postgres and SQLite).
+    try:
+        is_pg = bool(getattr(crm_store, "_is_pg", False))
+        ph = "%s" if is_pg else "?"
+        placeholders = ",".join(ph for _ in _OUTBOUND_CRM_EVENTS)
+        sql = f"SELECT case_id, ts FROM crm_events WHERE event_type IN ({placeholders})"
+        if is_pg:
+            with crm_store._connect_pg() as pconn:
+                with pconn.cursor() as cur:
+                    cur.execute(sql, _OUTBOUND_CRM_EVENTS)
+                    ev_rows = cur.fetchall()
+        elif hasattr(crm_store, "_connect_sqlite"):
+            sconn = crm_store._connect_sqlite()
+            try:
+                ev_rows = sconn.execute(sql, _OUTBOUND_CRM_EVENTS).fetchall()
+            finally:
+                sconn.close()
+        else:
+            ev_rows = []
+        for er in ev_rows:
+            cid_s = str(er["case_id"] if isinstance(er, Mapping) else er[0])
+            ts_v = er["ts"] if isinstance(er, Mapping) else er[1]
+            refs = case_id_to_refs.get(cid_s)
+            if not refs:
+                continue
+            puids, dname = refs
+            for puid in puids:
+                _note_out(last_out_by_id, puid, ts_v)
+            if dname:
+                _note_out(last_out_by_name, dname, ts_v)
+    except Exception:  # noqa: BLE001 -- best-effort cross-engine timestamp lookup
+        pass
+    return verified_ids, verified_names, last_out_by_id, last_out_by_name
+
+
+def _count_trailing_outbound(messages: Sequence[Mapping[str, Any]] | None) -> int:
+    count = 0
+    for m in reversed(list(messages or ())):
+        if not isinstance(m, Mapping):
+            continue
+        side = str(m.get("direction") or m.get("side") or m.get("role") or "").strip().lower()
+        if side in ("out", "self", "admin", "assistant"):
+            count += 1
+        elif side in ("in", "user", "peer", "customer"):
+            break
+    return count
+
+
+def _read_case_files_verified(
+    case_dirs: Sequence[Path] | None = None,
+) -> tuple[set[str], set[str]]:
+    """Scan persisted `*/case.json` files for verified customers or confirmed rebate/link replies."""
+    verified_ids: set[str] = set()
+    verified_names: set[str] = set()
+    if case_dirs is None:
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return verified_ids, verified_names
+        eff_dirs: tuple[Path, ...] = _DEFAULT_CARE_CASE_DIRS
+    else:
+        eff_dirs = tuple(Path(d) for d in case_dirs)
+    out_sides = frozenset({"out", "self", "admin", "assistant", "us"})
+    for base in eff_dirs:
+        if not base.is_dir():
+            continue
+        for cf in base.glob("*/case.json"):
+            if not cf.is_file() or cf.is_symlink():
+                continue
+            try:
+                data = json.loads(cf.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, Mapping):
+                continue
+            matched = (
+                bool(data.get("verified") is True)
+                or bool(str(data.get("mt5_account_id") or "").strip())
+                or str(data.get("stage") or "").strip().lower() in _VERIFIED_CRM_STAGES
+            )
+            if not matched:
+                for key in ("messages", "chat_on_screen"):
+                    for msg in data.get(key) or ():
+                        if not isinstance(msg, Mapping):
+                            continue
+                        side = str(
+                            msg.get("direction") or msg.get("side") or msg.get("from") or msg.get("role") or ""
+                        ).strip().lower()
+                        if side not in out_sides:
+                            continue
+                        if VERIFIED_CONFIRM_RE.search(str(msg.get("text") or "")):
+                            matched = True
+                            break
+                    if matched:
+                        break
+            if matched:
+                cid = str(data.get("customer_id") or "").strip()
+                dname = _norm_match_name(str(data.get("display_name") or ""))
+                if cid:
+                    verified_ids.add(cid)
+                if dname:
+                    verified_names.add(dname)
+    return verified_ids, verified_names
+
+
+def _count_db_trailing_outbound(
+    conn: sqlite3.Connection,
+    customer_ids: Sequence[str],
+    norm_name: str = "",
+) -> int:
+    cids = [c for c in dict.fromkeys(str(x or "").strip() for x in customer_ids) if c]
+    cid_set = set(cids)
+    last_in_dt: datetime | None = None
+    if cids:
+        ph = ",".join("?" for _ in cids)
+        last_in = conn.execute(
+            f"SELECT MAX(received_at) FROM care_queue WHERE customer_id IN ({ph})",
+            tuple(cids),
+        ).fetchone()
+        last_in_dt = _parse_iso_utc(str(last_in[0] or "")) if (last_in and last_in[0]) else None
+    out_rows = conn.execute(
+        "SELECT recipient_id, recipient_display_name, COALESCE(sent_at, created_at) "
+        "FROM care_outbox WHERE state != 'dropped' ORDER BY id DESC"
+    ).fetchall()
+    cnt = 0
+    for r_rid, r_rdn, r_ts in out_rows:
+        rid_match = str(r_rid or "").strip() in cid_set
+        name_match = bool(norm_name) and _norm_match_name(str(r_rdn or "")) == norm_name
+        if not (rid_match or name_match):
+            continue
+        out_dt = _parse_iso_utc(str(r_ts or ""))
+        if last_in_dt is not None and out_dt is not None and out_dt <= last_in_dt:
+            break
+        cnt += 1
+        if cnt >= 20:
+            break
+    return cnt
+
+
+def sync_verified_care_followups(
+    conn: sqlite3.Connection,
+    *,
+    crm_store: Any | None = None,
+    case_dirs: Sequence[Path] | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Bi-directionally mark `care_followups.verified_done = 1` from CRM, case.json, local history & siblings (`#164`)."""
+    _ensure_auxiliary_tables(conn)
+    eff_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+    crm_verified_ids, crm_verified_names, _lo_id, _lo_name = _read_crm_verified_and_last_out(crm_store)
+    case_verified_ids, case_verified_names = _read_case_files_verified(case_dirs)
+
+    all_rows = conn.execute(
+        "SELECT customer_id, display_name, verified_done FROM care_followups"
+    ).fetchall()
+    sib_ids_by_name: dict[str, list[str]] = {}
+    sibling_verified_names: set[str] = set()
+    unverified_rows: list[tuple[str, str, str]] = []
+    for r_cid, r_dname, r_ver in all_rows:
+        cid = str(r_cid or "")
+        dname = str(r_dname or "")
+        norm_name = _norm_match_name(dname)
+        if norm_name:
+            sib_ids_by_name.setdefault(norm_name, []).append(cid)
+            if int(r_ver or 0):
+                sibling_verified_names.add(norm_name)
+        if not int(r_ver or 0):
+            unverified_rows.append((cid, dname, norm_name))
+
+    all_outbox = conn.execute(
+        "SELECT recipient_id, recipient_display_name, payload_json FROM care_outbox WHERE state != 'dropped'"
+    ).fetchall()
+    outbox_verified_ids: set[str] = set()
+    outbox_verified_names: set[str] = set()
+    for r_rid, r_rdn, r_payload in all_outbox:
+        if VERIFIED_CONFIRM_RE.search(str(r_payload or "")):
+            rid_s = str(r_rid or "").strip()
+            rdn_n = _norm_match_name(str(r_rdn or ""))
+            if rid_s:
+                outbox_verified_ids.add(rid_s)
+            if rdn_n:
+                outbox_verified_names.add(rdn_n)
+
+    matched: list[dict[str, str]] = []
+    marked_cids: set[str] = set()
+    unverified_cid_set = {u[0] for u in unverified_rows}
+    for cid, dname, norm_name in unverified_rows:
+        if cid in marked_cids:
+            continue
+        sib_ids = sib_ids_by_name.get(norm_name, [cid]) if norm_name else [cid]
+        reason = ""
+        if any(sid in crm_verified_ids for sid in sib_ids if sid):
+            reason = "crm_platform_user_id"
+        elif any(sid in case_verified_ids for sid in sib_ids if sid):
+            reason = "case_json_customer_id"
+        elif norm_name and norm_name in sibling_verified_names:
+            reason = "sibling_verified_done"
+        elif norm_name and norm_name in crm_verified_names:
+            reason = "crm_display_name"
+        elif norm_name and norm_name in case_verified_names:
+            reason = "case_json_display_name"
+        elif any(sid in outbox_verified_ids for sid in sib_ids if sid) or (
+            norm_name and norm_name in outbox_verified_names
+        ):
+            reason = "care_outbox_verified_text"
+        else:
+            valid_sids = [sid for sid in sib_ids if sid]
+            if valid_sids:
+                ph = ",".join("?" for _ in valid_sids)
+                in_rows = conn.execute(
+                    f"SELECT text FROM care_queue WHERE customer_id IN ({ph})",
+                    tuple(valid_sids),
+                ).fetchall()
+                if any(VERIFIED_CONFIRM_RE.search(str(irow[0] or "")) for irow in in_rows):
+                    reason = "care_queue_verified_text"
+        if reason:
+            targets = [sid for sid in sib_ids if sid and sid in unverified_cid_set and sid not in marked_cids] or [cid]
+            ph = ",".join("?" for _ in targets)
+            with conn:
+                conn.execute(
+                    f"UPDATE care_followups SET verified_done = 1, updated_at = ? WHERE customer_id IN ({ph})",
+                    (eff_now, *targets),
+                )
+            if norm_name:
+                sibling_verified_names.add(norm_name)
+            for tcid in targets:
+                marked_cids.add(tcid)
+                matched.append({"customer_id": tcid, "display_name": dname, "reason": reason})
+    return {"checked": len(unverified_rows), "synced": len(matched), "matched": matched}
+
+
 def run_line_oa_followup_batch(
     *,
     db_path: Path | None = None,
@@ -2398,11 +2727,14 @@ def run_line_oa_followup_batch(
     read_oa_fn: Callable[..., dict[str, Any]] | None = None,
     drain_fn: Callable[..., dict[str, Any]] = care_outbox.drain_outbox_winbox,
     max_per_run: int = 5,
+    crm_store: Any | None = None,
+    case_dirs: Sequence[Path] | None = None,
     clock_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
 ) -> dict[str, Any]:
     """LINE OA +24h and +48h auto follow-up (`max 2`, hard stop at 2, reset to 0 on customer reply).
 
-    Strictly skips pending escalations, verified accounts, and held `@mooniex` rebate cases.
+    Strictly skips pending escalations, verified accounts, held `@mooniex` rebate cases, and
+    duplicate sibling rows sharing the same normalized `display_name`.
     Re-checks live OA chat (`last_direction == 'out'`) before sending so a customer who already
     replied never gets a stale follow-up.
     """
@@ -2419,21 +2751,86 @@ def run_line_oa_followup_batch(
             "followed_up_count": 0,
         }
 
+    eff_crm_store = crm_store if crm_store is not None else _load_default_crm_store()
     conn, outbox, _ = care_outbox.open_runtime(eff_db_path, account_slug=profile.account_slug)
     due_rows: list[dict[str, Any]] = []
+    suppressed: list[dict[str, Any]] = []
+    sync_res: dict[str, Any] = {"checked": 0, "synced": 0, "matched": []}
     try:
         _ensure_auxiliary_tables(conn)
+        sync_res = sync_verified_care_followups(conn, crm_store=eff_crm_store, case_dirs=case_dirs, now_utc=now_utc)
+        _v_ids, _v_names, crm_last_out_by_id, crm_last_out_by_name = _read_crm_verified_and_last_out(eff_crm_store)
         live_enabled = live_send and outbox.get_flag(care_outbox.SENDER_ENABLED_FLAG) != "false"
-        raw_cands = conn.execute(
+        all_fu_rows = conn.execute(
             """
             SELECT customer_id, display_name, followup_count, steps_sent, verified_done, is_rebate_hold, last_out_at, last_followup_at
             FROM care_followups
-            WHERE followup_count < 2
-              AND verified_done = 0
-              AND is_rebate_hold = 0
             ORDER BY last_out_at ASC
             """
         ).fetchall()
+        # Aggregate sibling rows sharing the same non-empty normalized display_name (`#164`).
+        sib_cids: dict[str, list[str]] = {}
+        sib_has_verified: set[str] = set()
+        sib_has_hold: set[str] = set()
+        sib_max_fu: dict[str, int] = {}
+        sib_recent_dts: dict[str, list[datetime]] = {}
+        for r in all_fu_rows:
+            cid_i = str(r[0])
+            norm_i = _norm_match_name(str(r[1] or ""))
+            if not norm_i:
+                continue
+            sib_cids.setdefault(norm_i, []).append(cid_i)
+            if int(r[4] or 0):
+                sib_has_verified.add(norm_i)
+            if int(r[5] or 0):
+                sib_has_hold.add(norm_i)
+            sib_max_fu[norm_i] = max(sib_max_fu.get(norm_i, 0), int(r[2] or 0))
+            dts_i = sib_recent_dts.setdefault(norm_i, [])
+            for raw_dt in (r[6], r[7]):
+                dt = _parse_iso_utc(str(raw_dt or ""))
+                if dt is not None:
+                    dts_i.append(dt)
+            crm_dt = crm_last_out_by_id.get(cid_i)
+            if crm_dt is not None:
+                dts_i.append(crm_dt)
+        for norm_i, crm_dt in crm_last_out_by_name.items():
+            sib_recent_dts.setdefault(norm_i, []).append(crm_dt)
+
+        outbox_ts_rows = conn.execute(
+            "SELECT recipient_id, recipient_display_name, COALESCE(sent_at, created_at) "
+            "FROM care_outbox WHERE state != 'dropped'"
+        ).fetchall()
+        outbox_latest_by_id: dict[str, datetime] = {}
+        outbox_latest_by_name: dict[str, datetime] = {}
+        for o_rid, o_rdn, o_ts in outbox_ts_rows:
+            odt = _parse_iso_utc(str(o_ts or ""))
+            if odt is None:
+                continue
+            rid_s = str(o_rid or "").strip()
+            rdn_n = _norm_match_name(str(o_rdn or ""))
+            if rid_s and (rid_s not in outbox_latest_by_id or odt > outbox_latest_by_id[rid_s]):
+                outbox_latest_by_id[rid_s] = odt
+            if rdn_n and (rdn_n not in outbox_latest_by_name or odt > outbox_latest_by_name[rdn_n]):
+                outbox_latest_by_name[rdn_n] = odt
+
+        raw_cands = [
+            r for r in all_fu_rows if int(r[2] or 0) < 2 and not int(r[4] or 0) and not int(r[5] or 0)
+        ]
+        # Deduplicate eligible candidates by non-empty normalized display_name (keep latest last_out_at).
+        best_cid_by_name: dict[str, tuple[datetime | None, str]] = {}
+        for r in raw_cands:
+            cid_i = str(r[0])
+            norm_i = _norm_match_name(str(r[1] or ""))
+            if not norm_i:
+                continue
+            lo_dt = _parse_iso_utc(str(r[6] or ""))
+            prev = best_cid_by_name.get(norm_i)
+            if prev is None or ((lo_dt or datetime.min.replace(tzinfo=timezone.utc)), cid_i) > (
+                (prev[0] or datetime.min.replace(tzinfo=timezone.utc)),
+                prev[1],
+            ):
+                best_cid_by_name[norm_i] = (lo_dt, cid_i)
+
         for r in raw_cands:
             cid, dname, fu_cnt, steps_sent, _ver, _hold, last_out_at, last_fu_at = (
                 str(r[0]),
@@ -2445,20 +2842,107 @@ def run_line_oa_followup_batch(
                 str(r[6] or ""),
                 str(r[7] or ""),
             )
-            # Skip any customer with an open/pending escalation
+            norm_name = _norm_match_name(dname)
+            group_cids = sib_cids.get(norm_name, [cid]) if norm_name else [cid]
+            if norm_name and norm_name in sib_has_verified:
+                suppressed.append(
+                    {"customer_id": cid, "display_name": dname, "followup_count": fu_cnt, "action": "suppressed_sibling_verified"}
+                )
+                continue
+            if norm_name and norm_name in sib_has_hold:
+                continue
+            # Sibling follow-up cap: if ANY row sharing this normalized display_name reached >=2, cap & suppress all.
+            if norm_name and sib_max_fu.get(norm_name, 0) >= 2:
+                ph = ",".join("?" for _ in group_cids)
+                with conn:
+                    conn.execute(
+                        f"UPDATE care_followups SET followup_count = 2, updated_at = ? WHERE customer_id IN ({ph})",
+                        (now_utc.isoformat(), *group_cids),
+                    )
+                suppressed.append(
+                    {
+                        "customer_id": cid,
+                        "display_name": dname,
+                        "followup_count": fu_cnt,
+                        "action": "suppressed_sibling_followup_cap",
+                    }
+                )
+                continue
+            # Skip any customer (or sibling row) with an open/pending escalation
+            ph = ",".join("?" for _ in group_cids)
             has_esc = conn.execute(
-                "SELECT 1 FROM care_escalations WHERE customer_id=? AND state='pending' LIMIT 1",
-                (cid,),
+                f"SELECT 1 FROM care_escalations WHERE customer_id IN ({ph}) AND state='pending' LIMIT 1",
+                tuple(group_cids),
             ).fetchone()
             if has_esc:
                 continue
             if profile.account_slug == "mooniex" and eff_hold_mooniex_rebate:
                 in_rows = conn.execute(
-                    "SELECT text FROM care_queue WHERE customer_id=? ORDER BY received_at DESC LIMIT 10",
-                    (cid,),
+                    f"SELECT text FROM care_queue WHERE customer_id IN ({ph}) ORDER BY received_at DESC LIMIT 10",
+                    tuple(group_cids),
                 ).fetchall()
                 if any(MOONIEX_REBATE_CASE_RE.search(str(ir[0] or "")) for ir in in_rows):
                     continue
+
+            # `#164` Iron Anti-Spam Cap: <24h cross-engine & sibling outbound cooldown
+            recent_dts = [
+                dt
+                for dt in (
+                    _parse_iso_utc(last_out_at),
+                    _parse_iso_utc(last_fu_at),
+                    crm_last_out_by_id.get(cid),
+                    crm_last_out_by_name.get(norm_name),
+                    outbox_latest_by_id.get(cid),
+                    outbox_latest_by_name.get(norm_name),
+                )
+                if dt is not None
+            ]
+            if norm_name:
+                recent_dts.extend(sib_recent_dts.get(norm_name, ()))
+                for scid in group_cids:
+                    odt_s = outbox_latest_by_id.get(scid)
+                    if odt_s is not None:
+                        recent_dts.append(odt_s)
+            if recent_dts and (now_utc - max(recent_dts)).total_seconds() / 3600.0 < _CROSS_ENGINE_COOLDOWN_HOURS:
+                suppressed.append(
+                    {
+                        "customer_id": cid,
+                        "display_name": dname,
+                        "followup_count": fu_cnt,
+                        "action": "suppressed_24h_cross_engine_cooldown",
+                    }
+                )
+                continue
+
+            # `#164` Iron Anti-Spam Cap: >=3 trailing outbound bubbles across all sibling rows in local care_outbox
+            db_trailing = _count_db_trailing_outbound(conn, group_cids, norm_name)
+            if db_trailing >= _TRAILING_OUT_HARD_CAP:
+                with conn:
+                    conn.execute(
+                        f"UPDATE care_followups SET followup_count = 2, updated_at = ? WHERE customer_id IN ({ph})",
+                        (now_utc.isoformat(), *group_cids),
+                    )
+                suppressed.append(
+                    {
+                        "customer_id": cid,
+                        "display_name": dname,
+                        "followup_count": fu_cnt,
+                        "trailing_out": db_trailing,
+                        "action": "suppressed_trailing_out_cap",
+                    }
+                )
+                continue
+
+            if norm_name and best_cid_by_name.get(norm_name, (None, ""))[1] != cid:
+                suppressed.append(
+                    {
+                        "customer_id": cid,
+                        "display_name": dname,
+                        "followup_count": fu_cnt,
+                        "action": "suppressed_duplicate_display_name",
+                    }
+                )
+                continue
 
             anchor_str = last_fu_at if (fu_cnt > 0 and last_fu_at) else last_out_at
             anchor_dt = _parse_iso_utc(anchor_str)
@@ -2471,9 +2955,12 @@ def run_line_oa_followup_batch(
                     {
                         "customer_id": cid,
                         "display_name": dname,
+                        "norm_name": norm_name,
+                        "sibling_ids": group_cids,
                         "followup_count": fu_cnt,
                         "steps_sent": steps_sent,
                         "elapsed_hours": round(elapsed_h, 2),
+                        "db_trailing_out": db_trailing,
                     }
                 )
     finally:
@@ -2486,7 +2973,8 @@ def run_line_oa_followup_batch(
             "status": "idle_no_due_followups",
             "candidate_count": 0,
             "followed_up_count": 0,
-            "checked": [],
+            "checked": suppressed,
+            "verified_sync": sync_res,
         }
 
     eff_read_oa = read_oa_fn
@@ -2500,6 +2988,7 @@ def run_line_oa_followup_batch(
     checked: list[dict[str, Any]] = []
     enqueued_count = 0
     conn, outbox, _ = care_outbox.open_runtime(eff_db_path, account_slug=profile.account_slug)
+    outbox.clock = lambda: now_utc
     try:
         _ensure_auxiliary_tables(conn)
         handled = 0
@@ -2517,20 +3006,60 @@ def run_line_oa_followup_batch(
                     continue
             handled += 1
             if eff_read_oa is not None:
+                oa_msgs = list(oa_chat.get("messages") or ())
+                # `#164` Live OA verified veto: persist verified_done=1 and stop even if customer later replied.
+                if any(
+                    isinstance(m, Mapping)
+                    and str(m.get("direction") or m.get("side") or m.get("role") or "").strip().lower()
+                    in ("out", "self", "admin", "assistant")
+                    and VERIFIED_CONFIRM_RE.search(str(m.get("text") or ""))
+                    for m in oa_msgs
+                ):
+                    sibs = list(item.get("sibling_ids") or [cid])
+                    ph = ",".join("?" for _ in sibs)
+                    with conn:
+                        conn.execute(
+                            f"UPDATE care_followups SET verified_done = 1, updated_at = ? WHERE customer_id IN ({ph})",
+                            (now_utc.isoformat(), *sibs),
+                        )
+                    checked.append({**item, "action": "suppressed_already_verified_in_chat", "verified_done": 1})
+                    continue
                 if oa_chat.get("last_direction") == "in":
                     reset_care_followup(conn, customer_id=cid, now_utc=now_utc)
                     checked.append({**item, "action": "suppressed_peer_replied", "followup_count_after": 0})
                     continue
+                # `#164` Hard trailing outbound bubble cap (`>= 3` consecutive admin bubbles without reply).
+                oa_trailing = _count_trailing_outbound(oa_msgs)
+                if max(oa_trailing, int(item.get("db_trailing_out") or 0)) >= _TRAILING_OUT_HARD_CAP:
+                    sibs = list(item.get("sibling_ids") or [cid])
+                    ph = ",".join("?" for _ in sibs)
+                    with conn:
+                        conn.execute(
+                            f"UPDATE care_followups SET followup_count = 2, updated_at = ? WHERE customer_id IN ({ph})",
+                            (now_utc.isoformat(), *sibs),
+                        )
+                    checked.append(
+                        {
+                            **item,
+                            "action": "suppressed_trailing_out_cap",
+                            "trailing_out": max(oa_trailing, int(item.get("db_trailing_out") or 0)),
+                        }
+                    )
+                    continue
 
             if fu_cnt == 0:
                 text = (
-                    "เป็นไงบ้างครับ ติดขั้นตอนไหนหรือทำไม่เป็น แจ้งได้เลยนะครับ"
+                    POST_SIGNUP_CHECKIN_MSG
                     if item["steps_sent"]
                     else "สะดวกเทรดโบรกไหน หรือมีพอร์ตอยู่แล้วแจ้งผมทิ้งไว้ได้เลยนะครับ เดี๋ยวช่วยเช็กสิทธิ์ให้ครับ"
                 )
                 stage_tag = "followup_24h"
             else:
-                text = "ยังสนใจอยู่ไหมครับ ถ้าติดตรงไหนให้แอดมินช่วยดูให้ได้นะครับ"
+                text = (
+                    POST_SIGNUP_CHECKIN_MSG
+                    if item["steps_sent"]
+                    else "ยังสนใจอยู่ไหมครับ ถ้าติดตรงไหนให้แอดมินช่วยดูให้ได้นะครับ"
+                )
                 stage_tag = "followup_48h"
 
             if not live_enabled:
@@ -2623,7 +3152,8 @@ def run_line_oa_followup_batch(
         "status": "processed_followups",
         "candidate_count": len(due_rows),
         "followed_up_count": sum(1 for c in checked if c["action"] in ("followed_up", "would_followup")),
-        "checked": checked,
+        "checked": suppressed + checked,
+        "verified_sync": sync_res,
         "drain": drain_res,
     }
 
@@ -2847,12 +3377,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     p.add_argument("--standby-interval", type=float, default=25.0, help="Gear-2 0-token poll interval in seconds")
     p.add_argument("--max-standby-ticks", type=int, default=None)
+    p.add_argument("--sync-verified-only", action="store_true", help="Backfill care_followups.verified_done=1 from CRM & local DB, then exit")
     args = p.parse_args(argv)
 
     profile = get_channel_profile(args.account)
     eff_db = Path(args.db) if args.db else profile.default_db_path
 
-    if args.standby_seconds > 0:
+    if args.sync_verified_only:
+        sconn, _sob, _ = care_outbox.open_runtime(eff_db, account_slug=profile.account_slug)
+        try:
+            sync_res = sync_verified_care_followups(sconn, crm_store=_load_default_crm_store())
+        finally:
+            sconn.close()
+        res = {"ok": True, "account_slug": profile.account_slug, "db": str(eff_db), "verified_sync": sync_res}
+    elif args.standby_seconds > 0:
         res = run_two_gear_care(
             db_path=eff_db,
             account_slug=profile.account_slug,
