@@ -62,14 +62,32 @@ from pathlib import Path
 from typing import Callable
 import yaml
 
-ROOT = Path(__file__).resolve().parent.parent
+_CANDIDATE_ROOT = Path(__file__).resolve().parent.parent
+if (_CANDIDATE_ROOT / "config" / "machine-contract.yaml").is_file():
+    ROOT = _CANDIDATE_ROOT
+else:
+    for _fallback in (
+        Path.home() / "MoonieXHQ" / "Agents" / "Core",
+        Path("/opt/MoonieXHQ/Agents/Core"),
+    ):
+        if (_fallback / "config" / "machine-contract.yaml").is_file():
+            ROOT = _fallback
+            break
+    else:
+        ROOT = _CANDIDATE_ROOT
 # Run as a script (`python3 tools/drive_leg.py …`), the repo root is not on
 # sys.path and `from lib import db` (state_db's ORG_DB_URL check) would raise
 # ModuleNotFoundError -- same fix as tools/workdir.py.
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 DEFAULT_RCLONE = ROOT / "scripts" / "rclone_via_winbox.sh"
-from tools.storage_policy import host_key, MACHINES_PATH
+from tools.storage_policy import host_key, MACHINES_PATH as _POLICY_MACHINES_PATH
+
+MACHINES_PATH = (
+    _POLICY_MACHINES_PATH
+    if _POLICY_MACHINES_PATH.is_file()
+    else (ROOT / "config" / "machine-contract.yaml")
+)
 
 
 def host_config():
@@ -1269,6 +1287,222 @@ def state_db(*, config_dir: Path, db_path: Path | None = None, dry_run: bool = F
     return result
 
 
+def _format_df(tag: str, path: str = "/") -> str:
+    du = shutil.disk_usage(path)
+    gib = 1024 ** 3
+    pct = (du.used / du.total * 100.0) if du.total else 0.0
+    return (
+        f"df {path} [{tag}]: total={du.total / gib:.2f} GiB "
+        f"used={du.used / gib:.2f} GiB free={du.free / gib:.2f} GiB used_pct={pct:.1f}%"
+    )
+
+
+def closed_agy(
+    *,
+    config_dir: Path,
+    days: float = 7.0,
+    dry_run: bool = False,
+    print_df: bool = False,
+    home: Path | None = None,
+    now: float | None = None,
+    rclone: str | None = None,
+) -> dict:
+    """Archive and remove ONLY closed AGY rooms inactive for > `days` (Q-20261230-1227-56cd).
+
+    Scans both `~/.gemini/antigravity` (`agy-app`) and `~/.gemini/antigravity-cli` (`agy-cli`).
+    For each `<uuid>` room under `brain/`, computes `newest_mtime` across EVERY file inside
+    `brain/<uuid>/` and `conversations/<uuid>.pb` (no symlinks followed via `_linked`). A room
+    is eligible ONLY when `newest_mtime < now - days * 86400`, so active rooms keep 100% of
+    their files including older attachments. Never touches ComfyRunpod or `_runner_secret` files.
+    """
+    if days < 0:
+        raise DriveLegError("days must not be negative")
+    home = home or Path(host_config()["home"])
+    now = time.time() if now is None else now
+    cutoff = now - float(days) * 86400.0
+    machine = host_key()
+    who = _default_who()
+    if print_df:
+        print(_format_df("before"))
+
+    roots = (
+        ("agy-app", home / ".gemini" / "antigravity"),
+        ("agy-cli", home / ".gemini" / "antigravity-cli"),
+    )
+    report: dict = {
+        "dry_run": dry_run,
+        "days": float(days),
+        "roots": [],
+        "failed": 0,
+        "deleted_files": 0,
+        "closed_rooms": 0,
+        "open_rooms": 0,
+    }
+
+    for label, base_root in roots:
+        entry: dict = {
+            "label": label,
+            "root": str(base_root),
+            "rooms_closed": [],
+            "rooms_open": [],
+            "files": 0,
+            "bytes": 0,
+            "deleted_files": 0,
+        }
+        if any(_linked(p) for p in [base_root, *base_root.parents]) or not base_root.is_dir():
+            print(f"closed-agy {label}: {base_root}: absent or symlink, skipping")
+            report["roots"].append(entry)
+            continue
+        brain_dir = base_root / "brain"
+        conv_dir = base_root / "conversations"
+        if _linked(brain_dir) or not brain_dir.is_dir():
+            print(f"closed-agy {label}: {brain_dir}: absent or symlink, skipping")
+            report["roots"].append(entry)
+            continue
+
+        conv_dir_ok = not _linked(conv_dir) and conv_dir.is_dir()
+        eligible_files: list[Path] = []
+        prune_dirs: list[Path] = []
+        for room_dir in sorted(brain_dir.iterdir()):
+            if _linked(room_dir) or not room_dir.is_dir() or not UUID_RE.match(room_dir.name):
+                continue
+            uuid = room_dir.name
+            room_all_files: list[Path] = []
+            room_archivable: list[Path] = []
+            room_dirs: list[Path] = [room_dir]
+            for parent, dirs, files in os.walk(room_dir, followlinks=False):
+                kept_dirs = []
+                for d in sorted(dirs):
+                    dp = Path(parent) / d
+                    if _linked(dp):
+                        continue
+                    kept_dirs.append(d)
+                    room_dirs.append(dp)
+                dirs[:] = kept_dirs
+                for filename in sorted(files):
+                    fp = Path(parent) / filename
+                    if _linked(fp) or not fp.is_file():
+                        continue
+                    room_all_files.append(fp)
+                    if _runner_secret(fp):
+                        print(f"closed-agy skip secret: {fp}")
+                        continue
+                    room_archivable.append(fp)
+            if conv_dir_ok:
+                conv_pb = conv_dir / f"{uuid}.pb"
+                if not _linked(conv_pb) and conv_pb.is_file():
+                    room_all_files.append(conv_pb)
+                    if not _runner_secret(conv_pb):
+                        room_archivable.append(conv_pb)
+
+            if not room_all_files:
+                continue
+            newest_mtime = max(p.stat().st_mtime for p in room_all_files)
+            if newest_mtime >= cutoff:
+                entry["rooms_open"].append(uuid)
+                continue
+            entry["rooms_closed"].append(uuid)
+            eligible_files.extend(room_archivable)
+            prune_dirs.extend(room_dirs)
+
+        report["closed_rooms"] += len(entry["rooms_closed"])
+        report["open_rooms"] += len(entry["rooms_open"])
+        if not eligible_files:
+            print(
+                f"closed-agy {label}: {len(entry['rooms_closed'])} closed, "
+                f"{len(entry['rooms_open'])} open, 0 archivable files"
+            )
+            report["roots"].append(entry)
+            continue
+
+        frozen = []
+        for p in eligible_files:
+            st = p.stat()
+            frozen.append((p, st.st_size, st.st_mtime_ns))
+        total_bytes = sum(sz for _, sz, _ in frozen)
+        entry["files"] = len(frozen)
+        entry["bytes"] = total_bytes
+        print(
+            f"closed-agy {label}: {base_root}: {len(entry['rooms_closed'])} closed room(s), "
+            f"{len(entry['rooms_open'])} open kept, {len(frozen)} files, {total_bytes} B -> "
+            f"Runner-State/{machine}/agy (older than {days:g} days)"
+            + (" [dry-run]" if dry_run else "")
+        )
+        if dry_run:
+            report["roots"].append(entry)
+            continue
+
+        try:
+            with tempfile.TemporaryFile() as archive:
+                members = []
+                with tarfile.open(fileobj=archive, mode="w") as tf:
+                    for path, size, mtime_ns in frozen:
+                        with _open_runner_source(path) as src:
+                            st = os.fstat(src.fileno())
+                            if st.st_size != size or st.st_mtime_ns != mtime_ns:
+                                raise DriveLegError(f"source changed: {path}")
+                            info = tarfile.TarInfo(path.relative_to(base_root).as_posix())
+                            info.size = size
+                            info.mtime = st.st_mtime
+                            info.mode = st.st_mode & 0o777
+                            digest = hashlib.md5()
+
+                            class _Reader:
+                                def read(self, n):
+                                    data = src.read(n)
+                                    digest.update(data)
+                                    return data
+
+                            tf.addfile(info, _Reader())
+                            after = os.fstat(src.fileno())
+                            if (after.st_size, after.st_mtime_ns) != (size, mtime_ns):
+                                raise DriveLegError(f"source changed during archive: {path}")
+                            members.append(dict(path=info.name, size=size, md5=digest.hexdigest()))
+                base_name = f"{label}-{time.time_ns()}"
+                manifest = build_manifest(
+                    name=base_name,
+                    machine=machine,
+                    source=str(base_root),
+                    files=members,
+                    restore=f"Extract tar into {base_root}",
+                    extra={"closed_rooms": entry["rooms_closed"], "retention_days": float(days)},
+                )
+
+                def _stream(sink):
+                    archive.seek(0)
+                    shutil.copyfileobj(archive, sink)
+
+                result = put(
+                    _stream,
+                    FOLDER_IDS["family"],
+                    f"Runner-State/{machine}/agy",
+                    base_name,
+                    ".tar",
+                    manifest,
+                    log_path_=log_path(config_dir),
+                    who=who,
+                    rclone=rclone,
+                )
+                if result.get("verified") is not True:
+                    raise DriveLegError("archive not verified")
+            removed = _delete_verified(frozen, prune_dirs)
+            entry["verified"] = True
+            entry["tar_name"] = result.get("tar_name")
+            entry["drive"] = result.get("drive")
+            entry["deleted_files"] = removed
+            report["deleted_files"] += removed
+        except (OSError, DriveLegError) as exc:
+            print(f"    FAILED: {exc}")
+            entry["verified"] = False
+            entry["error"] = str(exc)
+            report["failed"] += 1
+        report["roots"].append(entry)
+
+    if print_df:
+        print(_format_df("after"))
+    return report
+
+
 def lineposter(*, config_dir: Path, dry_run: bool = False, rclone: str | None = None,
                source: Path | None = None) -> dict:
     """Weekly upload-only snapshot; exclude secrets, verify tar and manifest by ID."""
@@ -1290,6 +1524,11 @@ def main(argv: list[str] | None = None) -> int:
     rs = sub.add_parser("runner-state", help="archive old Codex / AGY state to Drive")
     rs.add_argument("--runner", choices=["codex", "agy", "all"], default="all")
     rs.add_argument("--dry-run", action="store_true")
+
+    ca = sub.add_parser("closed-agy", help="archive and delete ONLY closed AGY rooms inactive > N days")
+    ca.add_argument("--days", type=float, default=7.0)
+    ca.add_argument("--dry-run", action="store_true")
+    ca.add_argument("--print-df", action="store_true")
 
     t = sub.add_parser("transcripts", help="archive Claude Code session transcripts to Drive")
     t.add_argument("--min-age-days", type=float, default=7)
@@ -1327,6 +1566,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "runner-state":
             return 1 if runner_state(config_dir=cfg_dir, runner=args.runner,
                                      dry_run=args.dry_run)["failed"] else 0
+        if args.command == "closed-agy":
+            return 1 if closed_agy(config_dir=cfg_dir, days=args.days,
+                                   dry_run=args.dry_run, print_df=args.print_df)["failed"] else 0
         if args.command == "transcripts":
             report = transcripts(config_dir=cfg_dir, min_age_days=args.min_age_days,
                                  only_slug=args.only_slug, max_days=args.max_days,
