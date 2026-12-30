@@ -46,11 +46,12 @@ def _fmt_num(value: float | int | None, *, fmt: str = ",.2f", suffix: str = "") 
 
 
 def _badge_box(env: str) -> dict[str, Any]:
+    """MoonieX Brand-Truth badge: Champagne Gold #CDAC65 for DEMO, Semantic Red #EF4444 for LIVE."""
     is_demo = env == "DEMO"
     return {
         "type": "box",
         "layout": "vertical",
-        "backgroundColor": "#1D4ED8" if is_demo else "#B91C1C",
+        "backgroundColor": "#CDAC65" if is_demo else "#EF4444",
         "cornerRadius": "4px",
         "paddingStart": "8px",
         "paddingEnd": "8px",
@@ -61,7 +62,7 @@ def _badge_box(env: str) -> dict[str, Any]:
             {
                 "type": "text",
                 "text": "DEMO" if is_demo else "LIVE",
-                "color": "#FFFFFF",
+                "color": "#0C1C2B" if is_demo else "#FFFFFF",
                 "size": "xxs",
                 "weight": "bold",
                 "align": "center",
@@ -76,11 +77,11 @@ def _kv_row(label: str, value: str) -> dict[str, Any]:
         "layout": "baseline",
         "spacing": "sm",
         "contents": [
-            {"type": "text", "text": safe_thai_text(label, max_len=60), "color": "#6B7280", "size": "xs", "flex": 4},
+            {"type": "text", "text": safe_thai_text(label, max_len=60), "color": "#CBD5E1", "size": "xs", "flex": 4},
             {
                 "type": "text",
                 "text": safe_thai_text(value, max_len=160),
-                "color": "#111827",
+                "color": "#FFFFFF",
                 "size": "xs",
                 "weight": "bold",
                 "flex": 6,
@@ -88,6 +89,15 @@ def _kv_row(label: str, value: str) -> dict[str, Any]:
                 "align": "end",
             },
         ],
+    }
+
+
+def _mooniex_styles() -> dict[str, Any]:
+    """MoonieX Brand-Truth bubble surfaces (#0c1c2b header, #112438 body, #0a1622 footer)."""
+    return {
+        "header": {"backgroundColor": "#0C1C2B"},
+        "body": {"backgroundColor": "#112438"},
+        "footer": {"backgroundColor": "#0A1622", "separator": True, "separatorColor": "#CDAC65"},
     }
 
 
@@ -133,11 +143,12 @@ def build_start_pairing_flex(
     warning = "สำคัญ: ห้ามส่งรหัสผ่าน MT5 ในแชทเด็ดขาด ระบบไม่ขอรหัสผ่านบัญชีเทรด"
     bubble: dict[str, Any] = {
         "type": "bubble",
+        "styles": _mooniex_styles(),
         "header": {
             "type": "box",
             "layout": "horizontal",
             "contents": [
-                {"type": "text", "text": "เริ่มจับคู่บัญชี EA", "weight": "bold", "size": "md", "flex": 1},
+                {"type": "text", "text": "เริ่มจับคู่บัญชี EA", "weight": "bold", "size": "md", "color": "#E6D0A3", "flex": 1},
                 _badge_box(env),
             ],
         },
@@ -151,7 +162,7 @@ def build_start_pairing_flex(
                 _kv_row("รหัสจับคู่ (ใช้ครั้งเดียว)", pairing_code),
                 _kv_row("หมดอายุ (5 นาที)", exp_th),
                 _kv_row("เวลาที่ส่ง", now_th),
-                {"type": "text", "text": warning, "color": "#B91C1C", "size": "xs", "weight": "bold", "wrap": True, "margin": "md"},
+                {"type": "text", "text": warning, "color": "#EF4444", "size": "xs", "weight": "bold", "wrap": True, "margin": "md"},
             ],
         },
         "footer": {
@@ -161,6 +172,7 @@ def build_start_pairing_flex(
                 {
                     "type": "button",
                     "style": "primary",
+                    "color": "#CDAC65",
                     "action": {
                         "type": "postback",
                         "label": "ตรวจสอบการจับคู่",
@@ -202,11 +214,12 @@ def build_pending_verification_flex(
     detail_text = safe_thai_text(note) if note is not None else EMPTY_DATA_TEXT
     bubble: dict[str, Any] = {
         "type": "bubble",
+        "styles": _mooniex_styles(),
         "header": {
             "type": "box",
             "layout": "horizontal",
             "contents": [
-                {"type": "text", "text": "รอตรวจสอบสิทธิ์บัญชี", "weight": "bold", "size": "md", "flex": 1},
+                {"type": "text", "text": "รอตรวจสอบสิทธิ์บัญชี", "weight": "bold", "size": "md", "color": "#F59E0B", "flex": 1},
                 _badge_box(env),
             ],
         },
@@ -264,11 +277,12 @@ def build_offline_stale_flex(
     vps_text = safe_thai_text(account.snapshot.vps_state)
     bubble: dict[str, Any] = {
         "type": "bubble",
+        "styles": _mooniex_styles(),
         "header": {
             "type": "box",
             "layout": "horizontal",
             "contents": [
-                {"type": "text", "text": "EA ออฟไลน์ / ข้อมูลเก่า", "weight": "bold", "size": "md", "color": "#B91C1C", "flex": 1},
+                {"type": "text", "text": "EA ออฟไลน์ / ข้อมูลเก่า", "weight": "bold", "size": "md", "color": "#EF4444", "flex": 1},
                 _badge_box(env),
             ],
         },
@@ -285,7 +299,7 @@ def build_offline_stale_flex(
                 {
                     "type": "text",
                     "text": f"ปิดปุ่มคำสั่งชั่วคราว: {safe_thai_text(reason, max_len=240)}",
-                    "color": "#991B1B",
+                    "color": "#EF4444",
                     "size": "xs",
                     "wrap": True,
                     "margin": "sm",
@@ -358,18 +372,19 @@ def build_ea_status_flex(
         _kv_row("รีเบตยืนยันแล้ว", _fmt_num(snap.confirmed_rebate_usd, suffix=" USD")),
         _kv_row("Heartbeat ล่าสุด", last_seen_th),
         _kv_row("เวลาแสดงผล", now_th),
-        {"type": "text", "text": "หมายเหตุ: รีเบตประมาณการและรีเบตยืนยันแล้วแสดงแยกกัน ห้ามบวกซ้ำ", "size": "xxs", "color": "#6B7280", "wrap": True},
+        {"type": "text", "text": "หมายเหตุ: รีเบตประมาณการและรีเบตยืนยันแล้วแสดงแยกกัน ห้ามบวกซ้ำ", "size": "xxs", "color": "#E6D0A3", "wrap": True},
     ]
     if extra_note is not None:
-        body_contents.append({"type": "text", "text": safe_thai_text(extra_note, max_len=240), "size": "xs", "color": "#374151", "wrap": True})
+        body_contents.append({"type": "text", "text": safe_thai_text(extra_note, max_len=240), "size": "xs", "color": "#F8FAFC", "wrap": True})
 
     bubble: dict[str, Any] = {
         "type": "bubble",
+        "styles": _mooniex_styles(),
         "header": {
             "type": "box",
             "layout": "horizontal",
             "contents": [
-                {"type": "text", "text": "สถานะ EA ของฉัน", "weight": "bold", "size": "md", "flex": 1},
+                {"type": "text", "text": "สถานะ EA ของฉัน", "weight": "bold", "size": "md", "color": "#E6D0A3", "flex": 1},
                 _badge_box(env),
             ],
         },
@@ -382,6 +397,7 @@ def build_ea_status_flex(
                 {
                     "type": "button",
                     "style": "primary",
+                    "color": "#CDAC65",
                     "action": {"type": "postback", "label": toggle_label, "data": f"ns=mxea.v1&action={toggle_action}&account_ref={account.account_ref}"},
                 },
                 {
@@ -422,11 +438,12 @@ def build_action_confirmation_flex(
     action_th = action_labels.get(command.command_type.value, command.command_type.value)
     bubble: dict[str, Any] = {
         "type": "bubble",
+        "styles": _mooniex_styles(),
         "header": {
             "type": "box",
             "layout": "horizontal",
             "contents": [
-                {"type": "text", "text": "ยืนยันคำสั่ง EA", "weight": "bold", "size": "md", "flex": 1},
+                {"type": "text", "text": "ยืนยันคำสั่ง EA", "weight": "bold", "size": "md", "color": "#F59E0B", "flex": 1},
                 _badge_box(env),
             ],
         },
@@ -451,6 +468,7 @@ def build_action_confirmation_flex(
                 {
                     "type": "button",
                     "style": "primary",
+                    "color": "#CDAC65",
                     "action": {
                         "type": "postback",
                         "label": "ยืนยันคำสั่ง",
@@ -492,28 +510,29 @@ def build_execution_result_flex(
 
     if command.state == CommandState.ACKNOWLEDGED and command.can_report_success():
         title = "ดำเนินการสำเร็จ (ACK แล้ว)"
-        color = "#15803D"
+        color = "#22C55E"
         status_th = "สำเร็จ (acknowledged)"
     elif command.state == CommandState.PENDING:
         title = "กำลังรอการตอบรับจาก EA"
-        color = "#B45309"
+        color = "#F59E0B"
         status_th = "รอดำเนินการ (ยังไม่สำเร็จจนกว่าจะได้รับ ACK)"
     elif command.state == CommandState.EXPIRED:
         title = "คำสั่งหมดอายุ"
-        color = "#6B7280"
+        color = "#94A3B8"
         status_th = "หมดอายุ (expired)"
     elif command.state == CommandState.CANCELLED:
         title = "ยกเลิกคำสั่งแล้ว"
-        color = "#6B7280"
+        color = "#94A3B8"
         status_th = "ยกเลิก (cancelled)"
     else:
         title = "คำสั่งถูกปฏิเสธ"
-        color = "#B91C1C"
+        color = "#EF4444"
         status_th = "ถูกปฏิเสธ (rejected)"
 
     reason_text = safe_thai_text(command.reason) if command.reason else EMPTY_DATA_TEXT
     bubble: dict[str, Any] = {
         "type": "bubble",
+        "styles": _mooniex_styles(),
         "header": {
             "type": "box",
             "layout": "horizontal",

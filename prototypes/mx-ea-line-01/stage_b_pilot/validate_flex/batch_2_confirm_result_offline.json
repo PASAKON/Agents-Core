@@ -4,22 +4,27 @@
     "altText": "[DEMO] ยืนยันคำสั่ง พักเปิดไม้ใหม่ บัญชี ****1234 (หมดอายุ 30 ธ.ค. 2569 16:41:00 น. (TH))",
     "contents": {
       "type": "bubble",
+      "styles": {
+        "header": { "backgroundColor": "#0C1C2B" },
+        "body": { "backgroundColor": "#112438" },
+        "footer": { "backgroundColor": "#0A1622", "separator": true, "separatorColor": "#CDAC65" }
+      },
       "header": {
         "type": "box",
         "layout": "horizontal",
         "contents": [
-          { "type": "text", "text": "ยืนยันคำสั่ง EA (60s)", "weight": "bold", "size": "md", "flex": 1 },
+          { "type": "text", "text": "ยืนยันคำสั่ง EA (60s)", "weight": "bold", "size": "md", "color": "#F59E0B", "flex": 1 },
           {
             "type": "box",
             "layout": "vertical",
-            "backgroundColor": "#D4AF37",
+            "backgroundColor": "#CDAC65",
             "cornerRadius": "4px",
             "paddingStart": "8px",
             "paddingEnd": "8px",
             "paddingTop": "2px",
             "paddingBottom": "2px",
             "flex": 0,
-            "contents": [{ "type": "text", "text": "DEMO", "color": "#07070A", "size": "xxs", "weight": "bold", "align": "center" }]
+            "contents": [{ "type": "text", "text": "DEMO", "color": "#0C1C2B", "size": "xxs", "weight": "bold", "align": "center" }]
           }
         ]
       },
@@ -28,8 +33,8 @@
         "layout": "vertical",
         "spacing": "sm",
         "contents": [
-          { "type": "text", "text": "คำสั่ง: พักเปิดไม้ใหม่ | บัญชี: ****1234", "size": "xs", "wrap": true },
-          { "type": "text", "text": "หมดอายุ (60 วินาที): 30 ธ.ค. 2569 16:41:00 น. (TH)", "size": "xs", "wrap": true }
+          { "type": "text", "text": "คำสั่ง: พักเปิดไม้ใหม่ | บัญชี: ****1234", "size": "xs", "color": "#FFFFFF", "wrap": true },
+          { "type": "text", "text": "หมดอายุ (60 วินาที): 30 ธ.ค. 2569 16:41:00 น. (TH)", "size": "xs", "color": "#F59E0B", "wrap": true }
         ]
       },
       "footer": {
@@ -37,8 +42,8 @@
         "layout": "horizontal",
         "spacing": "sm",
         "contents": [
-          { "type": "button", "style": "primary", "action": { "type": "postback", "label": "ยืนยันคำสั่ง", "data": "ns=mxea.v1&action=confirm_command&command_id=cmd_000001_demo&nonce=placeholder_opaque_nonce_01" } },
-          { "type": "button", "style": "secondary", "action": { "type": "postback", "label": "ยกเลิก", "data": "ns=mxea.v1&action=cancel_command&command_id=cmd_000001_demo&nonce=placeholder_opaque_nonce_01" } }
+          { "type": "button", "style": "primary", "color": "#CDAC65", "action": { "type": "postback", "label": "ยืนยันคำสั่ง", "data": "ns=mxea.v1&action=confirm_command&command_id=cmd_000001_demo&nonce=placeholder_opaque_nonce_01" } },
+          { "type": "button", "style": "secondary", "color": "#112438", "action": { "type": "postback", "label": "ยกเลิก", "data": "ns=mxea.v1&action=cancel_command&command_id=cmd_000001_demo&nonce=placeholder_opaque_nonce_01" } }
         ]
       }
     }
@@ -48,22 +53,27 @@
     "altText": "[DEMO] ผลคำสั่ง cmd_000001_demo บัญชี ****1234: สำเร็จ (acknowledged) (30 ธ.ค. 2569 16:40:05 น. (TH))",
     "contents": {
       "type": "bubble",
+      "styles": {
+        "header": { "backgroundColor": "#0C1C2B" },
+        "body": { "backgroundColor": "#112438" },
+        "footer": { "backgroundColor": "#0A1622", "separator": true, "separatorColor": "#CDAC65" }
+      },
       "header": {
         "type": "box",
         "layout": "horizontal",
         "contents": [
-          { "type": "text", "text": "ดำเนินการสำเร็จ (ACK แล้ว)", "weight": "bold", "size": "md", "color": "#15803D", "flex": 1 },
+          { "type": "text", "text": "ดำเนินการสำเร็จ (ACK แล้ว)", "weight": "bold", "size": "md", "color": "#22C55E", "flex": 1 },
           {
             "type": "box",
             "layout": "vertical",
-            "backgroundColor": "#D4AF37",
+            "backgroundColor": "#CDAC65",
             "cornerRadius": "4px",
             "paddingStart": "8px",
             "paddingEnd": "8px",
             "paddingTop": "2px",
             "paddingBottom": "2px",
             "flex": 0,
-            "contents": [{ "type": "text", "text": "DEMO", "color": "#07070A", "size": "xxs", "weight": "bold", "align": "center" }]
+            "contents": [{ "type": "text", "text": "DEMO", "color": "#0C1C2B", "size": "xxs", "weight": "bold", "align": "center" }]
           }
         ]
       },
@@ -72,7 +82,7 @@
         "layout": "vertical",
         "spacing": "sm",
         "contents": [
-          { "type": "text", "text": "บัญชี: ****1234 | สถานะ: สำเร็จ (acknowledged)", "size": "xs", "wrap": true }
+          { "type": "text", "text": "บัญชี: ****1234 | สถานะ: สำเร็จ (acknowledged)", "size": "xs", "color": "#FFFFFF", "wrap": true }
         ]
       }
     }
@@ -82,22 +92,27 @@
     "altText": "[DEMO] EA ออฟไลน์/ข้อมูลเก่า บัญชี ****1234 ปิดปุ่มคำสั่งชั่วคราว (30 ธ.ค. 2569 16:40:00 น. (TH))",
     "contents": {
       "type": "bubble",
+      "styles": {
+        "header": { "backgroundColor": "#0C1C2B" },
+        "body": { "backgroundColor": "#112438" },
+        "footer": { "backgroundColor": "#0A1622", "separator": true, "separatorColor": "#CDAC65" }
+      },
       "header": {
         "type": "box",
         "layout": "horizontal",
         "contents": [
-          { "type": "text", "text": "EA ออฟไลน์ / เกิน 180s", "weight": "bold", "size": "md", "color": "#B91C1C", "flex": 1 },
+          { "type": "text", "text": "EA ออฟไลน์ / เกิน 180s", "weight": "bold", "size": "md", "color": "#EF4444", "flex": 1 },
           {
             "type": "box",
             "layout": "vertical",
-            "backgroundColor": "#D4AF37",
+            "backgroundColor": "#CDAC65",
             "cornerRadius": "4px",
             "paddingStart": "8px",
             "paddingEnd": "8px",
             "paddingTop": "2px",
             "paddingBottom": "2px",
             "flex": 0,
-            "contents": [{ "type": "text", "text": "DEMO", "color": "#07070A", "size": "xxs", "weight": "bold", "align": "center" }]
+            "contents": [{ "type": "text", "text": "DEMO", "color": "#0C1C2B", "size": "xxs", "weight": "bold", "align": "center" }]
           }
         ]
       },
@@ -106,7 +121,7 @@
         "layout": "vertical",
         "spacing": "sm",
         "contents": [
-          { "type": "text", "text": "บัญชี: ****1234 | ปิดปุ่มคำสั่งชั่วคราว (ยังต้องจัดการความเสี่ยงไม้เดิม)", "size": "xs", "color": "#991B1B", "wrap": true }
+          { "type": "text", "text": "บัญชี: ****1234 | ปิดปุ่มคำสั่งชั่วคราว (ยังต้องจัดการความเสี่ยงไม้เดิม)", "size": "xs", "color": "#EF4444", "wrap": true }
         ]
       },
       "footer": {
@@ -114,8 +129,8 @@
         "layout": "vertical",
         "spacing": "xs",
         "contents": [
-          { "type": "button", "style": "secondary", "action": { "type": "postback", "label": "รีเฟรชสถานะ", "data": "ns=mxea.v1&action=status&account_ref=acc_fixture_01" } },
-          { "type": "button", "style": "link", "action": { "type": "message", "label": "ติดต่อแอดมิน", "text": "#ติดต่อแอดมิน" } }
+          { "type": "button", "style": "secondary", "color": "#112438", "action": { "type": "postback", "label": "รีเฟรชสถานะ", "data": "ns=mxea.v1&action=status&account_ref=acc_fixture_01" } },
+          { "type": "button", "style": "link", "color": "#CDAC65", "action": { "type": "message", "label": "ติดต่อแอดมิน", "text": "#ติดต่อแอดมิน" } }
         ]
       }
     }

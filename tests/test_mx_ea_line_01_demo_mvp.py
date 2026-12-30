@@ -1,12 +1,24 @@
-"""MX-EA-LINE-01 Clickable Mobile MVP Demo verification tests."""
+"""MX-EA-LINE-01 Clickable Mobile MVP Demo & MoonieX Brand-Truth verification tests."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
-DEMO_DIR = Path(__file__).resolve().parent.parent / "prototypes" / "mx-ea-line-01" / "demo"
+PROTO_ROOT = Path(__file__).resolve().parent.parent / "prototypes" / "mx-ea-line-01"
+DEMO_DIR = PROTO_ROOT / "demo"
 DEMO_HTML = DEMO_DIR / "index.html"
 DEMO_README = DEMO_DIR / "README.md"
+LIFF_CSS = PROTO_ROOT / "liff" / "styles.css"
+
+BANNED_OFF_BRAND_HEXES: tuple[str, ...] = (
+    "#1d4ed8",
+    "#38bdf8",
+    "#60a5fa",
+    "#06b6d4",
+    "#a855f7",
+    "#7fa0c4",
+    "#d4af37",
+)
 
 
 def test_clickable_mvp_demo_is_self_contained_and_offline():
@@ -53,3 +65,44 @@ def test_clickable_mvp_demo_is_self_contained_and_offline():
         "Account B (DEMO)",
     ):
         assert required in html, f"missing required MVP label/flow: {required}"
+
+
+def test_mooniex_brand_truth_tokens_applied_and_banned_neon_absent():
+    """Enforce CMO verified MoonieX Brand-Truth tokens across UI, Flex, Rich Menu & previews."""
+    for path in (DEMO_HTML, LIFF_CSS):
+        text = path.read_text(encoding="utf-8").lower()
+        for token in (
+            "#0c1c2b",
+            "#0a1622",
+            "#112438",
+            "rgba(205, 172, 101, 0.28)",
+            "#cdac65",
+            "#e6d0a3",
+            "#766540",
+            "prompt",
+            "tabular-nums",
+            "#22c55e",
+            "#ef4444",
+            "#f59e0b",
+        ):
+            assert token in text, f"{path.name} missing MoonieX Brand-Truth token {token}"
+
+    themed_files = [
+        DEMO_HTML,
+        LIFF_CSS,
+        PROTO_ROOT / "mx_ea_line" / "flex_messages.py",
+        PROTO_ROOT / "sompong_launcher" / "launcher.py",
+        PROTO_ROOT / "sompong_launcher" / "launcher_2500x843.svg",
+        PROTO_ROOT / "stage_b_pilot" / "flex_mobile_launcher.json",
+        PROTO_ROOT / "stage_b_pilot" / "generate_richmenu_pngs.py",
+        PROTO_ROOT / "stage_b_pilot" / "richmenu_tab1_services_2500x1686.svg",
+        PROTO_ROOT / "stage_b_pilot" / "richmenu_tab2_ea_2500x1686.svg",
+        *(PROTO_ROOT / "fixtures" / "flex").glob("*.json"),
+        *(PROTO_ROOT / "stage_b_pilot" / "validate_flex").glob("*.json"),
+        *(PROTO_ROOT / "previews").glob("*.svg"),
+    ]
+    assert len(themed_files) >= 19
+    for path in themed_files:
+        text = path.read_text(encoding="utf-8").lower()
+        for banned in BANNED_OFF_BRAND_HEXES:
+            assert banned not in text, f"banned off-brand color {banned} found in {path.relative_to(PROTO_ROOT)}"

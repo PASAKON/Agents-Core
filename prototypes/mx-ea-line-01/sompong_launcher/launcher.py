@@ -67,14 +67,20 @@ _PLACEHOLDER_MARKERS: tuple[str, ...] = (
 )
 
 THAI_FONT_CANDIDATES: tuple[str, ...] = (
-    # macOS built-in Thai fonts
+    # MoonieX Brand-Truth primary font: Prompt
+    "/Library/Fonts/Prompt-Bold.ttf",
+    "/Library/Fonts/Prompt-SemiBold.ttf",
+    "/Library/Fonts/Prompt-Regular.ttf",
+    "/usr/share/fonts/truetype/prompt/Prompt-Bold.ttf",
+    "C:/Windows/Fonts/Prompt-Bold.ttf",
+    # macOS built-in Thai fallbacks
     "/System/Library/Fonts/Supplemental/Thonburi.ttc",
     "/System/Library/Fonts/Supplemental/SukhumvitSet.ttc",
     "/System/Library/Fonts/Thonburi.ttc",
     "/System/Library/Fonts/Supplemental/Ayuthaya.ttf",
     "/Library/Fonts/NotoSansThai-Bold.ttf",
     "/Library/Fonts/NotoSansThai-Regular.ttf",
-    # Windows built-in Thai fonts
+    # Windows built-in Thai fallbacks
     "C:/Windows/Fonts/LeelaUIb.ttf",
     "C:/Windows/Fonts/LeelawUI.ttf",
     "C:/Windows/Fonts/tahomabd.ttf",
@@ -88,6 +94,13 @@ THAI_FONT_CANDIDATES: tuple[str, ...] = (
     "/usr/share/fonts/truetype/tlwg/Waree-Bold.ttf",
     "/usr/share/fonts/truetype/tlwg/Kinnari-Bold.ttf",
     "/usr/share/fonts/truetype/tlwg/Sawasdee-Bold.ttf",
+)
+
+# Canonical MoonieX crescent+pagoda logo-mark assets (never an improvised plain crescent SVG)
+REPO_ROOT = Path(__file__).resolve().parents[3]
+LOGO_MARK_CANDIDATES: tuple[Path, ...] = (
+    REPO_ROOT / "knowledge" / "brand-knowledge" / "brands" / "mooniex" / "images" / "logo-lockup-moon-wordmark-navy.png",
+    REPO_ROOT / "knowledge" / "brand-knowledge" / "brands" / "mooniex" / "images" / "logo-lockup-vertical-navy.png",
 )
 
 
@@ -191,12 +204,32 @@ def render_launcher_png(
         raise RuntimeError("Pillow is required to render Thai-labeled launcher PNG") from exc
 
     resolved_font = find_thai_font(font_path)
-    # MoonieX Matte Obsidian + Sovereign Champagne Gold palette (CMO_Standard_ChannelVisualKit)
-    img = Image.new("RGB", (WIDTH, HEIGHT), (7, 7, 10))  # #07070A matte obsidian
+    # MoonieX Brand-Truth palette (knowledge/brand-knowledge/brands/mooniex/BRAND.md):
+    # Deep Navy #0c1c2b -> #0a1622, Card #112438, Champagne Gold #cdac65 (#e6d0a3 -> #cdac65 -> #766540)
+    img = Image.new("RGB", (WIDTH, HEIGHT), (12, 28, 43))  # #0c1c2b
     draw = ImageDraw.Draw(img)
+    for y in range(HEIGHT):
+        t = y / max(1, HEIGHT - 1)
+        r = int(12 + (10 - 12) * t)
+        g = int(28 + (22 - 28) * t)
+        b = int(43 + (34 - 43) * t)
+        draw.line([(0, y), (WIDTH, y)], fill=(r, g, b))
 
-    # Subtle outer card with Champagne Gold accent border
-    draw.rounded_rectangle([36, 36, WIDTH - 36, HEIGHT - 36], radius=44, fill=(18, 19, 24), outline=(212, 175, 55), width=6)
+    # Card surface #112438 with Champagne Gold #cdac65 border
+    draw.rounded_rectangle([36, 36, WIDTH - 36, HEIGHT - 36], radius=44, fill=(17, 36, 56), outline=(205, 172, 101), width=6)
+
+    # Stamp canonical MoonieX crescent+pagoda logo-mark PNG top-right if present
+    logo_used = None
+    for logo_cand in LOGO_MARK_CANDIDATES:
+        if logo_cand.is_file():
+            with Image.open(logo_cand) as raw_logo:
+                logo = raw_logo.convert("RGBA")
+                target_h = 110
+                target_w = max(1, int(logo.width * target_h / max(1, logo.height)))
+                logo = logo.resize((target_w, target_h))
+                img.paste(logo, (WIDTH - target_w - 110, 82), logo)
+                logo_used = str(logo_cand)
+            break
 
     font_badge = ImageFont.truetype(str(resolved_font), 42)
     font_title = ImageFont.truetype(str(resolved_font), 108)
@@ -207,19 +240,19 @@ def render_launcher_png(
     if font_title.getbbox(headline) is None:
         raise RuntimeError(f"Font {resolved_font} cannot render Thai headline glyphs")
 
-    # Top DEMO badge
+    # Top DEMO badge (#cdac65 Champagne Gold on #0c1c2b Navy)
     badge_box = [110, 95, 670, 175]
-    draw.rounded_rectangle(badge_box, radius=40, fill=(212, 175, 55))
-    draw.text((390, 135), "DEMO · ข้อมูลจำลอง", fill=(7, 7, 10), font=font_badge, anchor="mm")
+    draw.rounded_rectangle(badge_box, radius=40, fill=(205, 172, 101))
+    draw.text((390, 135), "DEMO · ข้อมูลจำลอง", fill=(12, 28, 43), font=font_badge, anchor="mm")
 
-    # Headline & subtitle
-    draw.text((110, 290), headline, fill=(245, 230, 200), font=font_title, anchor="lm")
-    draw.text((110, 420), subtitle, fill=(203, 213, 225), font=font_sub, anchor="lm")
+    # Headline (#e6d0a3 warm champagne) & subtitle
+    draw.text((110, 290), headline, fill=(230, 208, 163), font=font_title, anchor="lm")
+    draw.text((110, 420), subtitle, fill=(226, 232, 240), font=font_sub, anchor="lm")
 
-    # Prominent bottom CTA button graphic
+    # Prominent bottom CTA button (#cdac65 Champagne Gold, #766540 deep gold outline)
     cta_box = [110, 540, WIDTH - 110, 725]
-    draw.rounded_rectangle(cta_box, radius=36, fill=(212, 175, 55))
-    draw.text((WIDTH // 2, 632), cta_label, fill=(7, 7, 10), font=font_cta, anchor="mm")
+    draw.rounded_rectangle(cta_box, radius=36, fill=(205, 172, 101), outline=(118, 101, 64), width=4)
+    draw.text((WIDTH // 2, 632), cta_label, fill=(12, 28, 43), font=font_cta, anchor="mm")
 
     # Verify text ink is visibly distinct from background (never emit blank/unlabeled PNG)
     title_crop = img.crop((110, 210, 1900, 380))
@@ -239,6 +272,7 @@ def render_launcher_png(
         "height": HEIGHT,
         "bytes": size_bytes,
         "font_used": str(resolved_font),
+        "logo_used": logo_used,
         "has_visible_text_ink": True,
     }
 

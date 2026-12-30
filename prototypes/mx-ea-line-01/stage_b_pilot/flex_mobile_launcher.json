@@ -6,15 +6,20 @@
   "demo_uri_placeholder": "https://staging-demo.example.invalid/mx-ea-line-01/demo",
   "contents": {
     "type": "bubble",
+    "styles": {
+      "header": { "backgroundColor": "#0C1C2B" },
+      "body": { "backgroundColor": "#112438" },
+      "footer": { "backgroundColor": "#0A1622", "separator": true, "separatorColor": "#CDAC65" }
+    },
     "header": {
       "type": "box",
       "layout": "horizontal",
       "contents": [
-        { "type": "text", "text": "MoonieX EA Lab", "weight": "bold", "size": "md", "flex": 1 },
+        { "type": "text", "text": "MoonieX EA Lab", "weight": "bold", "size": "md", "color": "#E6D0A3", "flex": 1 },
         {
           "type": "box",
           "layout": "vertical",
-          "backgroundColor": "#1D4ED8",
+          "backgroundColor": "#CDAC65",
           "cornerRadius": "4px",
           "paddingStart": "8px",
           "paddingEnd": "8px",
@@ -22,7 +27,7 @@
           "paddingBottom": "2px",
           "flex": 0,
           "contents": [
-            { "type": "text", "text": "DEMO", "color": "#FFFFFF", "size": "xxs", "weight": "bold", "align": "center" }
+            { "type": "text", "text": "DEMO", "color": "#0C1C2B", "size": "xxs", "weight": "bold", "align": "center" }
           ]
         }
       ]
@@ -32,10 +37,10 @@
       "layout": "vertical",
       "spacing": "sm",
       "contents": [
-        { "type": "text", "text": "บัญชีจำลอง: ****1234 (XMGlobal-MT5-Demo1)", "size": "xs", "weight": "bold", "wrap": true },
-        { "type": "text", "text": "สถานะ EA: running | สถานะ VPS: online", "size": "xs", "color": "#15803D", "wrap": true },
-        { "type": "text", "text": "ข้อมูลจำลองเท่านั้น ไม่มีคำสั่งเทรดจริง", "size": "xs", "color": "#475569", "wrap": true },
-        { "type": "text", "text": "สำคัญ: ห้ามส่งรหัสผ่าน MT5 ในแชทเด็ดขาด", "size": "xs", "weight": "bold", "color": "#B91C1C", "wrap": true }
+        { "type": "text", "text": "บัญชีจำลอง: ****1234 (XMGlobal-MT5-Demo1)", "size": "xs", "weight": "bold", "color": "#FFFFFF", "wrap": true },
+        { "type": "text", "text": "สถานะ EA: running | สถานะ VPS: online", "size": "xs", "color": "#22C55E", "wrap": true },
+        { "type": "text", "text": "ข้อมูลจำลองเท่านั้น ไม่มีคำสั่งเทรดจริง", "size": "xs", "color": "#CBD5E1", "wrap": true },
+        { "type": "text", "text": "สำคัญ: ห้ามส่งรหัสผ่าน MT5 ในแชทเด็ดขาด", "size": "xs", "weight": "bold", "color": "#EF4444", "wrap": true }
       ]
     },
     "footer": {
@@ -46,6 +51,7 @@
         {
           "type": "button",
           "style": "primary",
+          "color": "#CDAC65",
           "action": {
             "type": "uri",
             "label": "เปิดแดชบอร์ด DEMO",
@@ -55,6 +61,7 @@
         {
           "type": "button",
           "style": "secondary",
+          "color": "#112438",
           "action": {
             "type": "postback",
             "label": "เช็กสถานะ EA",

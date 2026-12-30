@@ -12,22 +12,27 @@
   },
   "contents": {
     "type": "bubble",
+    "styles": {
+      "header": { "backgroundColor": "#0C1C2B" },
+      "body": { "backgroundColor": "#112438" },
+      "footer": { "backgroundColor": "#0A1622", "separator": true, "separatorColor": "#CDAC65" }
+    },
     "header": {
       "type": "box",
       "layout": "horizontal",
       "contents": [
-        { "type": "text", "text": "ดำเนินการสำเร็จ (ACK แล้ว)", "weight": "bold", "size": "md", "color": "#15803D", "flex": 1 },
+        { "type": "text", "text": "ดำเนินการสำเร็จ (ACK แล้ว)", "weight": "bold", "size": "md", "color": "#22C55E", "flex": 1 },
         {
           "type": "box",
           "layout": "vertical",
-          "backgroundColor": "#1D4ED8",
+          "backgroundColor": "#CDAC65",
           "cornerRadius": "4px",
           "paddingStart": "8px",
           "paddingEnd": "8px",
           "paddingTop": "2px",
           "paddingBottom": "2px",
           "flex": 0,
-          "contents": [{ "type": "text", "text": "DEMO", "color": "#FFFFFF", "size": "xxs", "weight": "bold", "align": "center" }]
+          "contents": [{ "type": "text", "text": "DEMO", "color": "#0C1C2B", "size": "xxs", "weight": "bold", "align": "center" }]
         }
       ]
     },
@@ -36,9 +41,9 @@
       "layout": "vertical",
       "spacing": "sm",
       "contents": [
-        { "type": "box", "layout": "baseline", "spacing": "sm", "contents": [{ "type": "text", "text": "บัญชี", "color": "#6B7280", "size": "xs", "flex": 4 }, { "type": "text", "text": "****1234", "color": "#111827", "size": "xs", "weight": "bold", "flex": 6, "wrap": true, "align": "end" }] },
-        { "type": "box", "layout": "baseline", "spacing": "sm", "contents": [{ "type": "text", "text": "สถานะ", "color": "#6B7280", "size": "xs", "flex": 4 }, { "type": "text", "text": "สำเร็จ (acknowledged)", "color": "#111827", "size": "xs", "weight": "bold", "flex": 6, "wrap": true, "align": "end" }] },
-        { "type": "box", "layout": "baseline", "spacing": "sm", "contents": [{ "type": "text", "text": "เวลาที่แจ้งผล", "color": "#6B7280", "size": "xs", "flex": 4 }, { "type": "text", "text": "30 ธ.ค. 2569 16:40:05 น. (TH)", "color": "#111827", "size": "xs", "weight": "bold", "flex": 6, "wrap": true, "align": "end" }] }
+        { "type": "box", "layout": "baseline", "spacing": "sm", "contents": [{ "type": "text", "text": "บัญชี", "color": "#CBD5E1", "size": "xs", "flex": 4 }, { "type": "text", "text": "****1234", "color": "#FFFFFF", "size": "xs", "weight": "bold", "flex": 6, "wrap": true, "align": "end" }] },
+        { "type": "box", "layout": "baseline", "spacing": "sm", "contents": [{ "type": "text", "text": "สถานะ", "color": "#CBD5E1", "size": "xs", "flex": 4 }, { "type": "text", "text": "สำเร็จ (acknowledged)", "color": "#22C55E", "size": "xs", "weight": "bold", "flex": 6, "wrap": true, "align": "end" }] },
+        { "type": "box", "layout": "baseline", "spacing": "sm", "contents": [{ "type": "text", "text": "เวลาที่แจ้งผล", "color": "#CBD5E1", "size": "xs", "flex": 4 }, { "type": "text", "text": "30 ธ.ค. 2569 16:40:05 น. (TH)", "color": "#FFFFFF", "size": "xs", "weight": "bold", "flex": 6, "wrap": true, "align": "end" }] }
       ]
     }
   }

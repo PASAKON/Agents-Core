@@ -10,6 +10,13 @@ WIDTH = 2500
 HEIGHT = 1686
 LINE_MAX_BYTES = 1_048_576  # 1 MB LINE Rich Menu image limit
 
+# MoonieX Brand-Truth Palette (knowledge/brand-knowledge/brands/mooniex/BRAND.md)
+NAVY_TOP = (12, 28, 43)       # #0c1c2b
+NAVY_BOT = (10, 22, 34)       # #0a1622
+CARD_SURFACE = (17, 36, 56)   # #112438
+GOLD_PRIMARY = (205, 172, 101)  # #cdac65
+GOLD_DARK = (118, 101, 64)    # #766540
+
 
 def _png_chunk(tag: bytes, data: bytes) -> bytes:
     crc = zlib.crc32(tag + data) & 0xFFFFFFFF
@@ -33,19 +40,14 @@ def _solid_segment(r: int, g: int, b: int, count: int) -> bytes:
 
 def build_tab1_services_png() -> bytes:
     """2500x1686 PNG matching line_richmenu_tab1_services.json hitboxes (Services active)."""
-    border = (203, 213, 225)
-    active_blue = (29, 78, 216)
-    inactive_tab = (226, 232, 240)
-    white = (255, 255, 255)
-    accent_bar = (15, 23, 42)
-    tab_row_active = _solid_segment(*active_blue, 1250) + _solid_segment(*inactive_tab, 1250)
-    tab_div_row = _solid_segment(*accent_bar, WIDTH)
+    tab_row_active = _solid_segment(*GOLD_PRIMARY, 1250) + _solid_segment(*CARD_SURFACE, 1250)
+    tab_div_row = _solid_segment(*GOLD_PRIMARY, WIDTH)
     body_row = (
-        _solid_segment(*white, 1247)
-        + _solid_segment(*border, 6)
-        + _solid_segment(*white, 1247)
+        _solid_segment(*CARD_SURFACE, 1247)
+        + _solid_segment(*GOLD_DARK, 6)
+        + _solid_segment(*CARD_SURFACE, 1247)
     )
-    horiz_div = _solid_segment(*border, WIDTH)
+    horiz_div = _solid_segment(*GOLD_DARK, WIDTH)
 
     def row(y: int) -> bytes:
         if y < 234:
@@ -61,29 +63,23 @@ def build_tab1_services_png() -> bytes:
 
 def build_tab2_ea_png() -> bytes:
     """2500x1686 PNG matching line_richmenu_tab2_ea.json hitboxes (EA 6-button active)."""
-    border = (203, 213, 225)
-    inactive_tab = (226, 232, 240)
-    active_green = (21, 128, 61)
-    white = (255, 255, 255)
-    accent_bar = (15, 23, 42)
-    tint_demo = (239, 246, 255)
-    tab_row_ea = _solid_segment(*inactive_tab, 1250) + _solid_segment(*active_green, 1250)
-    tab_div_row = _solid_segment(*accent_bar, WIDTH)
+    tab_row_ea = _solid_segment(*CARD_SURFACE, 1250) + _solid_segment(*GOLD_PRIMARY, 1250)
+    tab_div_row = _solid_segment(*GOLD_PRIMARY, WIDTH)
     body_row_top = (
-        _solid_segment(*tint_demo, 830)
-        + _solid_segment(*border, 6)
-        + _solid_segment(*white, 828)
-        + _solid_segment(*border, 6)
-        + _solid_segment(*white, 830)
+        _solid_segment(*NAVY_TOP, 830)
+        + _solid_segment(*GOLD_DARK, 6)
+        + _solid_segment(*CARD_SURFACE, 828)
+        + _solid_segment(*GOLD_DARK, 6)
+        + _solid_segment(*CARD_SURFACE, 830)
     )
     body_row_bot = (
-        _solid_segment(*white, 830)
-        + _solid_segment(*border, 6)
-        + _solid_segment(*white, 828)
-        + _solid_segment(*border, 6)
-        + _solid_segment(*tint_demo, 830)
+        _solid_segment(*CARD_SURFACE, 830)
+        + _solid_segment(*GOLD_DARK, 6)
+        + _solid_segment(*CARD_SURFACE, 828)
+        + _solid_segment(*GOLD_DARK, 6)
+        + _solid_segment(*NAVY_BOT, 830)
     )
-    horiz_div = _solid_segment(*border, WIDTH)
+    horiz_div = _solid_segment(*GOLD_DARK, WIDTH)
 
     def row(y: int) -> bytes:
         if y < 234:
