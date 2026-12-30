@@ -2870,6 +2870,25 @@ def _merge_live_result(agg: LiveResult, part: LiveResult) -> None:
         agg.last_gap = part.last_gap
 
 
+def _higher_priority_waiter_queued(lock_key: str) -> str | None:
+    """Return owner name if a DM or defense waiter is queued behind `lock_key`, else None."""
+    if not lock_key:
+        return None
+    try:
+        from tools import home_lock
+
+        info = home_lock.queue_status(lock_key)
+        for w in info.get("waiters") or ():
+            owner = str(w.get("owner") or "")
+            purpose = str(w.get("purpose") or "")
+            combined = f"{owner} {purpose}".lower()
+            if "dm" in combined or "defense" in combined:
+                return owner or "dm_waiter"
+    except Exception:
+        return None
+    return None
+
+
 def run_live_clips(
     clip_runs: list[tuple[str, list[Proposal]]],
     driver: Driver,
@@ -2889,6 +2908,8 @@ def run_live_clips(
     on_clip: Callable[[int, str], None] | None = None,
     after_clip: Callable[[int, str, LiveResult], None] | None = None,
     budget: RunBudget | None = None,
+    lock_key: str = "",
+    waiter_check_fn: Callable[[str], str | None] | None = None,
 ) -> LiveResult:
     """Run live reply/like/DM across multiple clips in order, sharing one `--limit` (`max_actions`),
     one inter-action gap sequence, one account ledger (caps + comment-id keys), and one final
@@ -2898,6 +2919,14 @@ def run_live_clips(
     remaining = max_actions
     prev_gap: float | None = None
     for idx, (clip_ctx, clip_props) in enumerate(clip_runs):
+        if idx > 0 and lock_key:
+            checker = waiter_check_fn or _higher_priority_waiter_queued
+            waiter = checker(lock_key)
+            if waiter:
+                agg.stopped = f"yield_to_waiter:{waiter}"
+                agg.stopped_clip = idx
+                agg.log.append(f"yield: stopping before clip {idx + 1} for queued waiter {waiter}")
+                break
         if remaining is not None and remaining <= 0:
             agg.stopped = "max_actions"
             break
@@ -5894,8 +5923,12 @@ def main(argv: list[str] | None = None) -> int:
                         dm_enabled=bool(args.live_dm), offense_dm_handler=offense_dm_handler, max_actions=max_act,
                         on_clip=_switch_clip if picker_clips else None,
                         after_clip=_after_clip if can_watermark else None, budget=budget,
+                        lock_key=("" if args.no_home_lock else args.lock_key),
                     )
-                    if picker_clips and res.stopped in ("time_budget", "page_error") and res.stopped_clip is not None:
+                    if picker_clips and (
+                        res.stopped in ("time_budget", "page_error")
+                        or str(res.stopped).startswith("yield_to_waiter:")
+                    ) and res.stopped_clip is not None:
                         ledger.meta_set(f"sweep_cursor:{args.account}", clip_runs[res.stopped_clip][2])
                 print(f"live: replied {res.replied}, liked {res.liked}, DM'd {res.dm_sent}, skipped {res.skipped}, "
                       f"unsure {res.unsure}, stopped={res.stopped or 'no'}")

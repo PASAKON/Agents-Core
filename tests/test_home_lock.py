@@ -147,3 +147,68 @@ def test_unreachable_hub_is_exit_3(monkeypatch, capsys):
     assert home_lock.main(["list"]) == 3
     err = capsys.readouterr().err
     assert "unreachable" in err and TOKEN not in err
+
+
+def test_release_retries_transient_hub_errors_and_skips_non_transient(monkeypatch):
+    sleeps: list[float] = []
+    calls = {"n": 0}
+    monkeypatch.setattr(home_lock, "_sleep", sleeps.append)
+
+    def flaky_transport(method, op, body=None):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise home_lock.HubError("502 Bad Gateway", transient=True)
+        return 200, {"ok": True, "released": True}
+
+    monkeypatch.setattr(home_lock, "_transport", flaky_transport)
+    assert home_lock.release(KEY, "lunar-agno-bl_comments") is True
+    assert calls["n"] == 3
+    assert sleeps == [1.5, 3.0]
+
+    # Always transient -> stops after 3 total attempts and raises
+    sleeps.clear()
+    calls["n"] = 0
+
+    def always_down(method, op, body=None):
+        calls["n"] += 1
+        raise home_lock.HubError("ECONNREFUSED", transient=True)
+
+    monkeypatch.setattr(home_lock, "_transport", always_down)
+    with pytest.raises(home_lock.HubError, match="ECONNREFUSED"):
+        home_lock.release(KEY, "lunar-agno-bl_comments")
+    assert calls["n"] == 3
+    assert sleeps == [1.5, 3.0]
+
+    # Non-transient error -> zero retries
+    sleeps.clear()
+    calls["n"] = 0
+
+    def auth_err(method, op, body=None):
+        calls["n"] += 1
+        raise home_lock.HubError("401 unauthorized", transient=False)
+
+    monkeypatch.setattr(home_lock, "_transport", auth_err)
+    with pytest.raises(home_lock.HubError, match="401"):
+        home_lock.release(KEY, "lunar-agno-bl_comments")
+    assert calls["n"] == 1
+    assert sleeps == []
+
+
+def test_context_manager_release_survives_brief_console_restart(hub, monkeypatch):
+    sleeps: list[float] = []
+    real_transport = home_lock._transport
+    flaked = {"n": 0}
+    monkeypatch.setattr(home_lock, "_sleep", sleeps.append)
+
+    def wrapped(method, op, body=None):
+        if op == "release" and flaked["n"] < 2:
+            flaked["n"] += 1
+            raise home_lock.HubError("503 restarting", transient=True)
+        return real_transport(method, op, body)
+
+    monkeypatch.setattr(home_lock, "_transport", wrapped)
+    with home_lock.home_lock(KEY, owner="lunar-agno-bl_comments", purpose="comments"):
+        assert KEY in hub.locks
+    assert KEY not in hub.locks
+    assert flaked["n"] == 2
+    assert sleeps == [1.5, 3.0]

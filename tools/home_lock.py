@@ -480,11 +480,25 @@ def renew(key: str, owner: str | None = None, ttl: int = TTL_DEFAULT_S) -> dict:
     return acquire(key, owner, ttl)
 
 
+_RELEASE_RETRY_DELAYS_S = (1.5, 3.0)
+
+
 def release(key: str, owner: str | None = None) -> bool:
-    """Release your own lock. False when you did not hold it (expired, or someone else's)."""
+    """Release your own lock. False when you did not hold it (expired, or someone else's).
+
+    Retries transient HubErrors (e.g. ECONNREFUSED / 502 / 503 during a brief Console restart)
+    up to 3 total attempts (1.5s, 3.0s backoff via `_sleep`) so a restart never orphans an 1800s lock.
+    """
     owner = owner or default_owner()
     _check(key, owner)
-    status, body = _transport("POST", "release", {"key": key, "owner": owner})
+    for attempt in range(len(_RELEASE_RETRY_DELAYS_S) + 1):
+        try:
+            status, body = _transport("POST", "release", {"key": key, "owner": owner})
+            break
+        except HubError as exc:
+            if not getattr(exc, "transient", False) or attempt >= len(_RELEASE_RETRY_DELAYS_S):
+                raise
+            _sleep(_RELEASE_RETRY_DELAYS_S[attempt])
     if status == 409:
         raise _not_front_door(body) or HubError("hub refused (409)")
     return bool(body.get("released"))

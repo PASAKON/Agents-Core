@@ -61,7 +61,7 @@ from tools.bl_line_oa.engine import validate_bl_line_oa_bubbles  # noqa: E402
 _WINBOX_9285_SINGLE_WRITER_LOCK = threading.Lock()
 _CONTABO_9282_SINGLE_WRITER_LOCK = threading.Lock()
 # Reading takes ~75 s and writing ~25 s on a slow page: at 170 s no time was left to reply (live run 2026-12-23).
-BL_COMMENTS_BUDGET_S = 290
+BL_COMMENTS_BUDGET_S = 165  # 2m 45s; limits :9282 hold time behind DM defense
 BL_DM_STATE_DIR_CONTABO = Path("/opt/MoonieXHQ/Work/bl-dm/state")
 
 WORK_LUNAR_ROOT = Path("/opt/MoonieXHQ/Work/LunarAgent")

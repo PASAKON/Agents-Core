@@ -874,6 +874,7 @@ def test_default_run_sweep_releases_home_lock_on_timeout_and_flags_lock_held_for
     assert res_to["ok"] is False
     assert res_to["exit_code"] == 124
     assert released_owners == ["lunar-agno-bl_comments"]
+    assert lunar_gateway_api.BL_COMMENTS_BUDGET_S == 165
 
     class _LockHeldProc:
         returncode = 2
