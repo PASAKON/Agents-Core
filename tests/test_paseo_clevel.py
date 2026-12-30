@@ -196,6 +196,9 @@ def test_clevel_agy_passes_when_opted_in(tmp_path):
     import shutil
     repo = tmp_path / "repo"
     shutil.copytree(ROOT / "scripts" / "paseo", repo / "scripts" / "paseo")
+    (repo / "scripts" / "lib").mkdir(exist_ok=True)
+    (repo / "scripts" / "lib" / "ph-prepare.sh").write_text("org_flag() { false; }\n")
+    shutil.copy2(ROOT / "scripts" / "lib" / "job-scope.sh", repo / "scripts" / "lib")
     (repo / "scripts" / "hub").mkdir(parents=True)
     wrapper_db = repo / "scripts" / "hub" / "with-org-db-env.sh"
     wrapper_db.write_text('#!/bin/sh\nexec "$@"\n')

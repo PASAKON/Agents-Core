@@ -457,6 +457,9 @@ def test_agy_switched_on_needs_the_guards_and_adds_them(tmp_path):
     root = tmp_path / "repo"
     shutil.copytree(ROOT / "scripts" / "paseo", root / "scripts" / "paseo",
                     ignore=shutil.ignore_patterns("app", "agy-hooks"))
+    (root / "scripts" / "lib").mkdir(exist_ok=True)
+    (root / "scripts" / "lib" / "ph-prepare.sh").write_text("org_flag() { false; }\n")
+    shutil.copy2(ROOT / "scripts" / "lib" / "job-scope.sh", root / "scripts" / "lib")
     (root / "scripts" / "hub").mkdir()
     shutil.copy2(ROOT / "scripts" / "hub" / "with-org-db-env.sh", root / "scripts" / "hub")
     (root / "tools").mkdir()

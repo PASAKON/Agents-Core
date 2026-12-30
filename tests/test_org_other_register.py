@@ -24,6 +24,8 @@ def _copy_repo(tmp_path: Path) -> tuple[Path, Path, Path]:
     (repo / "scripts" / "lib").mkdir(parents=True)
     (repo / "scripts" / "lib" / "cos_host.py").write_text('print("contabo")\n', encoding="utf-8")
     (repo / "scripts" / "lib" / "coo_host.py").write_text('print("contabo")\n', encoding="utf-8")
+    (repo / "scripts" / "lib" / "ph-prepare.sh").write_text("org_flag() { false; }\n", encoding="utf-8")
+    shutil.copy2(ROOT / "scripts" / "lib" / "job-scope.sh", repo / "scripts" / "lib")
     log = tmp_path / "reg.log"
     (repo / "scripts" / "hub").mkdir(parents=True)
     org_py = repo / "scripts" / "hub" / "org-python.sh"
