@@ -10,6 +10,11 @@ Paseo waits 10 s for the answer to `initialize`, a limit it does not let us set.
 than that (24 Dec: "ACP provider antigravity did not initialize" when the COO switched). So the answer agy gave
 last time, kept per binary and request, goes back at once; agy still gets the request, and its own answer
 replaces the kept one instead of reaching Paseo twice.
+
+Paseo also waits without a limit for the answer to every other request, and its ACP library leaves a request open
+when the server ends. One `session/set_model` that agy never answered locked the COS room until a restart of the
+daemon (30 Dec). So a control request gets an error after CONTROL_TIMEOUT_S, and when agy ends each request that is
+still open gets one.
 """
 import hashlib
 import importlib
@@ -45,6 +50,20 @@ _permit()
 
 OPENS_SESSION = {"session/new", "session/load", "session/resume", "session/fork"}
 OTHER_MODES = {"accept-edits", "plan", "auto"}
+# Only the quick setters. A prompt runs for hours, and opening a session starts its tool servers, which can take
+# longer than this on a busy box.
+CONTROL = {"session/set_model", "session/set_mode", "session/set_config_option"}
+
+
+def _control_timeout_s() -> float:
+    try:
+        value = float(os.environ.get("ORG_ACP_CONTROL_TIMEOUT_S") or 15)
+    except ValueError:
+        return 15.0
+    return value if 0 < value <= 600 else 15.0
+
+
+CONTROL_TIMEOUT_S = _control_timeout_s()
 
 
 def refused(line: bytes):
@@ -146,6 +165,75 @@ def _resolve_child_cmd(cmd):
     return [exe, *cmd[1:]]
 
 
+class OpenRequests:
+    """The client's requests that the server has not answered. Each gets one answer: the server's, or an error."""
+
+    def __init__(self, send, timeout_s: float) -> None:
+        self._send, self._timeout_s = send, timeout_s
+        self._lock = threading.Lock()
+        self._open: dict = {}        # request id -> its timer, or None when it may take as long as it needs
+        self._late: set = set()      # ids answered with a timeout; the server's own answer is dropped
+        self._ended = False
+
+    def add(self, line: bytes) -> None:
+        """Note the request in `line`, just before it goes to the server."""
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            return
+        if not isinstance(msg, dict) or not isinstance(msg.get("method"), str) or not isinstance(msg.get("id"), (int, str)):
+            return
+        rid, timer = msg["id"], None
+        with self._lock:
+            self._late.discard(rid)
+            if not self._ended:
+                if msg["method"] in CONTROL:
+                    timer = threading.Timer(self._timeout_s, self._timed_out, (rid, msg["method"]))
+                    timer.daemon = True
+                self._open[rid] = timer
+                if timer:
+                    timer.start()
+                return
+        self._fail(rid, "the ACP server has ended")
+
+    def answered(self, rid) -> bool:
+        """The server answered `rid`. False when the client already has a timeout for it."""
+        with self._lock:
+            if rid in self._late:
+                self._late.discard(rid)
+                return False
+            timer = self._open.pop(rid, None)
+        if timer:
+            timer.cancel()
+        return True
+
+    def end(self, tell: bool) -> None:
+        """The server has ended: no answer comes any more. `tell` is False when the client left first."""
+        with self._lock:
+            self._ended = True
+            left, self._open = self._open, {}
+        for rid, timer in left.items():
+            if timer:
+                timer.cancel()
+            if tell:
+                self._fail(rid, "the ACP server ended before it answered")
+
+    def _timed_out(self, rid, method: str) -> None:
+        with self._lock:
+            if rid not in self._open:
+                return
+            del self._open[rid]
+            self._late.add(rid)
+        print(f"acp: {method} got no answer in {self._timeout_s:g}s", file=sys.stderr, flush=True)
+        self._fail(rid, f"ACP control request timed out after {self._timeout_s:g}s")
+
+    def _fail(self, rid, why: str) -> None:
+        try:
+            self._send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": why}})
+        except (OSError, ValueError):      # the client has gone
+            pass
+
+
 def run(cmd, pointer, to_agent=lambda line: (line, None), from_agent=lambda line: (line, None)) -> int:
     """Run `cmd`. `to_agent` and `from_agent` see each line and return (the line to pass on or None, the answer
     to its sender or None)."""
@@ -162,14 +250,18 @@ def run(cmd, pointer, to_agent=lambda line: (line, None), from_agent=lambda line
         sig = getattr(signal, sig_name, None)
         if sig is not None:
             signal.signal(sig, _forward_sig)
-    lock = threading.Lock()
+    # One lock for each direction: a server that stops reading must not hold up an answer to Paseo.
+    to_child, to_client = threading.Lock(), threading.Lock()
     init = {}      # request id -> (path of the kept answer, whether Paseo already has an answer)
 
     def write(out, data) -> None:
         if data is not None:
-            with lock:
+            with to_child if out is child.stdin else to_client:
                 out.write(data if isinstance(data, bytes) else json.dumps(data).encode() + b"\n")
                 out.flush()
+
+    open_requests = OpenRequests(lambda reply: write(sys.stdout.buffer, reply), CONTROL_TIMEOUT_S)
+    client_left = threading.Event()
 
     def feed() -> None:
         try:
@@ -184,8 +276,11 @@ def run(cmd, pointer, to_agent=lambda line: (line, None), from_agent=lambda line
                 if reply is None:
                     line, reply = to_agent(line)
                     # The pointer is ours and goes in last: a filter would cut the message tag that the COS's explains.
+                    if line and not (cache is not None and init[cache[1]][1]):
+                        open_requests.add(line)
                     write(child.stdin, line and with_pointer(line, pointer))
                 write(sys.stdout.buffer, reply)
+            client_left.set()
             child.stdin.close()
         except OSError:
             pass
@@ -197,6 +292,8 @@ def run(cmd, pointer, to_agent=lambda line: (line, None), from_agent=lambda line
             mid = msg.get("id") if isinstance(msg, dict) and "method" not in msg else None
         except ValueError:
             mid = None
+        if isinstance(mid, (int, str)) and not open_requests.answered(mid):
+            continue
         if mid is not None and mid in init:
             path, answered = init.pop(mid)
             if isinstance(msg.get("result"), dict):
@@ -209,6 +306,7 @@ def run(cmd, pointer, to_agent=lambda line: (line, None), from_agent=lambda line
         except (OSError, ValueError):      # it has ended
             pass
         write(sys.stdout.buffer, line)
+    open_requests.end(tell=not client_left.is_set())
     return child.wait()
 
 

@@ -415,6 +415,7 @@ def _inspect_info_and_alive(call_run, target_id: str) -> tuple[bool, dict | None
     return True, None
 
 
+NO_SESSION_YET = "lacks persistence"  # Paseo's words when `agent reload` finds no stored session
 WAKE_DEDUP_TTL_S = 1200.0  # 20m, matching room stall window
 
 
@@ -523,15 +524,19 @@ def wake_detail(
                 }
             r_rel, rel_err = _call_run("agent", "reload", aid, timeout=_reload_timeout_s())
             if r_rel is None or r_rel.returncode != 0:
-                tail = rel_err or " ".join(str((r_rel.stderr or r_rel.stdout) if r_rel else "").split())[:160]
-                return {
-                    "woke": False,
-                    "stuck_since": None,
-                    "agent_id": aid,
-                    "reloaded": False,
-                    "error": f"reload failed: {tail or 'unknown'}",
-                }
-            reloaded = True
+                said = f"{r_rel.stderr or ''} {r_rel.stdout or ''}" if r_rel is not None else ""
+                # A room whose provider was just switched has no session to reload yet; `agent send` opens its first.
+                if NO_SESSION_YET not in said:
+                    tail = rel_err or " ".join(str((r_rel.stderr or r_rel.stdout) if r_rel else "").split())[:160]
+                    return {
+                        "woke": False,
+                        "stuck_since": None,
+                        "agent_id": aid,
+                        "reloaded": False,
+                        "error": f"reload failed: {tail or 'unknown'}",
+                    }
+            else:
+                reloaded = True
 
         stuck_since = check_room_stall(info, now=now)
         now_ts = float(now if now is not None else time.time())
