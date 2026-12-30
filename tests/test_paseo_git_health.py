@@ -2,10 +2,15 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import signal
 import subprocess
+import sys
 from types import SimpleNamespace
 from typing import Any
+
+import pytest
 
 from tools import paseo_git_health, ph_cortex_guard
 
@@ -233,3 +238,149 @@ def test_ph_cortex_guard_rotates_on_timeline_bytes_when_idle(tmp_path: Path) -> 
     )
     assert busy["action_needed"] == "none"
     assert "above_threshold_but_busy" in busy["reason"]
+
+
+def _write_fake_proc(
+    proc_root: Path,
+    *,
+    pid: int,
+    ppid: int,
+    comm: str,
+    state: str = "S",
+    starttime_ticks: int,
+    cmdline: list[str],
+    cgroup: str = "",
+) -> None:
+    pdir = proc_root / str(pid)
+    pdir.mkdir(parents=True, exist_ok=True)
+    # Fields after ')': 0=state, 1=ppid, ..., 19=starttime (18 filler zeros at indices 2..19 before starttime)
+    rest = [state, str(ppid)] + ["0"] * 17 + [str(starttime_ticks)]
+    (pdir / "stat").write_text(f"{pid} ({comm}) {' '.join(rest)}\n", encoding="utf-8")
+    (pdir / "cmdline").write_bytes(("\0".join(cmdline) + "\0").encode("utf-8"))
+    (pdir / "cgroup").write_text(cgroup, encoding="utf-8")
+
+
+def test_proc_fallback_reaps_without_psutil_and_parses_parenthesized_comm(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(sys.modules, "psutil", None)
+    monkeypatch.setattr(os, "sysconf", lambda name: 100 if name == "SC_CLK_TCK" else 0)
+
+    proc_root = tmp_path / "proc"
+    proc_root.mkdir()
+    (proc_root / "uptime").write_text("1000.00 500.00\n", encoding="utf-8")
+    cg_paseo = "0::/system.slice/mooniex-paseo.service\n"
+    cg_other = "0::/user.slice/org-tmux.scope\n"
+
+    # Paseo parent daemon for parent-walk test
+    _write_fake_proc(
+        proc_root,
+        pid=200,
+        ppid=1,
+        comm="node",
+        starttime_ticks=100,
+        cmdline=["/opt/mooniex-paseo/node22/bin/node", "/opt/mooniex-paseo/app/node_modules/@getpaseo/cli/bin/paseo", "daemon", "run"],
+        cgroup=cg_other,
+    )
+    # Old fetch inside Paseo cgroup with spaces & nested parens in comm (age = 1000 - 700 = 300s)
+    _write_fake_proc(
+        proc_root,
+        pid=1234,
+        ppid=100,
+        comm="git (fetch)",
+        starttime_ticks=70000,
+        cmdline=["/usr/bin/git", "-C", "/opt/repo", "fetch", "origin"],
+        cgroup=cg_paseo,
+    )
+    # Old status NOT in Paseo cgroup, child of Paseo daemon pid 200 (age = 1000 - 800 = 200s)
+    _write_fake_proc(
+        proc_root,
+        pid=1235,
+        ppid=200,
+        comm="git",
+        starttime_ticks=80000,
+        cmdline=["git", "status", "--porcelain"],
+        cgroup=cg_other,
+    )
+    # Young fetch (age = 50s) -> must stay untouched
+    _write_fake_proc(
+        proc_root,
+        pid=1236,
+        ppid=200,
+        comm="git",
+        starttime_ticks=95000,
+        cmdline=["git", "fetch", "origin"],
+        cgroup=cg_paseo,
+    )
+    # Write commands (age = 500s) -> must stay untouched
+    for wpid, sub in ((1237, "commit"), (1238, "merge"), (1239, "push")):
+        _write_fake_proc(
+            proc_root,
+            pid=wpid,
+            ppid=200,
+            comm="git",
+            starttime_ticks=50000,
+            cmdline=["git", sub],
+            cgroup=cg_paseo,
+        )
+
+    assert paseo_git_health._parse_proc_stat((proc_root / "1234" / "stat").read_text()) == ("S", 100, 70000)
+
+    signals_sent: list[tuple[int, int]] = []
+    alive: set[int] = {200, 1234, 1235, 1236, 1237, 1238, 1239}
+
+    def fake_kill(pid: int, sig: int) -> None:
+        if pid not in alive:
+            raise ProcessLookupError(pid)
+        if sig == 0:
+            return
+        signals_sent.append((pid, sig))
+        if sig == signal.SIGTERM and pid == 1235:
+            alive.discard(pid)
+        elif sig == signal.SIGKILL:
+            alive.discard(pid)
+
+    monkeypatch.setattr(os, "kill", fake_kill)
+
+    reaped = paseo_git_health.reap_stuck_paseo_git(
+        max_age_s=120.0,
+        dry_run=False,
+        proc_root=proc_root,
+        now_ts=1_800_000_000.0,
+        kill_wait_s=0.01,
+    )
+    by_pid = {r["pid"]: r for r in reaped}
+    assert set(by_pid.keys()) == {1234, 1235}
+    assert by_pid[1234]["killed"] is True and by_pid[1234]["escalated_sigkill"] is True
+    assert by_pid[1234]["age_s"] == 300.0
+    assert by_pid[1235]["killed"] is True and by_pid[1235]["escalated_sigkill"] is False
+    assert (1234, signal.SIGTERM) in signals_sent and (1234, signal.SIGKILL) in signals_sent
+    assert (1235, signal.SIGTERM) in signals_sent
+    assert not any(pid in {1236, 1237, 1238, 1239} for pid, _ in signals_sent)
+
+
+def test_proc_fallback_missing_proc_and_zombie_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(sys.modules, "psutil", None)
+    assert paseo_git_health.reap_stuck_paseo_git(proc_root=tmp_path / "missing-proc") == []
+
+    # Zombie counts as not running; ProcessLookupError maps to NoSuchProcess
+    proc_root = tmp_path / "proc"
+    proc_root.mkdir()
+    _write_fake_proc(proc_root, pid=555, ppid=1, comm="git", state="Z", starttime_ticks=10, cmdline=["git", "fetch"])
+    entry = paseo_git_health._ProcEntry(
+        pid=555, ppid=1, cmdline=["git", "fetch"], create_time=0.0, cgroup="", proc_root=proc_root
+    )
+    monkeypatch.setattr(os, "kill", lambda pid, sig: None)
+    assert entry.is_running() is False
+    assert entry.wait(timeout=0.05) == 0
+
+    def raise_gone(pid: int, sig: int) -> None:
+        raise ProcessLookupError(pid)
+
+    monkeypatch.setattr(os, "kill", raise_gone)
+    with pytest.raises(paseo_git_health.NoSuchProcess):
+        entry.terminate()
