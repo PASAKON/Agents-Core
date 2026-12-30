@@ -61,6 +61,25 @@ EA_WINBOX_HOST = "winbox"
 EA_WINBOX_ROOT = r"C:\Users\passg\ea-v846"
 EA_WINBOX_WRAPPER = "scripts/windows/ea-backtest.ps1"
 EA_PUBLIC_REPO_DENIED_EXTS = (".mq5", ".mqh", ".ex5", ".set")
+# Scoped grant Q-20261230-0925-e2fa strictly for project_head-7d219706 on winbox.
+EA_MT5_LIVE_ROOT = "c:/users/passg/mt5-xm-micro"
+EA_MT5_LIVE_READONLY_FILES = frozenset({
+    "c:/users/passg/mt5-xm-micro/mql5/files/xm_micro_status.json",
+    "c:/users/passg/mt5-xm-micro/mql5/files/xm_micro_orders.jsonl",
+})
+EA_MT5_LIVE_HASH_EXACT = frozenset({
+    "c:/users/passg/mt5-xm-micro/mql5/experts/moonx_xm_micro_live.ex5",
+})
+_EA_MT5_LIVE_PRESET_DIR = "c:/users/passg/mt5-xm-micro/mql5/presets"
+_EA_MT5_LIVE_PRESET_RE = re.compile(r"^xm_micro_[a-z0-9_.-]+\.set$", re.IGNORECASE)
+_EA_HASH_PATH_TOKEN = r"[^\s;&|`$<>\"'\r\n*?]+"
+_EA_HASH_CMD_RE = re.compile(
+    rf"(?:sha256sum\s+(?P<s_path>{_EA_HASH_PATH_TOKEN})"
+    rf"|certutil\s+-hashfile\s+(?P<c_path>{_EA_HASH_PATH_TOKEN})\s+SHA256)\Z",
+    re.IGNORECASE,
+)
+_EA_MERGE_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_EA_MERGE_REPO = "PASAKON/MoonieX-ExpertAdvisor"
 _EA_SAFE_NAME_RE = r"[A-Za-z0-9][A-Za-z0-9_.-]*"
 _EA_CMD_RE = re.compile(
     rf"powershell -NoProfile -ExecutionPolicy Bypass -File "
@@ -238,6 +257,38 @@ def _win_in(norm: str, roots: tuple[str, ...]) -> bool:
         rn = r.rstrip("/")
         if norm == rn or norm.startswith(rn + "/"):
             return True
+
+
+def _ea_winbox_hash_path_ok(raw_path: str, cwd: str) -> bool:
+    """Q-20261230-0925-e2fa read-only hash allowlist for project_head-7d219706 on winbox."""
+    try:
+        norm = _win_norm(raw_path, cwd)
+    except No:
+        return False
+    ea_root = _win_ea_root()
+    if _win_in(norm, (ea_root,)) and norm != ea_root:
+        base = posixpath.basename(norm).lower()
+        if base.startswith("start-") and base.endswith(".ini"):
+            return False
+        return True
+    if norm in EA_MT5_LIVE_HASH_EXACT:
+        return True
+    if _win_parent(norm) == _EA_MT5_LIVE_PRESET_DIR:
+        base = posixpath.basename(norm).lower()
+        if ".." not in base and _EA_MT5_LIVE_PRESET_RE.fullmatch(base):
+            return True
+    return False
+
+
+def _ea_winbox_hash_command_ok(text: str, cwd: str) -> bool:
+    """Exact read-only sha256sum / certutil -hashfile ... SHA256 check (Q-20261230-0925-e2fa)."""
+    if "\0" in text or "\r" in text or "\n" in text:
+        return False
+    m = _EA_HASH_CMD_RE.match(text)
+    if not m:
+        return False
+    raw_path = m.group("s_path") or m.group("c_path") or ""
+    return _ea_winbox_hash_path_ok(raw_path, cwd)
     return False
 
 
@@ -290,6 +341,38 @@ def _is_ea_winbox_ph(role: str = "", session_id: str = "", host: str = "") -> bo
     return True
 
 
+def _ea_winbox_hash_path_ok(raw_path: str, cwd: str) -> bool:
+    """Q-20261230-0925-e2fa read-only hash allowlist for project_head-7d219706 on winbox."""
+    try:
+        norm = _win_norm(raw_path, cwd)
+    except No:
+        return False
+    ea_root = _win_ea_root()
+    if _win_in(norm, (ea_root,)) and norm != ea_root:
+        base = posixpath.basename(norm).lower()
+        if base.startswith("start-") and base.endswith(".ini"):
+            return False
+        return True
+    if norm in EA_MT5_LIVE_HASH_EXACT:
+        return True
+    if _win_parent(norm) == _EA_MT5_LIVE_PRESET_DIR:
+        base = posixpath.basename(norm).lower()
+        if ".." not in base and _EA_MT5_LIVE_PRESET_RE.fullmatch(base):
+            return True
+    return False
+
+
+def _ea_winbox_hash_command_ok(text: str, cwd: str) -> bool:
+    """Exact read-only sha256sum / certutil -hashfile ... SHA256 check (Q-20261230-0925-e2fa)."""
+    if "\0" in text or "\r" in text or "\n" in text:
+        return False
+    m = _EA_HASH_CMD_RE.match(text)
+    if not m:
+        return False
+    raw_path = m.group("s_path") or m.group("c_path") or ""
+    return _ea_winbox_hash_path_ok(raw_path, cwd)
+
+
 def _ea_backtest_command_ok(text: str, cwd: str) -> bool:
     """Exact command form only for scripts/windows/ea-backtest.ps1 (Q-20261227-0209-58ba)."""
     if "\0" in text or "\r" in text or "\n" in text:
@@ -315,6 +398,38 @@ def _ea_backtest_command_ok(text: str, cwd: str) -> bool:
         except No:
             return False
     return True
+
+
+def _ea_winbox_hash_path_ok(raw_path: str, cwd: str) -> bool:
+    """Q-20261230-0925-e2fa read-only hash allowlist for project_head-7d219706 on winbox."""
+    try:
+        norm = _win_norm(raw_path, cwd)
+    except No:
+        return False
+    ea_root = _win_ea_root()
+    if _win_in(norm, (ea_root,)) and norm != ea_root:
+        base = posixpath.basename(norm).lower()
+        if base.startswith("start-") and base.endswith(".ini"):
+            return False
+        return True
+    if norm in EA_MT5_LIVE_HASH_EXACT:
+        return True
+    if _win_parent(norm) == _EA_MT5_LIVE_PRESET_DIR:
+        base = posixpath.basename(norm).lower()
+        if ".." not in base and _EA_MT5_LIVE_PRESET_RE.fullmatch(base):
+            return True
+    return False
+
+
+def _ea_winbox_hash_command_ok(text: str, cwd: str) -> bool:
+    """Exact read-only sha256sum / certutil -hashfile ... SHA256 check (Q-20261230-0925-e2fa)."""
+    if "\0" in text or "\r" in text or "\n" in text:
+        return False
+    m = _EA_HASH_CMD_RE.match(text)
+    if not m:
+        return False
+    raw_path = m.group("s_path") or m.group("c_path") or ""
+    return _ea_winbox_hash_path_ok(raw_path, cwd)
 
 
 def _extract_write_texts(args: dict) -> list[str]:
@@ -627,13 +742,17 @@ def not_above_family(path: str, cwd: str, role: str = "") -> None:
         raise No("the chats of SomPong are below this folder; name a narrower one")
 
 
-def readable(path: str, cwd: str, role: str = "", *, session_id: str = "", host: str = "") -> None:
+def readable(path: str, cwd: str, role: str = "", *, session_id: str = "", host: str = "",
+             exact_ea_live_read: bool = False) -> None:
     if _is_nt():
         norm = _win_norm(path, cwd)
         if _win_in(norm, _win_reads()):
             return
-        if _is_ea_winbox_ph(role, session_id, host) and _win_in(norm, (_win_ea_root(),)):
-            return
+        if _is_ea_winbox_ph(role, session_id, host):
+            if _win_in(norm, (_win_ea_root(),)):
+                return
+            if exact_ea_live_read and norm in EA_MT5_LIVE_READONLY_FILES:
+                return
         raise No(f"{path} is outside the folders you may read")
     real = _real(path, cwd)
     if SECRET.search(path) or SECRET.search(str(real)):
@@ -652,6 +771,8 @@ def writable(path: str, cwd: str, role: str = "", *, session_id: str = "", host:
         if re.search(r"[*?\[\0]", path):
             raise No("a file that is written needs its full name")
         if _is_ea_winbox_ph(role, session_id, host):
+            if _win_in(norm, (EA_MT5_LIVE_ROOT,)):
+                raise No(f"{path} is read-only live MT5 path and may never be written")
             ea_root = _win_ea_root()
             if _win_in(norm, (ea_root,)) and norm != ea_root:
                 return
@@ -841,7 +962,7 @@ def git(words: list[str], cwd: str, role: str = "") -> None:
 GH_SHORT = {"-R": "--repo", "-B": "--base", "-H": "--head", "-t": "--title", "-b": "--body", "-F": "--body-file"}
 
 
-def gh(words: list[str], cwd: str, role: str = "") -> None:
+def gh(words: list[str], cwd: str, role: str = "", *, session_id: str = "", host: str = "") -> None:
     what, opts = " ".join(words[:2]), words[2:]
     if what in ("pr view", "pr checks", "pr diff", "pr list", "pr status", "run view", "run list", "issue view",
                 "issue list", "repo view"):
@@ -850,6 +971,42 @@ def gh(words: list[str], cwd: str, role: str = "") -> None:
         return
     if role == PM_ROLE:
         raise No(f"project_manager is read-only and cannot run gh {what}")
+    if what == "pr merge":
+        if not _is_ea_winbox_ph(role, session_id, host):
+            raise No("gh reads, opens a PR or files an issue; a merge is your C-level's: write one `report` letter")
+        if not opts or not re.fullmatch(r"[1-9][0-9]*", opts[0]):
+            raise No("gh pr merge requires a numeric PR number")
+        k, seen_repo, seen_sha, saw_merge = 1, None, None, False
+        while k < len(opts):
+            name, eq, value = opts[k].partition("=")
+            name = GH_SHORT.get(name, name)
+            if name == "--merge" and not eq:
+                saw_merge = True
+                k += 1
+                continue
+            if name not in ("--repo", "--match-head-commit"):
+                raise No(f"gh pr merge flag {opts[k]} is not allowed (only -R/--repo, --merge, --match-head-commit)")
+            if not eq:
+                k += 1
+                if k >= len(opts):
+                    raise No(f"gh pr merge: {name} has no value")
+                value = opts[k]
+            if name == "--repo":
+                if seen_repo is not None:
+                    raise No("gh pr merge: duplicate --repo")
+                seen_repo = value
+            else:
+                if seen_sha is not None:
+                    raise No("gh pr merge: duplicate --match-head-commit")
+                seen_sha = value
+            k += 1
+        if seen_repo != _EA_MERGE_REPO:
+            raise No(f"gh pr merge is restricted strictly to {_EA_MERGE_REPO}")
+        if not saw_merge:
+            raise No("gh pr merge requires --merge")
+        if not seen_sha or not _EA_MERGE_SHA_RE.fullmatch(seen_sha):
+            raise No("gh pr merge requires --match-head-commit <40hex>")
+        return
     if what not in ("pr create", "pr edit", "issue create"):
         raise No("gh reads, opens a PR or files an issue; a merge is your C-level's: write one `report` letter")
     k, seen = 0, {}
@@ -1094,7 +1251,7 @@ def org_python(words: list[str], cwd: str, role: str) -> None:
             readable(w.split("=", 1)[-1] if w.startswith("--") else w, cwd)
 
 
-def simple(words: list[str], cwd: str, role: str) -> str:
+def simple(words: list[str], cwd: str, role: str, *, session_id: str = "", host: str = "") -> str:
     """Raises No, or returns the folder the next command runs in."""
     words = list(words)
     if words and words[0].startswith("./scripts/"):
@@ -1187,7 +1344,7 @@ def simple(words: list[str], cwd: str, role: str) -> str:
     elif prog == "git":
         git(rest, cwd, role)
     elif prog == "gh":
-        gh(rest, cwd, role)
+        gh(rest, cwd, role, session_id=session_id, host=host)
     elif prog == "gitleaks" and rest[:1] in (["git"], ["dir"], ["detect"]):
         _without(rest, ("--report-path", "-r", "--config", "-c"), prog)
         words_readable(rest, cwd)
@@ -1222,7 +1379,9 @@ def simple(words: list[str], cwd: str, role: str) -> str:
 
 
 def command(text: str, cwd: str, role: str = "", *, session_id: str = "", host: str = "") -> None:
-    if _is_ea_winbox_ph(role, session_id, host) and _ea_backtest_command_ok(text, cwd):
+    if _is_ea_winbox_ph(role, session_id, host) and (
+        _ea_backtest_command_ok(text, cwd) or _ea_winbox_hash_command_ok(text, cwd)
+    ):
         return
     boxed = _BOX.fullmatch(text.strip())
     if boxed and "BOX" not in boxed[1].split("\n"):
@@ -1241,7 +1400,7 @@ def command(text: str, cwd: str, role: str = "", *, session_id: str = "", host: 
             writable(path, cwd, role)
         if not words:
             continue
-        to = simple(words, cwd, role)
+        to = simple(words, cwd, role, session_id=session_id, host=host)
         if words[0] == "cd":
             after = [c[0] for c in cmds[k + 1:]]
             if sign in ("|", "||") or after[:1] in (["|"], ["||"]):
@@ -1347,7 +1506,8 @@ def refusal(name: str, args: dict, cwd: str, role: str = "", *, session_id: str 
         if name == "run_command":
             command(str(args["CommandLine"]), cwd, role, session_id=session_id, host=host)
         elif name in READ_TOOLS:
-            readable(str(args[READ_TOOLS[name]]), cwd, role, session_id=session_id, host=host)
+            readable(str(args[READ_TOOLS[name]]), cwd, role, session_id=session_id, host=host,
+                     exact_ea_live_read=True)
         elif name in WRITE_TOOLS:
             target = str(args[WRITE_TOOLS[name]])
             writable(target, cwd, role, session_id=session_id, host=host)

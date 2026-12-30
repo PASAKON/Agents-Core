@@ -21,7 +21,7 @@ def _load(name: str, rel: str):
     return mod
 
 
-def test_acp_init_cache_fallback_ignores_params_difference(tmp_path: Path, monkeypatch) -> None:
+def test_acp_init_cache_single_file_ignores_params_difference(tmp_path: Path, monkeypatch) -> None:
     acp = _load("acp_cache_test", "scripts/paseo/acp-default-mode.py")
     monkeypatch.setenv("ORG_ACP_INIT_CACHE", str(tmp_path))
 
@@ -32,21 +32,16 @@ def test_acp_init_cache_fallback_ignores_params_difference(tmp_path: Path, monke
     req_probe = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "probe"}}}).encode()
     req_live = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {"clientInfo": {"name": "paseo-live"}}}).encode()
 
-    (exact_p, fb_p), id1 = acp._init_cache_paths(cmd, req_probe)
-    (exact_l, fb_l), id2 = acp._init_cache_paths(cmd, req_live)
+    path_probe, id1 = acp._init_cache(cmd, req_probe)
+    path_live, id2 = acp._init_cache(cmd, req_live)
     assert id1 == 1 and id2 == 2
-    assert exact_p != exact_l
-    assert fb_p == fb_l
-
-    # Backwards-compatible _init_cache returns exact path.
-    assert acp._init_cache(cmd, req_probe) == (exact_p, 1)
+    assert path_probe == path_live
 
     sample_result = {"protocolVersion": 1, "agentCapabilities": {}}
-    acp._keep(exact_p, sample_result)
-    acp._keep(fb_p, sample_result)
+    acp._keep(path_probe, sample_result)
 
-    assert acp._kept(exact_l) is None
-    assert acp._kept(fb_l) == sample_result
+    assert len(list(tmp_path.glob("*.json"))) == 1
+    assert acp._kept(path_live) == sample_result
 
 
 def test_cos_agy_guards_work_caches_pass_by_bridge_mtime(tmp_path: Path, monkeypatch) -> None:

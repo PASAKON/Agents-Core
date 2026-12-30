@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timedelta, timezone
+import importlib
 import json
 import os
 from pathlib import Path
@@ -93,7 +94,7 @@ def _resolve_youtube_api_key(api_key: str | None = None) -> str:
     if env_key:
         return env_key
     try:
-        from tools import infisical_setup as inf
+        inf = sys.modules.get("tools.infisical_setup") or importlib.import_module("tools.infisical_setup")
 
         org = inf.Org(inf.self_host())
         proj = inf._project(org, "Agents-Core")
