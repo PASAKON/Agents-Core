@@ -185,3 +185,11 @@ class LIFFAuthService:
             if not csrf_token or not hmac.compare_digest(csrf_token, session.csrf_token):
                 raise LIFFAuthError("invalid_csrf", "Missing or invalid CSRF token")
         return session
+
+    def revoke_user_sessions(self, user_id: str) -> int:
+        """Revoke all active LIFF sessions for a user (required on account switch/unlink/kill-switch)."""
+        with self._lock:
+            to_drop = [sid for sid, sess in self._sessions.items() if sess.user_id == user_id]
+            for sid in to_drop:
+                self._sessions.pop(sid, None)
+            return len(to_drop)

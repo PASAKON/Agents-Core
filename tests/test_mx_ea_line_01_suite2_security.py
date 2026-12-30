@@ -220,3 +220,7 @@ def test_liff_id_token_verification_and_csrf_no_store_headers():
     with pytest.raises(LIFFAuthError, match="invalid_csrf"):
         auth.verify_request(session_id=session.session_id, csrf_token="bad-csrf", mutating=True)
     assert auth.verify_request(session_id=session.session_id, csrf_token=session.csrf_token, mutating=True).user_id == "U_TESTER_A"
+
+    assert auth.revoke_user_sessions("U_TESTER_A") == 1
+    with pytest.raises(LIFFAuthError, match="session_not_found"):
+        auth.verify_request(session_id=session.session_id, mutating=False)

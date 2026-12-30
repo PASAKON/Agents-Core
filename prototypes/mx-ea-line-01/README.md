@@ -26,10 +26,17 @@ Offline prototype, contracts, UI fixtures, cryptographic webhook router simulato
 - `liff/` — Self-contained offline mobile LIFF dashboard prototype (zero external CDN or npm deps).
 - `fixtures/` — Exported JSON fixtures for all 6 Flex sets, 2 Rich Menu tabs, and synthetic XM IB fixture.
 
-## Running Tests
+## Running Tests & Deterministic Simulator
 
 Tests live under `tests/test_mx_ea_line_01_suite*.py` so GitHub CI (`pytest-shard`) discovers and executes all 6 mandatory suites automatically:
 
 ```bash
 pytest tests/test_mx_ea_line_01_suite*.py
+python prototypes/mx-ea-line-01/run_simulator.py
 ```
+
+## Visual Previews (Offline SVG)
+
+- `previews/flex_6_states.svg` — 6 Flex Message sets
+- `previews/rich_menu_2tab.svg` — 2-Tab per-user Rich Menu
+- `previews/liff_responsive_ab.svg` — Responsive LIFF Dashboard A/B (populated vs empty/`ยังไม่มีข้อมูล` + stale >180s)

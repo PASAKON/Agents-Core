@@ -254,10 +254,15 @@ class WebhookRouter:
                 owner_user_id=user_id,
                 key=session.key,
                 ib_status=ib_res.status,
+                ownership_verified=True,  # Proven via single-use 5-min pairing session owned by user_id
                 label=label or f"{session.key.env.value} {session.key.broker_server}",
                 snapshot=AccountSnapshot(
                     ea_state="running" if ib_res.status == IBStatus.VERIFIED else None,
                     vps_state="online" if ib_res.status == IBStatus.VERIFIED else None,
+                    vps_owner_mode="own" if ib_res.status == IBStatus.VERIFIED else None,
+                    period_label="รอบปัจจุบัน (DEMO fixture)" if ib_res.status == IBStatus.VERIFIED else None,
+                    currency="USD" if ib_res.status == IBStatus.VERIFIED else None,
+                    data_source="offline_xm_fixture" if ib_res.status == IBStatus.VERIFIED else None,
                     last_heartbeat_ts=now_ts if ib_res.status == IBStatus.VERIFIED else None,
                     estimated_rebate_usd=ib_res.estimated_rebate_usd,
                     confirmed_rebate_usd=ib_res.confirmed_rebate_usd,
@@ -630,6 +635,14 @@ class WebhookRouter:
             self._log("env_mismatch_blocked", user_id=user_id, masked_account=acct.key.masked, expected=acct.key.env.value, got=req_env)
             return
 
+        # Verified IB alone NEVER proves account ownership.
+        if not acct.ownership_verified:
+            decision.rejected_ea_events.append({"reason": "ownership_unverified"})
+            decision.ea_replies.append(
+                (reply_token, build_pending_verification_flex(account=acct, ib_status=acct.ib_status, now_ts=now_ts, note="ต้องยืนยันความเป็นเจ้าของบัญชีแยกจากสถานะ IB"))
+            )
+            return
+
         ib_res = self.ib_verifier.check(acct.key)
         acct.ib_status = ib_res.status
         if not ib_res.allows_ea_actions:
@@ -699,7 +712,7 @@ class WebhookRouter:
                 return
 
             acct = self._accounts_by_ref.get(cmd.account_ref)
-            if acct is None or not acct.active or acct.owner_user_id != user_id:
+            if acct is None or not acct.active or acct.owner_user_id != user_id or not acct.ownership_verified:
                 cmd.transition(CommandState.REJECTED, now_ts=now_ts, reason="account_invalid")
                 decision.rejected_ea_events.append({"reason": "account_invalid"})
                 decision.ea_replies.append((reply_token, build_execution_result_flex(command=cmd, now_ts=now_ts)))

@@ -16,6 +16,10 @@
       selected: true,
       ea_status: "running",
       vps_status: "online",
+      vps_owner_mode: "own (VPS ตัวเอง)",
+      period_label: "รอบปัจจุบัน (DEMO)",
+      currency: "USD",
+      data_source: "offline_xm_fixture",
       heartbeat_age_s: 24,
       last_heartbeat_th: "30 ธ.ค. 2569 16:39:36 น. (TH)",
       vps_uptime_pct: 99.94,
@@ -43,6 +47,10 @@
       selected: false,
       ea_status: null,
       vps_status: null,
+      vps_owner_mode: "team (VPS ทีม)",
+      period_label: null,
+      currency: null,
+      data_source: null,
       heartbeat_age_s: null,
       last_heartbeat_th: null,
       vps_uptime_pct: null,
@@ -153,8 +161,16 @@
 
     setText("r-estimated", empty ? EMPTY_TEXT : fmt(acc.rebates.estimated_rebate_usd, " USD"));
     setText("r-confirmed", empty ? EMPTY_TEXT : fmt(acc.rebates.confirmed_rebate_usd, " USD"));
+    setText(
+      "meta-source",
+      "ช่วงเวลา/สกุลเงิน/ที่มา: " +
+        (empty
+          ? EMPTY_TEXT
+          : (acc.period_label || EMPTY_TEXT) + " · " + (acc.currency || EMPTY_TEXT) + " · " + (acc.data_source || EMPTY_TEXT))
+    );
 
     setText("v-status", vpsLabel);
+    setText("v-owner", empty || !acc.vps_owner_mode ? EMPTY_TEXT : acc.vps_owner_mode);
     setText("v-heartbeat", empty || !acc.last_heartbeat_th ? EMPTY_TEXT : acc.last_heartbeat_th);
     setText("v-age", empty || acc.heartbeat_age_s === null ? EMPTY_TEXT : (stale ? "185+ วินาที (ข้อมูลเก่า)" : acc.heartbeat_age_s + " วินาที"));
     setText("v-uptime", empty ? EMPTY_TEXT : fmt(acc.vps_uptime_pct, "%"));

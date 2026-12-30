@@ -156,6 +156,17 @@ def test_long_thai_truncation_and_empty_data_text():
     assert EMPTY_DATA_TEXT in liff_js
     assert "ห้ามบวกซ้ำ" in liff_html
     assert "สถานะ EA" in liff_html and "สถานะ VPS" in liff_html
+    assert "VIP 18" in liff_html
+    assert "Remote link" in liff_html
+
+    # Preview SVGs exist and parse cleanly as XML
+    import xml.etree.ElementTree as ET
+
+    preview_dir = PROTO_ROOT / "previews"
+    for svg_name in ("flex_6_states.svg", "rich_menu_2tab.svg", "liff_responsive_ab.svg"):
+        svg_path = preview_dir / svg_name
+        assert svg_path.exists()
+        ET.fromstring(svg_path.read_text(encoding="utf-8"))
 
 
 def test_retry_429_5xx_backoff_and_flex_fallback_reply_token_only():

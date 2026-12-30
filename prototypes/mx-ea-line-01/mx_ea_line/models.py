@@ -140,9 +140,13 @@ class AccountSnapshot:
 
     ea_state: str | None = None
     vps_state: str | None = None
+    vps_owner_mode: str | None = None  # "own" | "team" (never includes passwords or permanent remote links)
     last_heartbeat_ts: float | None = None
     vps_uptime_pct: float | None = None
     vps_latency_ms: int | None = None
+    period_label: str | None = None
+    currency: str | None = None
+    data_source: str | None = None
     equity: float | None = None
     floating_pnl: float | None = None
     drawdown_pct: float | None = None
@@ -168,11 +172,18 @@ class AccountSnapshot:
                 else ("offline_stale" if stale else self.ea_state)
             ),
             "vps_status": EMPTY_DATA_TEXT if self.vps_state is None else self.vps_state,
+            "vps_owner_mode": EMPTY_DATA_TEXT if self.vps_owner_mode is None else self.vps_owner_mode,
+            "vps_contains_password_or_remote_link": False,
             "is_stale": stale,
             "heartbeat_age_s": heartbeat_age,
             "last_heartbeat_th": format_thai_time(self.last_heartbeat_ts),
             "vps_uptime_pct": self.vps_uptime_pct,
             "vps_latency_ms": self.vps_latency_ms,
+            "metadata": {
+                "period": EMPTY_DATA_TEXT if self.period_label is None else self.period_label,
+                "currency": EMPTY_DATA_TEXT if self.currency is None else self.currency,
+                "source": EMPTY_DATA_TEXT if self.data_source is None else self.data_source,
+            },
             "metrics": {
                 "equity": self.equity,
                 "floating_pnl": self.floating_pnl,
@@ -184,9 +195,14 @@ class AccountSnapshot:
             "rebates": {
                 "estimated_rebate_usd": self.estimated_rebate_usd,
                 "confirmed_rebate_usd": self.confirmed_rebate_usd,
+                "currency": "USD",
+                "period": EMPTY_DATA_TEXT if self.period_label is None else self.period_label,
+                "source": EMPTY_DATA_TEXT if self.data_source is None else self.data_source,
                 "do_not_sum": True,
                 "note_th": "รีเบตประมาณการและรีเบตยืนยันแล้วแยกแสดงชัดเจน ห้ามนำมาบวกซ้ำ",
             },
+            "pricing_disclaimer_th": "ไม่แสดงข้อมูล VIP 18 หรือราคา VPS ที่ยังไม่ยืนยัน",
+            "risk_notice_th": "พักเปิดไม้ใหม่/IB หมดอายุ/LINE ล่ม ยังต้องจัดการความเสี่ยงไม้เดิม",
             "empty_text": EMPTY_DATA_TEXT,
         }
 
@@ -199,6 +215,7 @@ class AccountRecord:
     owner_user_id: str
     key: AccountKey
     ib_status: IBStatus = IBStatus.PENDING
+    ownership_verified: bool = False  # Strictly separate from ib_status!
     label: str = "DEMO Account"
     snapshot: AccountSnapshot = field(default_factory=AccountSnapshot)
     active: bool = True
@@ -211,6 +228,7 @@ class AccountRecord:
             "env": self.key.env.value,
             "badge": self.key.env.value,
             "ib_status": self.ib_status.value,
+            "ownership_verified": self.ownership_verified,
             "label": self.label,
             "active": self.active,
             "dashboard": self.snapshot.to_dashboard_dict(now_ts=now_ts),
