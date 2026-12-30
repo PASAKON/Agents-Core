@@ -1,4 +1,4 @@
-"""Offline tests for the zero-model daily CGO viral-loop pipeline (00:05 TH pull + digest + 08:50 TH wake)."""
+"""Offline tests for the zero-model daily CGO viral-loop pipeline (00:05 TH pull + digest + 00:30+ TH wake)."""
 from __future__ import annotations
 
 import configparser
@@ -251,10 +251,74 @@ def test_wake_gate_silent_when_clean_wakes_on_failure_and_dedupes(tmp_path: Path
     assert "do NOT treat as no change" in sent2[0][1]
 
 
+def test_wake_waits_for_running_pull_before_reading_digest(tmp_path: Path) -> None:
+    cfg = _cfg()
+    cfg["thresholds"] = {**cfg["thresholds"], "wake_poll_seconds": 10, "wake_max_wait_seconds": 60}
+    date_str = "2026-12-31"
+    digest_path = tmp_path / "state" / "cgo" / f"daily-digest-{date_str}.json"
+    clock = {"t": 0.0, "polls": 0}
+    sent: list[tuple[str, str]] = []
+
+    def is_running() -> bool:
+        clock["polls"] += 1
+        if clock["polls"] <= 2:
+            return True
+        if not digest_path.exists():
+            _write_json(digest_path, {
+                "failed_steps": [], "anomalies": [], "new_clips": [{"video_id": "v1"}],
+                "d3_due": [], "d7_due": [], "d30_due": [],
+            })
+        return False
+
+    def fake_sleep(dt: float) -> None:
+        clock["t"] += dt
+
+    res = cgo_daily.run_wake(
+        date_str=date_str,
+        cfg=cfg,
+        root=tmp_path,
+        sender_fn=lambda s, b: sent.append((s, b)) or True,
+        wait_for_pull=True,
+        is_pull_running_fn=is_running,
+        sleep_fn=fake_sleep,
+        monotonic_fn=lambda: clock["t"],
+    )
+    assert res["woken"] is True
+    assert res["waited_s"] == 20.0
+    assert "new_clips=1" in res["reasons"]
+    assert "digest_missing" not in res["reasons"]
+    assert len(sent) == 1
+
+    # Timeout fallback wakes once with digest_missing if pull never clears
+    clock2 = {"t": 0.0}
+    sent2: list[tuple[str, str]] = []
+    res2 = cgo_daily.run_wake(
+        date_str="2027-01-01",
+        cfg=cfg,
+        root=tmp_path,
+        sender_fn=lambda s, b: sent2.append((s, b)) or True,
+        wait_for_pull=True,
+        is_pull_running_fn=lambda: True,
+        sleep_fn=lambda dt: clock2.__setitem__("t", clock2["t"] + dt),
+        monotonic_fn=lambda: clock2["t"],
+    )
+    assert res2["woken"] is True
+    assert res2["waited_s"] == 60.0
+    assert "digest_missing" in res2["reasons"]
+
+    # pull.lock held detection works deterministically on POSIX
+    if cgo_daily.fcntl is not None:
+        lp = tmp_path / "state" / "cgo" / "pull.lock"
+        assert cgo_daily._is_pull_lock_held(lp) is False
+        with cgo_daily._hold_pull_lock(lp, enabled=True):
+            assert cgo_daily._is_pull_lock_held(lp) is True
+        assert cgo_daily._is_pull_lock_held(lp) is False
+
+
 def test_systemd_units_and_installer_lifecycle(tmp_path: Path) -> None:
     for fname, cal in (
         ("org-cgo-daily.timer", "*-*-* 00:05:00 Asia/Bangkok"),
-        ("org-cgo-daily-wake.timer", "*-*-* 08:50:00 Asia/Bangkok"),
+        ("org-cgo-daily-wake.timer", "*-*-* 00:30:00 Asia/Bangkok"),
     ):
         cp = configparser.ConfigParser(interpolation=None, strict=False)
         cp.optionxform = str  # type: ignore[assignment]
@@ -266,6 +330,12 @@ def test_systemd_units_and_installer_lifecycle(tmp_path: Path) -> None:
     assert "-m tools.cgo_daily pull --json" in svc_txt
     assert "with-org-db-env.sh" in svc_txt
     assert "CPUQuota=" in svc_txt and "MemoryMax=" in svc_txt
+
+    wake_svc_txt = (ROOT / "deploy" / "systemd" / "org-cgo-daily-wake.service").read_text(encoding="utf-8")
+    assert "--wait-for-pull" in wake_svc_txt
+    assert "TimeoutStartSec=110min" in wake_svc_txt
+    assert "org-cgo-daily.service" in wake_svc_txt
+    assert _cfg()["wake_schedule"] == "00:30"
 
     installer = ROOT / "scripts" / "install-cgo-daily.sh"
     assert subprocess.run(["bash", "-n", str(installer)], capture_output=True, text=True).returncode == 0

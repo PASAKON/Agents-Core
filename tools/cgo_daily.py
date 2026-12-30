@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-model daily CGO viral-loop pipeline (pull -> digest -> conditional 08:50 wake).
+"""Zero-model daily CGO viral-loop pipeline (pull -> digest -> conditional 00:30+ wake).
 
 Shared pipeline for CGO (`state/cgo/daily-digest-YYYY-MM-DD.json`) and CMO
 (`state/cgo/daily/YYYY-MM-DD/`). Zero AI tokens. All thresholds come from `config/cgo-daily.yaml`.
@@ -7,18 +7,19 @@ Shared pipeline for CGO (`state/cgo/daily-digest-YYYY-MM-DD.json`) and CMO
 Subcommands:
     python -m tools.cgo_daily pull   [--date YYYY-MM-DD] [--config <yaml>] [--dry-run] [--json]
     python -m tools.cgo_daily digest [--date YYYY-MM-DD] [--config <yaml>] [--json]
-    python -m tools.cgo_daily wake   [--date YYYY-MM-DD] [--config <yaml>] [--dry-run] [--json]
+    python -m tools.cgo_daily wake   [--date YYYY-MM-DD] [--config <yaml>] [--wait-for-pull] [--dry-run] [--json]
 
 Safety invariants:
 - Never solves a captcha (exit 3) and never signs in (exit 4); alerts CGO once per issue per day.
 - Never requests extra YouTube OAuth scopes or writes Reporting API jobs (strictly read-only).
 - Every missing metric is written as `null` plus an explicit `reason` (never fabricated as 0).
-- Pull failures always wake CGO at 08:50 (never treated as "no changes").
+- Pull failures always wake CGO once the pull ends (00:30+ TH, never treated as "no changes").
 - Uses existing browser locks inside `tools/bl_studio_pull.py` (`--wait-lock 1800`).
 """
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import csv
 from datetime import datetime, timedelta, timezone
 import json
@@ -27,7 +28,13 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from typing import Any, Callable, Mapping, Sequence
+import time
+from typing import Any, Callable, Iterator, Mapping, Sequence
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
 
 import yaml
 
@@ -1335,9 +1342,120 @@ def run_pull_pipeline(
     py_bin = sys.executable
 
     step_statuses: dict[str, dict[str, Any]] = {}
+    pull_lock_path = _resolve_path(root, str(eff_cfg.get("state_dir") or "state/cgo")) / "pull.lock"
 
     if not dry_run:
         daily_dir.mkdir(parents=True, exist_ok=True)
+
+    with _hold_pull_lock(pull_lock_path, enabled=not dry_run):
+        return _run_pull_pipeline_locked(
+            eff_cfg=eff_cfg,
+            eff_date=eff_date,
+            step_timeout=step_timeout,
+            term_grace=term_grace,
+            yt_timeout=yt_timeout,
+            cgo_role=cgo_role,
+            cgo_sid=cgo_sid,
+            daily_dir=daily_dir,
+            digest_path=digest_path,
+            alerts_path=alerts_path,
+            runner=runner,
+            run_cmd=run_cmd,
+            alert_sender=alert_sender,
+            py_bin=py_bin,
+            step_statuses=step_statuses,
+            root=root,
+            dry_run=dry_run,
+            now=now,
+        )
+
+
+@contextmanager
+def _hold_pull_lock(lock_path: Path, *, enabled: bool) -> Iterator[None]:
+    if not enabled or fcntl is None:
+        yield
+        return
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = lock_path.open("a+", encoding="utf-8")
+    locked = False
+    try:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except BlockingIOError:
+            locked = False
+        yield
+    finally:
+        if locked:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        fh.close()
+
+
+def _is_pull_lock_held(lock_path: Path) -> bool:
+    if fcntl is None or not lock_path.exists():
+        return False
+    try:
+        with lock_path.open("r", encoding="utf-8") as fh:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            return False
+    except OSError:
+        return False
+
+
+def _is_systemd_pull_active(unit_name: str = "org-cgo-daily.service") -> bool:
+    try:
+        cp = subprocess.run(
+            ["systemctl", "is-active", unit_name],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        state = (cp.stdout or "").strip().lower()
+        return state in ("active", "activating", "reloading")
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _is_pull_running(pull_lock_path: Path, *, check_systemd: bool = True) -> bool:
+    if _is_pull_lock_held(pull_lock_path):
+        return True
+    if check_systemd and _is_systemd_pull_active():
+        return True
+    return False
+
+
+def _run_pull_pipeline_locked(
+    *,
+    eff_cfg: Mapping[str, Any],
+    eff_date: str,
+    step_timeout: float,
+    term_grace: float,
+    yt_timeout: float,
+    cgo_role: str,
+    cgo_sid: str,
+    daily_dir: Path,
+    digest_path: Path,
+    alerts_path: Path,
+    runner: Callable[..., Any],
+    run_cmd: Callable[..., Any] | None,
+    alert_sender: Callable[[str, str], bool] | None,
+    py_bin: str,
+    step_statuses: dict[str, dict[str, Any]],
+    root: Path,
+    dry_run: bool,
+    now: datetime | None,
+) -> dict[str, Any]:
 
     def _exec(cmd: Sequence[str], timeout: float) -> Any:
         if run_cmd is not None:
@@ -1579,22 +1697,40 @@ def run_wake(
     root: Path = ROOT,
     sender_fn: Callable[[str, str], bool] | None = None,
     dry_run: bool = False,
+    wait_for_pull: bool = False,
+    is_pull_running_fn: Callable[[], bool] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     eff_cfg = dict(cfg) if cfg is not None else load_config(config_path)
     eff_date = date_str or _today_bkk(now)
+    th = eff_cfg.get("thresholds") or {}
+    waited_s = 0.0
+    if wait_for_pull and not dry_run:
+        pull_lock_path = _resolve_path(root, str(eff_cfg.get("state_dir") or "state/cgo")) / "pull.lock"
+        probe_fn = is_pull_running_fn or (lambda: _is_pull_running(pull_lock_path, check_systemd=True))
+        poll_s = max(1.0, float(th.get("wake_poll_seconds", 30)))
+        max_wait_s = max(0.0, float(th.get("wake_max_wait_seconds", 5400)))
+        start_mono = monotonic_fn()
+        while probe_fn():
+            elapsed = monotonic_fn() - start_mono
+            if elapsed >= max_wait_s:
+                break
+            sleep_fn(min(poll_s, max(0.0, max_wait_s - elapsed)))
+        waited_s = round(max(0.0, monotonic_fn() - start_mono), 2)
     digest_path = _resolve_path(root, str(eff_cfg["digest_path_template"]).format(date=eff_date))
     alerts_path = _resolve_path(root, str(eff_cfg["alerts_path_template"]).format(date=eff_date))
     digest = _read_json(digest_path)
     should_wake, reasons = evaluate_wake_decision(digest)
     if not should_wake:
-        return {"date": eff_date, "action": "skipped_quiet", "woken": False, "reasons": [], "exit_code": 0}
+        return {"date": eff_date, "action": "skipped_quiet", "woken": False, "reasons": [], "waited_s": waited_s, "exit_code": 0}
     if dry_run:
-        return {"date": eff_date, "action": "would_wake", "woken": False, "reasons": reasons, "exit_code": 0}
+        return {"date": eff_date, "action": "would_wake", "woken": False, "reasons": reasons, "waited_s": waited_s, "exit_code": 0}
     state = _load_alerts_state(alerts_path)
     wake_key = f"daily_wake:{eff_date}"
     if wake_key in {str(k) for k in state.get("sent_keys") or ()}:
-        return {"date": eff_date, "action": "skipped_already_sent", "woken": False, "reasons": reasons, "exit_code": 0}
+        return {"date": eff_date, "action": "skipped_already_sent", "woken": False, "reasons": reasons, "waited_s": waited_s, "exit_code": 0}
     failed_summary = ""
     if isinstance(digest, Mapping) and digest.get("failed_steps"):
         failed_summary = ", ".join(
@@ -1631,8 +1767,8 @@ def run_wake(
         sender_fn=sender_fn,
     )
     if sent:
-        return {"date": eff_date, "action": "woke_cgo", "woken": True, "reasons": reasons, "exit_code": 0}
-    return {"date": eff_date, "action": "cgo_unavailable", "woken": False, "reasons": reasons, "exit_code": 1}
+        return {"date": eff_date, "action": "woke_cgo", "woken": True, "reasons": reasons, "waited_s": waited_s, "exit_code": 0}
+    return {"date": eff_date, "action": "cgo_unavailable", "woken": False, "reasons": reasons, "waited_s": waited_s, "exit_code": 1}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1642,7 +1778,7 @@ def build_parser() -> argparse.ArgumentParser:
     for name, hlp in (
         ("pull", "run daily read-only TikTok + YouTube pulls and write daily digest"),
         ("digest", "rebuild daily-digest-YYYY-MM-DD.json offline from existing pulls"),
-        ("wake", "conditionally wake CGO once per day (08:50 TH)"),
+        ("wake", "conditionally wake CGO once per day (00:30+ TH, after pull ends)"),
     ):
         sp = sub.add_parser(name, help=hlp)
         sp.add_argument("--date", default=None, help="Bangkok date YYYY-MM-DD (default: today BKK)")
@@ -1650,6 +1786,8 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--json", action="store_true", help="output JSON")
         if name in ("pull", "wake"):
             sp.add_argument("--dry-run", action="store_true", help="plan only, no pulls or sends")
+        if name == "wake":
+            sp.add_argument("--wait-for-pull", action="store_true", help="wait while 00:05 pull is still running before reading digest")
     return p
 
 
@@ -1662,7 +1800,7 @@ def main(argv: list[str] | None = None) -> int:
         eff_date = args.date or _today_bkk()
         out = build_daily_digest(date_str=eff_date, cfg=cfg)
     elif args.command == "wake":
-        out = run_wake(date_str=args.date, cfg=cfg, dry_run=bool(args.dry_run))
+        out = run_wake(date_str=args.date, cfg=cfg, dry_run=bool(args.dry_run), wait_for_pull=bool(args.wait_for_pull))
     else:
         raise ValueError(f"unknown command: {args.command}")
     print(json.dumps(out, ensure_ascii=False, indent=2))
