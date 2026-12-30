@@ -85,6 +85,25 @@ def _targets_for_date(roster: Mapping[str, Any], *, date_th: str, platform_filte
     return out
 
 
+def _resolve_youtube_api_key(api_key: str | None = None) -> str:
+    """Read YOUTUBE_API_KEY from arg, env, or best-effort Infisical Agents-Core/prod fallback."""
+    if api_key is not None:
+        return api_key.strip()
+    env_key = os.environ.get("YOUTUBE_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    try:
+        from tools import infisical_setup as inf
+
+        org = inf.Org(inf.self_host())
+        proj = inf._project(org, "Agents-Core")
+        secret = inf._get_secret(org, proj["id"], "prod", "YOUTUBE_API_KEY", "/")
+        val = (secret or {}).get("secretValue")
+        return val.strip() if isinstance(val, str) else ""
+    except (Exception, SystemExit):
+        return ""
+
+
 def fetch_youtube_uploads(
     targets: list[dict[str, Any]],
     *,
@@ -96,7 +115,7 @@ def fetch_youtube_uploads(
     yt_targets = [t for t in targets if t["platform"] in ("yt_shorts", "yt_long")]
     if not yt_targets:
         return {"status": "ok", "items": [], "calls": 0, "note": "no_active_youtube_targets"}
-    key = api_key if api_key is not None else os.environ.get("YOUTUBE_API_KEY", "").strip()
+    key = _resolve_youtube_api_key(api_key)
     if not key:
         return {"status": "awaiting_api_key", "items": [], "calls": 0, "note": "YOUTUBE_API_KEY unset"}
 

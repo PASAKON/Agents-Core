@@ -207,14 +207,35 @@ class Filter:
 
 
 def guards_work() -> bool:
-    """AGY lets a tool run when its guard cannot start. So try the guard as this user first."""
+    """AGY lets a tool run when its guard cannot start. So try the guard as this user first.
+
+    Caches a passing result per `hook-agy-guard-bridge.py` mtime_ns under ORG_ACP_INIT_CACHE
+    (default ~/.cache/org-acp-init) so repeat probes skip the ~1.5s subprocess spawn.
+    """
+    bridge = HERE.parent / "hook-agy-guard-bridge.py"
+    marker: Path | None = None
+    try:
+        mtime_ns = os.stat(bridge).st_mtime_ns
+        cache_dir = Path(os.environ.get("ORG_ACP_INIT_CACHE") or (Path.home() / ".cache" / "org-acp-init"))
+        marker = cache_dir / f"guards-ok-{mtime_ns}"
+        if marker.is_file():
+            return True
+    except OSError:
+        marker = None
     call = {"toolCall": {"name": "view_file", "args": {"AbsolutePath": "/x/.env"}}}
     try:
-        r = subprocess.run([sys.executable, str(HERE.parent / "hook-agy-guard-bridge.py")], input=json.dumps(call),
+        r = subprocess.run([sys.executable, str(bridge)], input=json.dumps(call),
                            capture_output=True, text=True, timeout=30)
-        return json.loads(r.stdout).get("decision") == "deny"
+        ok = json.loads(r.stdout).get("decision") == "deny"
     except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
         return False
+    if ok and marker is not None:
+        try:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text("ok\n", encoding="utf-8")
+        except OSError:
+            pass
+    return ok
 
 
 def main(argv: list[str]) -> int:

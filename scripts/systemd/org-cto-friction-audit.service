@@ -1,0 +1,18 @@
+[Unit]
+Description=CTO Daily Zero-Model /run Friction & Lane Autonomy Audit (06:20 TH)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+UMask=0027
+WorkingDirectory=/opt/MoonieXHQ/Agents/Core
+Environment=HOME=/root
+Environment=PYTHONUNBUFFERED=1
+Environment=ORG_HOST=contabo
+Environment=PYTHONPATH=/opt/MoonieXHQ/Agents/Core
+ExecStart=/usr/bin/flock -n /run/org-cto-friction-audit.lock /bin/bash /opt/MoonieXHQ/Agents/Core/scripts/hub/with-org-db-env.sh /opt/MoonieXHQ/Agents/Core/.venv/bin/python -m tools.runcard_friction_audit --wake-on-findings --json
+Nice=10
+CPUQuota=30%
+MemoryMax=256M

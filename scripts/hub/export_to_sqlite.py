@@ -27,6 +27,7 @@ Exit codes:
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -51,6 +52,21 @@ def _events_cutoff() -> str:
     )
 
 
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _ensure_snapshot_columns(dst_conn: sqlite3.Connection, table: str, cols: list[str]) -> None:
+    """Dynamically add any hub column missing from the local SQLite DDL (e.g. completion_evidence)."""
+    if not _IDENT_RE.fullmatch(table):
+        raise ValueError(f"invalid table name {table!r}")
+    existing = {str(r[1]) for r in dst_conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    for col in cols:
+        if col not in existing:
+            if not _IDENT_RE.fullmatch(col):
+                raise ValueError(f"invalid column name {col!r} on {table}")
+            dst_conn.execute(f'ALTER TABLE {table} ADD COLUMN "{col}" TEXT')
+
+
 def _copy_table(src_conn, dst_conn: sqlite3.Connection, table: str,
                 *, where: str = "", params: tuple = ()) -> int:
     """Copy every column of every matching row from `src_conn` (the hub) into
@@ -60,6 +76,7 @@ def _copy_table(src_conn, dst_conn: sqlite3.Connection, table: str,
     if not rows:
         return 0
     cols = list(rows[0].keys())
+    _ensure_snapshot_columns(dst_conn, table, cols)
     col_list = ",".join(cols)
     placeholders = ",".join("?" * len(cols))
     dst_conn.executemany(

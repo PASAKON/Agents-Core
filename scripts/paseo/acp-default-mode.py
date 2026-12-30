@@ -84,20 +84,35 @@ def with_pointer(line: bytes, pointer: str) -> bytes:
     return json.dumps(msg).encode() + b"\n"
 
 
-def _init_cache(cmd, line: bytes):
-    """(path of the kept answer, request id) for an `initialize` request, else None."""
+def _init_cache_paths(cmd, line: bytes):
+    """((exact_path, fallback_path), request_id) for an `initialize` request, else None.
+
+    The fallback key omits client `params` so minor differences between a snapshot probe
+    and a live chat still return a warmed answer in <5ms.
+    """
     try:
         msg = json.loads(line)
         if not isinstance(msg, dict) or msg.get("method") != "initialize" or "id" not in msg:
             return None
         exe = os.path.realpath(cmd[0]) if os.sep in cmd[0] else cmd[0]
         st = os.stat(exe) if os.path.exists(exe) else None
-        key = json.dumps([exe, st and [st.st_size, st.st_mtime_ns], list(cmd[1:]), msg.get("params")],
-                         sort_keys=True, default=str)
+        base_parts = [exe, st and [st.st_size, st.st_mtime_ns], list(cmd[1:])]
+        exact_key = json.dumps([*base_parts, msg.get("params")], sort_keys=True, default=str)
+        fallback_key = json.dumps(base_parts, sort_keys=True, default=str)
     except (ValueError, TypeError, OSError):
         return None
     base = os.environ.get("ORG_ACP_INIT_CACHE") or os.path.join(os.path.expanduser("~"), ".cache", "org-acp-init")
-    return os.path.join(base, hashlib.sha256(key.encode()).hexdigest() + ".json"), msg["id"]
+    exact_path = os.path.join(base, hashlib.sha256(exact_key.encode()).hexdigest() + ".json")
+    fallback_path = os.path.join(base, hashlib.sha256(fallback_key.encode()).hexdigest() + ".json")
+    return (exact_path, fallback_path), msg["id"]
+
+
+def _init_cache(cmd, line: bytes):
+    """(path of the kept exact answer, request id) for an `initialize` request, else None."""
+    info = _init_cache_paths(cmd, line)
+    if info is None:
+        return None
+    return info[0][0], info[1]
 
 
 def _kept(path):
@@ -170,12 +185,15 @@ def run(cmd, pointer, to_agent=lambda line: (line, None), from_agent=lambda line
         try:
             for line in sys.stdin.buffer:
                 reply = refused(line)
-                cache = _init_cache(cmd, line)
+                cache = _init_cache_paths(cmd, line)
                 if reply is None and cache is not None:
-                    kept = _kept(cache[0])
-                    init[cache[1]] = (cache[0], kept is not None)
+                    (exact_path, fallback_path), req_id = cache
+                    kept = _kept(exact_path)
+                    if kept is None:
+                        kept = _kept(fallback_path)
+                    init[req_id] = ((exact_path, fallback_path), kept is not None)
                     if kept is not None:
-                        write(sys.stdout.buffer, {"jsonrpc": "2.0", "id": cache[1], "result": kept})
+                        write(sys.stdout.buffer, {"jsonrpc": "2.0", "id": req_id, "result": kept})
                 if reply is None:
                     line, reply = to_agent(line)
                     # The pointer is ours and goes in last: a filter would cut the message tag that the COS's explains.
@@ -193,9 +211,10 @@ def run(cmd, pointer, to_agent=lambda line: (line, None), from_agent=lambda line
         except ValueError:
             mid = None
         if mid is not None and mid in init:
-            path, answered = init.pop(mid)
+            paths, answered = init.pop(mid)
             if isinstance(msg.get("result"), dict):
-                _keep(path, msg["result"])
+                for p in paths:
+                    _keep(p, msg["result"])
             if answered:
                 continue
         line, reply = from_agent(line)

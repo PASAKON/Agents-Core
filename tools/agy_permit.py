@@ -904,6 +904,9 @@ PH_ROLE = "project_head"
 CLEVELS = ("cto", "cmo", "coo", "cfo", "cgo")
 _G2_QUEUE_ROLES = frozenset(CLEVELS)
 _G2_QUEUE_SUBCMDS = frozenset({"add", "status"})
+_LEAD_MAGNET_BIND_ROLES = frozenset(r for r in CLEVELS if r not in ("cgo", "cfo"))
+_LEAD_MAGNET_BIND_SUBCMDS = frozenset({"list", "check", "bind"})
+_CGO_PIPE_ROLES = frozenset({"cgo", "cto"})
 _CAPTURE_OPERATOR_ROLES = frozenset({"cto", "cmo", PH_ROLE})
 _CAPTURE_OPERATOR_SUBCMDS = frozenset({"pack", "censor", "archive", "pull", "run", "verify", "validate", "status"})
 _CAPTURE_OPERATOR_READ_FLAGS = ("--plan", "--script", "--input", "--shots", "--manifest")
@@ -980,6 +983,58 @@ def org_python(words: list[str], cwd: str, role: str) -> None:
         for w in rest:
             if w.startswith(("/", "~")) and " " not in w or w.startswith("--") and "=/" in w:
                 readable(w.split("=", 1)[-1] if w.startswith("--") else w, cwd, role)
+        return
+    if name == "lead_magnet_bind":
+        if role not in _LEAD_MAGNET_BIND_ROLES:
+            raise No("lead_magnet_bind runs only as cmo, coo, or cto")
+        if not rest or rest[0] not in (_LEAD_MAGNET_BIND_SUBCMDS | {"--help", "-h"}):
+            raise No(f"lead_magnet_bind {rest[0] if rest else ''} is not on the list for rooms")
+        sub = rest[0]
+        if sub not in {"--help", "-h"}:
+            default_cfg = os.path.realpath(ROOT / "config" / "lead-magnets.yaml")
+            for k, w in enumerate(rest[1:], start=1):
+                opt, eq, value = w.partition("=")
+                if opt == "--config" or (opt.startswith("--") and len(opt) > 3 and "--config".startswith(opt)):
+                    target = value if eq else (rest[k + 1] if k + 1 < len(rest) else "/")
+                    if os.path.realpath(os.path.join(cwd, os.path.expanduser(target))) != default_cfg:
+                        if sub == "bind":
+                            writable(target, cwd, role)
+                        else:
+                            readable(target, cwd, role)
+        words_readable(rest, cwd, files_only=True, role=role)
+        for w in rest:
+            if w.startswith(("/", "~")) and " " not in w or w.startswith("--") and "=/" in w:
+                target = w.split("=", 1)[-1] if w.startswith("--") else w
+                if os.path.realpath(os.path.join(cwd, os.path.expanduser(target))) != os.path.realpath(ROOT / "config" / "lead-magnets.yaml"):
+                    readable(target, cwd, role)
+        return
+    if name == "cgo_daily":
+        if role not in _CGO_PIPE_ROLES:
+            raise No("cgo_daily runs only as cgo or cto")
+        if not rest or rest[0] not in {"digest", "pull", "wake", "--help", "-h"}:
+            raise No(f"cgo_daily {rest[0] if rest else ''} is not on the list for rooms")
+        if rest[0] in {"pull", "wake"} and "--dry-run" not in rest[1:]:
+            raise No(f"cgo_daily {rest[0]} requires --dry-run in rooms (live runs use org-cgo-daily.timer)")
+        for k, w in enumerate(rest[1:], start=1):
+            opt, eq, value = w.partition("=")
+            if opt == "--config" or (opt.startswith("--") and len(opt) > 3 and "--config".startswith(opt)):
+                readable(value if eq else (rest[k + 1] if k + 1 < len(rest) else "/"), cwd, role)
+        words_readable(rest, cwd, files_only=True, role=role)
+        return
+    if name == "cgo_intel_store":
+        if role not in _CGO_PIPE_ROLES:
+            raise No("cgo_intel_store runs only as cgo or cto")
+        if not rest or rest[0] not in {"score", "export-latest", "--help", "-h"}:
+            raise No(f"cgo_intel_store {rest[0] if rest else ''} is not on the list for rooms")
+        if "--sync-db" in rest[1:]:
+            raise No("cgo_intel_store --sync-db is not enabled in rooms")
+        for k, w in enumerate(rest[1:], start=1):
+            opt, eq, value = w.partition("=")
+            if opt in {"--store-dir", "--out"} or (
+                opt.startswith("--") and len(opt) > 3 and ("--store-dir".startswith(opt) or "--out".startswith(opt))
+            ):
+                writable(value if eq else (rest[k + 1] if k + 1 < len(rest) else "/"), cwd, role)
+        words_readable(rest, cwd, files_only=True, role=role)
         return
     if name == "capture_operator":
         if role not in _CAPTURE_OPERATOR_ROLES:

@@ -1,5 +1,5 @@
 # Org-wide pipes registry (public repo: no customer data, IPs, IDs, or URLs).
-# owner_lane: coo (COS) | cmo | cto | cfo
+# owner_lane: coo (COS) | cmo | cgo | cto | cfo
 # status:     working | in_repair | missing
 # external:   true when the tool lives outside this repo (reported as not_checked)
 # probe:      optional argv list for a safe read-only check (no shell, never sends/spends/takes winbox)
@@ -136,6 +136,17 @@ pipes:
     probe: ["python3", "tools/client_copy_card.py", "--help"]
     known_faults: ""
 
+  - id: cmo-lead-magnet-bind
+    name: Self-serve lead-magnet keyword binding registry
+    owner_lane: cmo
+    operator: coo
+    tool: tools/lead_magnet_bind.py
+    card: update
+    args_note: "list | check | bind (validated drive_file_id, md5, Q-id; zero CTO handoff)"
+    status: working
+    probe: ["python3", "tools/lead_magnet_bind.py", "--help"]
+    known_faults: ""
+
   - id: cmo-telegram-cover-push
     name: Telegram cover and description push from Contabo
     owner_lane: cmo
@@ -183,6 +194,16 @@ pipes:
     probe: ["python3", "tools/tiktok_story.py", "--help"]
     known_faults: "tiktok_post.py does not record clip drafts, so TikTok's shared 5-drafts/24h limit cannot be auto-counted"
 
+  - id: coo-lunar-daily-audit
+    name: Daily LuNar stratified chat audit card generator and feedback router
+    owner_lane: coo
+    tool: tools/lunar_daily_audit_card.py
+    card: review
+    args_note: "08:35 TH timer; --quiet /run v2 review card + ingest-review + --weekly-summary"
+    status: working
+    probe: ["python3", "tools/lunar_daily_audit_card.py", "--help"]
+    known_faults: ""
+
   - id: coo-pm-pipe
     name: Project Manager Registry CLI pipe
     owner_lane: coo
@@ -192,7 +213,55 @@ pipes:
     probe: ["python3", "tools/pm_pipe.py", "--help"]
     known_faults: ""
 
+  # --- CGO pipes ---
+  - id: cgo-daily
+    name: Zero-model daily CGO viral-loop pull and digest
+    owner_lane: cgo
+    tool: tools/cgo_daily.py
+    card: readonly
+    args_note: "digest | pull --dry-run | wake --dry-run in rooms; live runs on org-cgo-daily.timer"
+    status: working
+    probe: ["python3", "tools/cgo_daily.py", "--help"]
+    known_faults: ""
+
+  - id: cgo-experiments
+    name: CGO experiment registry and reconciler
+    owner_lane: cgo
+    tool: tools/cgo_experiments.py
+    card: update
+    status: working
+    probe: ["python3", "tools/cgo_experiments.py", "--help"]
+    known_faults: ""
+
+  - id: cgo-intel-store
+    name: Unified CGO intel store scorer and YAML exporter
+    owner_lane: cgo
+    tool: tools/cgo_intel_store.py
+    card: update
+    status: working
+    probe: ["python3", "tools/cgo_intel_store.py", "--help"]
+    known_faults: ""
+
+  - id: cgo-competitor-fetch
+    name: Read-only multi-platform competitor fetcher
+    owner_lane: cgo
+    tool: tools/competitor_fetch.py
+    card: readonly
+    status: working
+    probe: ["python3", "tools/competitor_fetch.py", "--help"]
+    known_faults: ""
+
   # --- CTO pipes ---
+  - id: cto-friction-audit
+    name: Daily zero-model /run friction and lane autonomy audit
+    owner_lane: cto
+    tool: tools/runcard_friction_audit.py
+    card: readonly
+    args_note: "06:20 TH timer; silent on 0 candidates, wakes CTO only on findings"
+    status: working
+    probe: ["python3", "tools/runcard_friction_audit.py", "--help"]
+    known_faults: ""
+
   - id: cto-ph-fresh
     name: Fresh Paseo chat for Project Head
     owner_lane: cto

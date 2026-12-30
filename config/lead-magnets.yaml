@@ -1,0 +1,11 @@
+# Self-serve lead-magnet keyword binding registry (#159 §3.4).
+# Public repo: zero URLs, emails, IPs, or customer data.
+channels:
+  mypasakon:
+    - keyword: "ชีททอง1"
+      drive_file_id: "1ioOTJUXGZWfKJVc1RDdmacuQd8S81IsZ"
+      md5: "059d33b7633fdb10eae2ca9c0ddf82ec"
+      title: "MYPASAKON XAUUSD 5 SL Traps Playbook 2027 v3"
+      approved_card: "Q-20261230-0351-2247"
+  black_liquidity: []
+  mooniex: []

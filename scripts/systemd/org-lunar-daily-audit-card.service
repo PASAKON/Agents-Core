@@ -1,0 +1,18 @@
+[Unit]
+Description=LuNar Daily Random Chat Audit /run v2 Card (08:35 TH)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+UMask=0027
+WorkingDirectory=/opt/MoonieXHQ/Agents/Core
+Environment=HOME=/root
+Environment=PYTHONUNBUFFERED=1
+Environment=ORG_HOST=contabo
+Environment=PYTHONPATH=/opt/MoonieXHQ/Agents/Core
+ExecStart=/usr/bin/flock -n /run/org-lunar-daily-audit-card.lock /bin/bash /opt/MoonieXHQ/Agents/Core/scripts/hub/with-org-db-env.sh /opt/MoonieXHQ/Agents/Core/.venv/bin/python -m tools.lunar_daily_audit_card run --json
+Nice=10
+CPUQuota=30%
+MemoryMax=384M
