@@ -86,23 +86,54 @@ def _targets_for_date(roster: Mapping[str, Any], *, date_th: str, platform_filte
     return out
 
 
-def _resolve_youtube_api_key(api_key: str | None = None) -> str:
-    """Read YOUTUBE_API_KEY from arg, env, or best-effort Infisical Agents-Core/prod fallback."""
+def _resolve_youtube_api_key_with_reason(api_key: str | None = None) -> tuple[str, str]:
+    """Read YOUTUBE_API_KEY from arg, env, or Infisical Agents-Core/prod (never prints values)."""
     if api_key is not None:
-        return api_key.strip()
+        clean = api_key.strip()
+        return (clean, "arg") if clean else ("", "arg_empty")
     env_key = os.environ.get("YOUTUBE_API_KEY", "").strip()
     if env_key:
-        return env_key
+        return env_key, "env"
     try:
         inf = sys.modules.get("tools.infisical_setup") or importlib.import_module("tools.infisical_setup")
-
         org = inf.Org(inf.self_host())
         proj = inf._project(org, "Agents-Core")
         secret = inf._get_secret(org, proj["id"], "prod", "YOUTUBE_API_KEY", "/")
         val = (secret or {}).get("secretValue")
-        return val.strip() if isinstance(val, str) else ""
-    except (Exception, SystemExit):
-        return ""
+        clean = val.strip() if isinstance(val, str) else ""
+        return (clean, "infisical") if clean else ("", "infisical_key_missing")
+    except (Exception, SystemExit) as exc:
+        return "", f"infisical_error:{type(exc).__name__}"
+
+
+def _resolve_youtube_api_key(api_key: str | None = None) -> str:
+    """Backward-compatible helper returning YOUTUBE_API_KEY string or ''."""
+    key, _ = _resolve_youtube_api_key_with_reason(api_key)
+    return key
+
+
+def _resolve_youtube_oauth_bearer(bearer_fn: Callable[[], str] | None = None) -> tuple[str, str]:
+    """Read-only OAuth Bearer fallback using existing Agents-Core/prod YouTube credentials (no extra scopes)."""
+    if bearer_fn is not None:
+        try:
+            tok = str(bearer_fn() or "").strip()
+            return (tok, "oauth_readonly") if tok else ("", "oauth_empty")
+        except Exception as exc:
+            return "", f"oauth_error:{type(exc).__name__}"
+    required = (
+        "YOUTUBE_JADETALLY_CLIENT_ID_RW",
+        "YOUTUBE_JADETALLY_CLIENT_SECRET_RW",
+        "YOUTUBE_JADETALLY_REFRESH_TOKEN_RW",
+    )
+    missing = [name for name in required if not os.environ.get(name, "").strip()]
+    if missing:
+        return "", "oauth_env_missing"
+    try:
+        yt_mod = sys.modules.get("tools.yt_jadetally") or importlib.import_module("tools.yt_jadetally")
+        tok = str(yt_mod.YouTubeClient(channel="jadetally").access_token() or "").strip()
+        return (tok, "oauth_readonly") if tok else ("", "oauth_empty")
+    except (Exception, SystemExit) as exc:
+        return "", f"oauth_error:{type(exc).__name__}"
 
 
 def fetch_youtube_uploads(
@@ -111,24 +142,47 @@ def fetch_youtube_uploads(
     api_key: str | None = None,
     max_results: int = 15,
     http_get: Callable[..., dict[str, Any]] | None = None,
+    bearer_fn: Callable[[], str] | None = None,
 ) -> dict[str, Any]:
-    """YouTube Data API v3 free-quota adapter (`$0`). Never falls back silently."""
+    """YouTube Data API v3 free-quota adapter (`$0`). Uses YOUTUBE_API_KEY or read-only OAuth Bearer."""
     yt_targets = [t for t in targets if t["platform"] in ("yt_shorts", "yt_long")]
     if not yt_targets:
         return {"status": "ok", "items": [], "calls": 0, "note": "no_active_youtube_targets"}
-    key = _resolve_youtube_api_key(api_key)
+    key, key_reason = _resolve_youtube_api_key_with_reason(api_key)
+    auth_mode = "api_key"
+    req_headers: dict[str, str] = {}
     if not key:
-        return {"status": "awaiting_api_key", "items": [], "calls": 0, "note": "YOUTUBE_API_KEY unset"}
+        bearer, oauth_reason = _resolve_youtube_oauth_bearer(bearer_fn=bearer_fn)
+        if not bearer:
+            return {
+                "status": "awaiting_api_key",
+                "items": [],
+                "calls": 0,
+                "note": f"YOUTUBE_API_KEY unset ({key_reason}); oauth={oauth_reason}",
+            }
+        auth_mode = "oauth_readonly"
+        req_headers = {"Authorization": f"Bearer {bearer}"}
 
     getter = http_get or _default_http_get_json
+
+    def _call_get(url: str) -> dict[str, Any]:
+        if req_headers:
+            return getter(url, headers=req_headers)
+        return getter(url)
+
+    def _qs(params: dict[str, Any]) -> str:
+        if auth_mode == "api_key":
+            params = {**params, "key": key}
+        return urllib.parse.urlencode(params)
+
     items: list[dict[str, Any]] = []
     calls = 0
     errors: list[dict[str, str]] = []
     for t in yt_targets:
         handle = t["handle"]
         try:
-            q_ch = urllib.parse.urlencode({"part": "contentDetails,statistics", "forHandle": handle, "key": key})
-            ch_res = getter(f"{YOUTUBE_API_BASE}/channels?{q_ch}")
+            q_ch = _qs({"part": "contentDetails,statistics", "forHandle": handle})
+            ch_res = _call_get(f"{YOUTUBE_API_BASE}/channels?{q_ch}")
             calls += 1
             ch_items = ch_res.get("items") or []
             if not ch_items:
@@ -139,15 +193,15 @@ def fetch_youtube_uploads(
             if not uploads_id:
                 errors.append({"handle": handle, "error": "missing_uploads_playlist"})
                 continue
-            q_pl = urllib.parse.urlencode({"part": "contentDetails", "playlistId": uploads_id, "maxResults": max_results, "key": key})
-            pl_res = getter(f"{YOUTUBE_API_BASE}/playlistItems?{q_pl}")
+            q_pl = _qs({"part": "contentDetails", "playlistId": uploads_id, "maxResults": max_results})
+            pl_res = _call_get(f"{YOUTUBE_API_BASE}/playlistItems?{q_pl}")
             calls += 1
             vids = [str((x.get("contentDetails") or {}).get("videoId") or "") for x in (pl_res.get("items") or ())]
             vids = [v for v in vids if v]
             if not vids:
                 continue
-            q_vd = urllib.parse.urlencode({"part": "snippet,statistics,contentDetails", "id": ",".join(vids), "key": key})
-            vd_res = getter(f"{YOUTUBE_API_BASE}/videos?{q_vd}")
+            q_vd = _qs({"part": "snippet,statistics,contentDetails", "id": ",".join(vids)})
+            vd_res = _call_get(f"{YOUTUBE_API_BASE}/videos?{q_vd}")
             calls += 1
             for vr in vd_res.get("items") or ():
                 st = vr.get("statistics") or {}
@@ -171,7 +225,7 @@ def fetch_youtube_uploads(
         except Exception as exc:
             errors.append({"handle": handle, "error": f"{type(exc).__name__}"})
     status = "partial" if (errors and items) else ("error" if (errors and not items) else "ok")
-    return {"status": status, "items": items, "calls": calls, "errors": errors}
+    return {"status": status, "auth_mode": auth_mode, "items": items, "calls": calls, "errors": errors}
 
 
 def fetch_tiktok_competitors(

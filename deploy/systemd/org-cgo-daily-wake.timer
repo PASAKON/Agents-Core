@@ -1,8 +1,8 @@
 [Unit]
-Description=Wake CGO conditionally at 08:50 Asia/Bangkok
+Description=Wake CGO conditionally at 00:30 Asia/Bangkok (after pull ends)
 
 [Timer]
-OnCalendar=*-*-* 08:50:00 Asia/Bangkok
+OnCalendar=*-*-* 00:30:00 Asia/Bangkok
 Persistent=true
 AccuracySec=30s
 
