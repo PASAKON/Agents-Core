@@ -19,23 +19,79 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_mailbox_chown_for_coo_recipient_only_when_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    chowned: list[tuple[Path, int, int]] = []
+    fchowned: list[tuple[int, int, int]] = []
     monkeypatch.setattr(mailbox.os, "geteuid", lambda: 0)
-    monkeypatch.setattr(mailbox.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=1234 if name == "sompong" else 9999))
-    monkeypatch.setattr(mailbox.os, "chown", lambda p, uid, gid: chowned.append((Path(p), uid, gid)))
+    monkeypatch.setattr(mailbox, "pwd", SimpleNamespace(getpwnam=lambda name: SimpleNamespace(pw_uid=1234 if name == "sompong" else 9999)))
+    monkeypatch.setattr(mailbox.os, "fchown", lambda fd, uid, gid: fchowned.append((os.fstat(fd).st_ino, uid, gid)))
 
     p = mailbox.send("coo", "11112222", "hello", "cto", "c93d9ff5", root=tmp_path)
     box = tmp_path / "coo-11112222"
     read_dir = box / "read"
     assert read_dir.is_dir()
-    assert any(item[0] == box and item[1] == 1234 and item[2] == -1 for item in chowned)
-    assert any(item[0] == read_dir and item[1] == 1234 and item[2] == -1 for item in chowned)
-    assert any(item[0] == p and item[1] == 1234 and item[2] == -1 for item in chowned)
+    assert (box.stat().st_ino, 1234, -1) in fchowned
+    assert (read_dir.stat().st_ino, 1234, -1) in fchowned
+    assert (p.stat().st_ino, 1234, -1) in fchowned
 
     # Non-coo box MUST NOT be chowned to sompong.
-    chowned.clear()
+    fchowned.clear()
     mailbox.send("cto", "c93d9ff5", "hi", "cmo", "aaaabbbb", root=tmp_path)
-    assert chowned == []
+    assert fchowned == []
+
+
+def test_mailbox_chown_skips_symlink_and_hardlink_and_handles_missing_pwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fchowned: list[tuple[int, int, int]] = []
+    monkeypatch.setattr(mailbox.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(mailbox, "pwd", SimpleNamespace(getpwnam=lambda name: SimpleNamespace(pw_uid=1234 if name == "sompong" else 9999)))
+    monkeypatch.setattr(mailbox.os, "fchown", lambda fd, uid, gid: fchowned.append((os.fstat(fd).st_ino, uid, gid)))
+
+    victim = tmp_path / "victim.json"
+    victim.write_text("{}", encoding="utf-8")
+    sym = tmp_path / "sym.json"
+    sym.symlink_to(victim)
+    hard_a = tmp_path / "hard_a.json"
+    hard_a.write_text("{}", encoding="utf-8")
+    hard_b = tmp_path / "hard_b.json"
+    os.link(hard_a, hard_b)
+    ok = tmp_path / "ok.json"
+    ok.write_text("{}", encoding="utf-8")
+
+    mailbox._chown_for_recipient("coo", sym, hard_a, ok)
+    assert fchowned == [(ok.stat().st_ino, 1234, -1)]
+
+    # Windows has no pwd module: must no-op cleanly without crashing.
+    fchowned.clear()
+    monkeypatch.setattr(mailbox, "pwd", None)
+    p = mailbox.send("coo", "winbox01", "hi", "cto", "c93d9ff5", root=tmp_path)
+    assert p.is_file()
+    assert fchowned == []
+
+
+def test_mailbox_send_refuses_symlinked_box_or_read_dir(tmp_path: Path) -> None:
+    real_box = tmp_path / "real_box"
+    real_box.mkdir()
+    sym_box = tmp_path / "coo-symbox"
+    sym_box.symlink_to(real_box, target_is_directory=True)
+    with pytest.raises(PermissionError, match="symlinked box"):
+        mailbox.send("coo", "symbox", "hello", "cto", "c93d9ff5", root=tmp_path)
+    assert list(real_box.iterdir()) == []
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    box = tmp_path / "coo-symread"
+    box.mkdir()
+    (box / "read").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(PermissionError, match="symlinked read dir"):
+        mailbox.send("coo", "symread", "hello", "cto", "c93d9ff5", root=tmp_path)
+    assert list(box.glob("*.json")) == []
+
+    cto_box = tmp_path / "cto-symread"
+    cto_box.mkdir()
+    (cto_box / "read").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(PermissionError, match="symlinked read dir"):
+        mailbox.send("cto", "symread", "hello", "cmo", "aaaabbbb", root=tmp_path)
+    assert list(cto_box.glob("*.json")) == []
 
 
 def test_advisor_bridge_default_coo_sender_is_quiet_report_with_single_wake(monkeypatch: pytest.MonkeyPatch) -> None:
