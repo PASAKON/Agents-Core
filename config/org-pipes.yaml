@@ -213,6 +213,17 @@ pipes:
     probe: ["python3", "tools/pm_pipe.py", "--help"]
     known_faults: ""
 
+  - id: coo-line-group-post
+    name: Safe self-serve LINE OpenChat post pipe (Mentor.G + Keep Memo + FIFO + /relay)
+    owner_lane: coo
+    operator: cmo
+    tool: tools/line_group_post.py
+    card: post
+    args_note: "preflight | card | raise | card-unsend | raise-unsend | posts | queue in rooms; send | unsend run only on /run card"
+    status: working
+    probe: ["python3", "tools/line_group_post.py", "--help"]
+    known_faults: ""
+
   # --- CGO pipes ---
   - id: cgo-daily
     name: Zero-model daily CGO viral-loop pull and digest
