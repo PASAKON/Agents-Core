@@ -996,7 +996,7 @@ CARD_TEMPLATES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "spend": (("title", "use", "cap", "left_after"), ("unit", "balance", "provider", "bar_pct", "bar_fill_pct")),
     "reply": (("customer_msg", "reply_text", "recipient", "count"), ("channel",)),
     "post": (("title", "channel", "when", "hashtags"), ("duration", "media_url")),
-    "copy_post": (("title", "channel", "episode", "timing_post", "caption_text"), ("publish_id", "media_url")),
+    "copy_post": (("title", "channel", "episode", "timing_post", "caption_text"), ("publish_id", "media_url", "pinned_comment_text")),
     "client_copy": (("title", "client_name", "episode", "video_drive_url", "cover_drive_url", "copy_text"), ("media_url",)),
     "review": (("title", "duration", "checks"), ("media_url", "round")),
     "pick": (("options",), ("recommended", "note", "title")),
@@ -1013,6 +1013,8 @@ CARD_TEMPLATES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
 }
 DELIVERY_MODES = ("wake", "quiet")
 COPY_POST_CAPTION_MAX = 2200
+COPY_POST_PINNED_COMMENT_MAX = 1000
+_NUMBERED_WRAPPER_RE = re.compile(r"(?:^|\n)\s*\[(?:1|2)\]")
 CLIENT_COPY_TEXT_MAX = 1500
 CLIENT_COPY_URL_MAX = 500
 CLIENT_COPY_FILLER_PHRASES = (
@@ -1111,6 +1113,20 @@ def validate_card_template(template: Any, fields: Any) -> tuple[str | None, dict
             raise Refused(
                 f"invalid_template_field: caption_text must be 1..{COPY_POST_CAPTION_MAX} chars"
             )
+        if _NUMBERED_WRAPPER_RE.search(cap):
+            raise Refused(
+                "numbered_wrapper_not_allowed: remove [1]/[2] wrapper labels from caption_text"
+            )
+        if "pinned_comment_text" in fields and fields["pinned_comment_text"] not in (None, ""):
+            pinned = fields["pinned_comment_text"]
+            if not isinstance(pinned, str) or not pinned.strip() or len(pinned) > COPY_POST_PINNED_COMMENT_MAX:
+                raise Refused(
+                    f"invalid_template_field: pinned_comment_text must be 1..{COPY_POST_PINNED_COMMENT_MAX} chars"
+                )
+            if _NUMBERED_WRAPPER_RE.search(pinned):
+                raise Refused(
+                    "numbered_wrapper_not_allowed: remove [1]/[2] wrapper labels from pinned_comment_text"
+                )
     if template == "client_copy":
         check_client_copy_fields(fields)
     if template == "custom":

@@ -938,3 +938,36 @@ def test_comment_images_falls_back_to_uid_tmp_on_unreadable_existing_candidate(h
     finally:
         import shutil
         shutil.rmtree(fallback_base, ignore_errors=True)
+
+
+def test_copy_post_pinned_comment_validation_and_numbered_wrapper_gate():
+    base = {
+        "title": "MYPASAKON EP.15",
+        "channel": "@mypasakon",
+        "episode": "EP.15",
+        "timing_post": "ลง 19:00 น.",
+        "caption_text": "ข้อความโพสต์\n#mypasakon #fx #gold #trade",
+    }
+    tpl, out = ask_run.validate_card_template("copy_post", base)
+    assert tpl == "copy_post" and out == base
+
+    _, with_empty = ask_run.validate_card_template("copy_post", {**base, "pinned_comment_text": ""})
+    assert with_empty["pinned_comment_text"] == ""
+
+    _, with_pinned = ask_run.validate_card_template(
+        "copy_post",
+        {**base, "pinned_comment_text": "ก" * 1000},
+    )
+    assert len(with_pinned["pinned_comment_text"]) == 1000
+
+    with pytest.raises(ask_run.Refused, match="invalid_template_field: pinned_comment_text"):
+        ask_run.validate_card_template("copy_post", {**base, "pinned_comment_text": "ก" * 1001})
+
+    with pytest.raises(ask_run.Refused, match="invalid_template_field: pinned_comment_text"):
+        ask_run.validate_card_template("copy_post", {**base, "pinned_comment_text": "   "})
+
+    for bad in ("[1] ข้อความโพสต์", "บรรทัดแรก\n[2] คอมเมนต์ปักหมุด", "  [1] มีช่องว่าง"):
+        with pytest.raises(ask_run.Refused, match="numbered_wrapper_not_allowed"):
+            ask_run.validate_card_template("copy_post", {**base, "caption_text": bad})
+        with pytest.raises(ask_run.Refused, match="numbered_wrapper_not_allowed"):
+            ask_run.validate_card_template("copy_post", {**base, "pinned_comment_text": bad})
