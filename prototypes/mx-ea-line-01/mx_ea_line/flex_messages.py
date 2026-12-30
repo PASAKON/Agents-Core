@@ -563,3 +563,18 @@ def build_text_fallback(flex_message: dict[str, Any]) -> dict[str, Any]:
         "push_allowed": False,
         "meta": dict(meta),
     }
+
+
+def to_line_api_message(message: dict[str, Any]) -> dict[str, Any]:
+    """Strip internal Stage A metadata so payload passes LINE /v2/bot/message/validate/reply."""
+    msg_type = message.get("type")
+    if msg_type == "flex":
+        alt = safe_thai_text(message.get("altText"), max_len=MAX_ALT_TEXT)
+        contents = message.get("contents")
+        if not isinstance(contents, dict):
+            raise ValueError("flex message missing contents dict")
+        return {"type": "flex", "altText": alt, "contents": contents}
+    if msg_type == "text":
+        text = safe_thai_text(message.get("text"), max_len=5000)
+        return {"type": "text", "text": text}
+    raise ValueError(f"unsupported LINE message type: {msg_type!r}")
