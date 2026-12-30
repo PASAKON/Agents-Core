@@ -167,12 +167,21 @@ def test_gate1_text_rules_and_card_raise_builders(tmp_path: Path) -> None:
 
     argv = lgp.build_ask_run_argv(pf, why="Daily VIP note", quiet=True)
     assert "--template" in argv and "post" in argv
+    assert "--risk" in argv and argv[argv.index("--risk") + 1] == "amber"
     assert "--fields" in argv and "--quiet" in argv
     fields = json.loads(argv[argv.index("--fields") + 1])
     assert {"title", "channel", "when", "hashtags"} <= set(fields)
     assert len(argv[argv.index("--what") + 1]) <= 40
     assert len(argv[argv.index("--does") + 1]) <= 70
     assert len(argv[argv.index("--impact") + 1]) <= 70
+
+    u_argv = lgp.build_unsend_ask_run_argv(pf.post_key, why="Rollback")
+    assert u_argv[u_argv.index("--risk") + 1] == "amber"
+
+    # open_group must include deadline whenever screen_guard is True (post_once.py:291)
+    open_job = lgp.WinboxOps().build_open_group_job(pf, r"C:\tmp\open")
+    assert open_job["screen_guard"] is True
+    assert open_job.get("deadline")
 
 
 def test_gate1_paused_pipe_and_14day_duplicate(tmp_path: Path) -> None:
@@ -362,7 +371,7 @@ def test_gate6_full_send_partial_send_pause_and_unsend_rollback(tmp_path: Path) 
     assert send_incidents.is_pipe_paused(lgp.PIPE_ID, state_dir=inc_dir) is True
 
 
-def test_windows_helper_pure_guards() -> None:
+def test_windows_helper_pure_guards(tmp_path: Path) -> None:
     assert helper.needs_qr_refresh(["This QR code is no longer valid"]) is True
     assert helper.needs_qr_refresh(["Scan QR code"]) is False
     assert helper.extract_verification_code(["2026", "Verification code: 4829"]) == "4829"
@@ -371,8 +380,66 @@ def test_windows_helper_pure_guards() -> None:
     assert helper.is_keep_memo_header_safe(["Keep Memo", "BLACK LIQUIDITY"])[0] is False
     page = helper.render_qr_html(verification_code="4829")
     assert "/qr.png" in page and "4829" in page and "รีเฟรช QR Code" in page
-    assert "line-desktop-win" in " ".join(helper.build_relay_home_cmd())
-    assert "open" in helper.build_relay_open_cmd()
+    assert "<title>LINE QR Code Login</title>" in page
+
+    # Round-2 Fix 4: exact relay-home.mjs positional create + launch + /login/qrcode + --by normalization
+    create_cmd, launch_cmd = helper.build_relay_home_cmds()
+    assert create_cmd[2:4] == ["create", "line-desktop-win"]
+    assert "--name" not in create_cmd
+    assert "/login/qrcode" in create_cmd[create_cmd.index("--url") + 1]
+    assert launch_cmd[2:4] == ["launch", "line-desktop-win"]
+    open_cmd = helper.build_relay_open_cmd(by_session="coo-pipe")
+    assert "open" in open_cmd
+    assert "/login/qrcode" in open_cmd[open_cmd.index("--site") + 1]
+    assert open_cmd[open_cmd.index("--by") + 1] == "cto-pipe167"
+
+    # Round-2 Fix 1: Qt6 Win32 relative coords + cropped region diff boxes
+    coords = helper.line_ui_coords((0, 0, 1920, 1040))
+    assert coords["chats_tab"] == (31, 104)
+    assert coords["all_subtab"] == (76, 24)
+    assert coords["search_box"] == (195, 82)
+    assert coords["first_result"] == (210, 166)
+    assert coords["composer"] == (650, 952)
+    crops = helper.line_ui_crops(1920, 1040)
+    assert crops["search"] == (70, 56, 360, 112)
+    assert crops["header"] == (375, 8, 1050, 60)
+    assert crops["composer"] == (365, 890, 1910, 1020)
+    assert crops["chat"] == (365, 65, 1910, 880)
+
+    # Round-2 Fix 1: bounded UIA walk stops before expanding ListControl children at depth > 0
+    class FakeNode:
+        def __init__(self, name: str, ctype: str, children: list = ()):
+            self.Name = name
+            self.ControlTypeName = ctype
+            self.ClassName = ctype
+            self._children = list(children)
+            self.expanded = False
+
+        def GetChildren(self):
+            self.expanded = True
+            return self._children
+
+    deep = FakeNode("SHOULD_NOT_WALK", "TextControl")
+    lst = FakeNode("ChatsList", "ListControl", [deep])
+    root = FakeNode("LINE", "WindowControl", [lst])
+    texts = helper._shallow_texts(root)
+    assert "SHOULD_NOT_WALK" not in texts
+    assert lst.expanded is False
+
+    # Round-2 Fix 2: OCR header fallback uses 2x crop and returns Tesseract output
+    from types import SimpleNamespace
+    from PIL import Image
+
+    win_img = tmp_path / "win.png"
+    Image.new("RGB", (1200, 800), (20, 20, 20)).save(win_img, "PNG")
+    got_cmd: list[str] = []
+
+    def fake_run(cmd, **_kw):
+        got_cmd.extend(cmd)
+        return SimpleNamespace(returncode=0, stdout="Keep Memo\n")
+
+    assert helper.ocr_header_from_window_image(win_img, run_fn=fake_run) == "Keep Memo"
+    assert "-l" in got_cmd and "eng+tha" in got_cmd and "--psm" in got_cmd and "7" in got_cmd
 
 
 @pytest.mark.parametrize("role", ["coo", "cmo", "cto"])

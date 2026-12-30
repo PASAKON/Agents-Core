@@ -53,6 +53,17 @@ MIN_COMPOSER_DIFF_PX = 4.0
 MIN_CHAT_DIFF_PX = 4.0
 MAX_IMAGE_DIM_PX = 2048
 
+DEFAULT_TESSERACT_EXE = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+MAX_UIA_DEPTH = 4
+MAX_UIA_NODES = 80
+HEAVY_UIA_CONTAINERS = frozenset({
+    "ListControl",
+    "ListItemControl",
+    "TableControl",
+    "DataGridControl",
+    "DocumentControl",
+    "TreeControl",
+})
 FORBIDDEN_KEEP_MEMO_TOKENS = ("mooniex", "black liquidity", "tttm", "tradetothemoon")
 EXPIRED_QR_PHRASES = ("no longer valid", "update the qr", "qr code expired", "ไม่สามารถใช้ได้", "อัปเดต qr")
 _CODE_4_RE = re.compile(r"\b(\d{4})\b")
@@ -116,7 +127,7 @@ def render_qr_html(*, verification_code: str = "", status_text: str = "สแก
     return (
         "<!doctype html><html lang='th'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-        "<title>LINE Desktop Winbox QR</title>"
+        "<title>LINE QR Code Login</title>"
         "<style>"
         "body{margin:0;background:#0d1419;color:#f1f5f9;font-family:sans-serif;"
         "display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;padding:16px;text-align:center}"
@@ -136,7 +147,14 @@ def render_qr_html(*, verification_code: str = "", status_text: str = "สแก
     )
 
 
-def build_relay_home_cmd(
+def _norm_relay_by_session(by_session: str) -> str:
+    raw = str(by_session or "").strip()
+    if re.fullmatch(r"(?:cto|cmo|coo|cfo|cgo)-[0-9a-f]{4,}", raw, re.IGNORECASE):
+        return raw
+    return "cto-pipe167"
+
+
+def build_relay_home_create_cmd(
     *,
     console_repo: str = WIN_CONSOLE_REPO,
     home: str = DEFAULT_RELAY_HOME,
@@ -145,9 +163,35 @@ def build_relay_home_cmd(
     return [
         "node",
         str(Path(console_repo) / "scripts" / "relay-home.mjs"),
-        "--name", home,
+        "create",
+        home,
         "--label", "LINE Desktop Winbox (G. / Mentor.G)",
-        "--url", f"http://127.0.0.1:{int(port)}/",
+        "--url", f"http://127.0.0.1:{int(port)}/login/qrcode",
+    ]
+
+
+def build_relay_home_launch_cmd(
+    *,
+    console_repo: str = WIN_CONSOLE_REPO,
+    home: str = DEFAULT_RELAY_HOME,
+) -> list[str]:
+    return [
+        "node",
+        str(Path(console_repo) / "scripts" / "relay-home.mjs"),
+        "launch",
+        home,
+    ]
+
+
+def build_relay_home_cmds(
+    *,
+    console_repo: str = WIN_CONSOLE_REPO,
+    home: str = DEFAULT_RELAY_HOME,
+    port: int = DEFAULT_RELAY_PORT,
+) -> list[list[str]]:
+    return [
+        build_relay_home_create_cmd(console_repo=console_repo, home=home, port=port),
+        build_relay_home_launch_cmd(console_repo=console_repo, home=home),
     ]
 
 
@@ -155,19 +199,123 @@ def build_relay_open_cmd(
     *,
     console_repo: str = WIN_CONSOLE_REPO,
     home: str = DEFAULT_RELAY_HOME,
+    port: int = DEFAULT_RELAY_PORT,
     account: str = DEFAULT_ACCOUNT_LABEL,
     why: str = DEFAULT_RELAY_WHY,
-    by_session: str = "coo-pipe",
+    by_session: str = "cto-pipe167",
 ) -> list[str]:
     return [
         "node",
         str(Path(console_repo) / "scripts" / "relay-request.mjs"),
         "open",
         "--home", home,
+        "--site", f"http://127.0.0.1:{int(port)}/login/qrcode",
         "--account", account,
         "--why", why,
-        "--by", by_session,
+        "--by", _norm_relay_by_session(by_session),
     ]
+
+
+def line_ui_coords(bbox: tuple[int, int, int, int]) -> dict[str, tuple[int, int]]:
+    """Proven Winbox LINE.exe v26.3 (Qt6) relative coordinates from window bbox."""
+    x0, y0, x1, y1 = bbox
+    w = max(1, x1 - x0)
+    h = max(1, y1 - y0)
+    composer = (x0 + 650, y1 - 88) if (w >= 1400 and h >= 700) else (x0 + int(w * 0.55), y0 + int(h * 0.86))
+    return {
+        "chats_tab": (x0 + 31, y0 + 104),
+        "all_subtab": (x0 + 76, y0 + 24),
+        "search_box": (x0 + 195, y0 + 82),
+        "first_result": (x0 + 210, y0 + 166),
+        "composer": composer,
+    }
+
+
+def _clamp_crop(box: tuple[int, int, int, int], width: int, height: int) -> tuple[int, int, int, int]:
+    w = max(2, int(width))
+    h = max(2, int(height))
+    left = max(0, min(w - 1, int(box[0])))
+    top = max(0, min(h - 1, int(box[1])))
+    right = max(left + 1, min(w, int(box[2])))
+    bottom = max(top + 1, min(h, int(box[3])))
+    return (left, top, right, bottom)
+
+
+def line_ui_crops(width: int, height: int) -> dict[str, tuple[int, int, int, int]]:
+    """Cropped regions so Qt6 pixel diffs stay strong even on 1920x1040 maximized windows."""
+    w = max(2, int(width))
+    h = max(2, int(height))
+    return {
+        "search": _clamp_crop((70, 56, min(w, 360), 112), w, h),
+        "composer": _clamp_crop((365, max(0, h - 150), w - 10, h - 20), w, h),
+        "chat": _clamp_crop((365, 65, w - 10, max(120, h - 160)), w, h),
+        "header": _clamp_crop((375, 8, min(w, 1050), 60), w, h),
+    }
+
+
+def discover_line_exe(candidates: list[Path] | None = None) -> Path | None:
+    """Locate LINE.exe on Winbox for cold-start launch when closed."""
+    import glob as _glob
+
+    if candidates is not None:
+        for p in candidates:
+            if p.is_file():
+                return p
+        return None
+    fixed = [
+        Path(r"C:\Users\passg\AppData\Local\LINE\bin\current\LINE.exe"),
+        Path(r"C:\Program Files (x86)\LINE\bin\LINE.exe"),
+        Path(r"C:\Program Files\LINE\bin\LINE.exe"),
+    ]
+    for p in fixed:
+        if p.is_file():
+            return p
+    globbed = sorted(_glob.glob(r"C:\Users\passg\AppData\Local\LINE\bin\*\LINE.exe"), reverse=True)
+    for g in globbed:
+        gp = Path(g)
+        if gp.is_file():
+            return gp
+    return None
+
+
+def ocr_header_from_window_image(
+    img_path: Path,
+    *,
+    tesseract_exe: str = DEFAULT_TESSERACT_EXE,
+    run_fn: Any = None,
+) -> str:
+    """OCR the Qt6 chat header crop (375, 8, min(w, 1050), 60) upscaled 2x."""
+    if not img_path.is_file():
+        return ""
+    if run_fn is None and not Path(tesseract_exe).is_file():
+        return ""
+    from PIL import Image
+
+    tmp_crop = img_path.with_name(f".{img_path.stem}-hdr-ocr.png")
+    try:
+        with Image.open(img_path) as im:
+            crop_box = line_ui_crops(im.width, im.height)["header"]
+            crop = im.crop(crop_box).convert("L")
+            up = crop.resize((crop.width * 2, crop.height * 2), Image.LANCZOS)
+            up.save(tmp_crop, "PNG")
+        runner = run_fn or subprocess.run
+        cp = runner(
+            [tesseract_exe, str(tmp_crop), "stdout", "-l", "eng+tha", "--psm", "7"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        if getattr(cp, "returncode", 1) != 0:
+            return ""
+        return " ".join(str(getattr(cp, "stdout", "") or "").split()).strip()
+    except Exception:  # noqa: BLE001
+        return ""
+    finally:
+        try:
+            tmp_crop.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def pixel_diff_score(img_a: Any, img_b: Any) -> float:
@@ -234,21 +382,32 @@ def _is_main_logged_in_window(auto: Any) -> Any | None:
     return None
 
 
-def _shallow_texts(root: Any, max_depth: int = 5, max_items: int = 80) -> list[str]:
+def _shallow_texts(
+    root: Any,
+    max_depth: int = MAX_UIA_DEPTH,
+    max_items: int = MAX_UIA_NODES,
+    max_nodes: int = MAX_UIA_NODES,
+) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
     stack = [(root, 0)]
-    while stack and len(out) < max_items:
+    nodes_seen = 0
+    while stack and len(out) < max_items and nodes_seen < max_nodes:
         node, depth = stack.pop(0)
+        nodes_seen += 1
         if depth > max_depth:
             continue
+        ctype = ""
         try:
+            ctype = str(node.ControlTypeName or "")
             name = (node.Name or "").strip()
             if name and name not in seen and len(name) <= 120:
                 seen.add(name)
                 out.append(name)
         except Exception:
             pass
+        if depth >= max_depth or (depth > 0 and ctype in HEAVY_UIA_CONTAINERS):
+            continue
         try:
             for ch in node.GetChildren():
                 stack.append((ch, depth + 1))
@@ -257,17 +416,28 @@ def _shallow_texts(root: Any, max_depth: int = 5, max_items: int = 80) -> list[s
     return out
 
 
-def _find_descendant_by_class(parent: Any, class_name: str, max_depth: int = 12) -> Any | None:
+def _find_descendant_by_class(
+    parent: Any,
+    class_name: str,
+    max_depth: int = MAX_UIA_DEPTH,
+    max_nodes: int = MAX_UIA_NODES,
+) -> Any | None:
     stack = [(parent, 0)]
-    while stack:
+    nodes_seen = 0
+    while stack and nodes_seen < max_nodes:
         node, depth = stack.pop(0)
+        nodes_seen += 1
         if depth > max_depth:
             continue
+        ctype = ""
         try:
             if (node.ClassName or "") == class_name:
                 return node
+            ctype = str(node.ControlTypeName or "")
         except Exception:
             pass
+        if depth >= max_depth or (depth > 0 and ctype in HEAVY_UIA_CONTAINERS):
+            continue
         try:
             for ch in node.GetChildren():
                 stack.append((ch, depth + 1))
@@ -362,14 +532,18 @@ def _preserve_clipboard_all(auto: Any):
 
 
 def _click_qr_refresh(auto: Any, login_win: Any) -> None:
-    # Prefer a UIA ButtonControl whose Name hints refresh/update; fallback to LoginWindow center ratio.
+    # Bounded UIA walk; fallback to LoginWindow center ratio.
     stack = [(login_win, 0)]
-    while stack:
+    nodes_seen = 0
+    while stack and nodes_seen < MAX_UIA_NODES:
         node, depth = stack.pop(0)
-        if depth > 6:
+        nodes_seen += 1
+        if depth > MAX_UIA_DEPTH:
             continue
+        ctype = ""
         try:
-            if node.ControlTypeName == "ButtonControl":
+            ctype = str(node.ControlTypeName or "")
+            if ctype == "ButtonControl":
                 low = (node.Name or "").lower()
                 if any(k in low for k in ("update", "refresh", "reload", "อัปเดต", "รีเฟรช")):
                     _click_center(auto, node.BoundingRectangle)
@@ -377,6 +551,8 @@ def _click_qr_refresh(auto: Any, login_win: Any) -> None:
                     return
         except Exception:
             pass
+        if depth >= MAX_UIA_DEPTH or (depth > 0 and ctype in HEAVY_UIA_CONTAINERS):
+            continue
         try:
             for ch in node.GetChildren():
                 stack.append((ch, depth + 1))
@@ -433,9 +609,23 @@ def run_peek(job: dict[str, Any]) -> int:
         })
         return 0
 
+    launched = False
+    exe_path_str = ""
+    if job.get("launch_if_closed", True):
+        exe = discover_line_exe()
+        if exe is not None:
+            exe_path_str = str(exe)
+            try:
+                subprocess.Popen([str(exe)], creationflags=0x00000008)
+                launched = True
+            except OSError:
+                launched = False
+
     _write_json_atomic(result_path, {
         "ok": True,
         "line_state": "not_running",
+        "launched": launched,
+        "exe_path": exe_path_str,
         "account_sentinel": sentinel,
         "detected_texts": [],
         "verification_code": "",
@@ -488,7 +678,8 @@ def run_open_relay(job: dict[str, Any]) -> int:
             return
 
         def do_GET(self) -> None:  # noqa: N802
-            if self.path.startswith("/qr.png"):
+            route = self.path.split("?", 1)[0]
+            if route == "/qr.png":
                 if not qr_path.is_file():
                     self.send_response(404)
                     self.end_headers()
@@ -500,6 +691,10 @@ def run_open_relay(job: dict[str, Any]) -> int:
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
+                return
+            if route not in ("/", "/login/qrcode"):
+                self.send_response(404)
+                self.end_headers()
                 return
             body = render_qr_html(verification_code=shared["code"], status_text=shared["status"]).encode("utf-8")
             self.send_response(200)
@@ -524,20 +719,20 @@ def run_open_relay(job: dict[str, Any]) -> int:
     srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
     srv_thread.start()
 
-    # Register/launch Browser Home & open /relay request before entering bounded capture loop.
-    subprocess.run(
-        build_relay_home_cmd(console_repo=console_repo, home=home, port=relay_port),
-        check=False,
-        timeout=45,
-        capture_output=True,
-        text=True,
-    )
+    norm_by = _norm_relay_by_session(by_session)
+    by_role, by_sid = norm_by.split("-", 1)
+    relay_env = {**os.environ, "CXO_ROLE": by_role.lower(), "CXO_SESSION_ID": by_sid}
+    create_cmd, launch_cmd = build_relay_home_cmds(console_repo=console_repo, home=home, port=relay_port)
+    # Ignore non-zero when Browser Home already exists; launch follows unconditionally.
+    subprocess.run(create_cmd, check=False, timeout=45, capture_output=True, text=True, env=relay_env)
+    subprocess.run(launch_cmd, check=False, timeout=45, capture_output=True, text=True, env=relay_env)
     open_cp = subprocess.run(
-        build_relay_open_cmd(console_repo=console_repo, home=home, by_session=by_session),
+        build_relay_open_cmd(console_repo=console_repo, home=home, port=relay_port, by_session=norm_by),
         check=False,
         timeout=45,
         capture_output=True,
         text=True,
+        env=relay_env,
     )
     open_out = ((open_cp.stdout or "") + "\n" + (open_cp.stderr or "")).strip()
     m_rq = re.search(r"rq-[A-Za-z0-9-]+", open_out)
@@ -602,14 +797,6 @@ def run_keep_memo_drytest(job: dict[str, Any]) -> int:
         return 1
 
     search = _find_descendant_by_class(win, SEARCH_FIELD_CLASS)
-    if search is None:
-        _write_json_atomic(result_path, {
-            "ok": False,
-            "error": "search_field_missing",
-            "ts": _utc_now_iso(),
-        })
-        return 1
-
     search_diff = 0.0
     composer_diff = 0.0
     chat_diff = 0.0
@@ -622,10 +809,21 @@ def run_keep_memo_drytest(job: dict[str, Any]) -> int:
     with _preserve_clipboard_all(auto):
         try:
             _activate_window(win)
-            win_bbox = _win_rect_tuple(win)
-            before_search = _capture_bbox(win_bbox)
+            win_bbox = _win_rect_tuple(win) or (0, 0, 1920, 1040)
+            coords = line_ui_coords(win_bbox)
+            crops = line_ui_crops(win_bbox[2] - win_bbox[0], win_bbox[3] - win_bbox[1])
 
-            _click_center(auto, search.BoundingRectangle)
+            # Navigate to Chats tab -> All sub-tab before searching (Qt6 v26.3 safe).
+            auto.Click(*coords["chats_tab"])
+            time.sleep(0.25)
+            auto.Click(*coords["all_subtab"])
+            time.sleep(0.25)
+
+            before_search = _capture_bbox(win_bbox).crop(crops["search"])
+            if search is not None and _win_rect_tuple(search) is not None:
+                _click_center(auto, search.BoundingRectangle)
+            else:
+                auto.Click(*coords["search_box"])
             time.sleep(0.2)
             auto.SendKeys("{Ctrl}a")
             auto.SendKeys("{Delete}")
@@ -634,45 +832,58 @@ def run_keep_memo_drytest(job: dict[str, Any]) -> int:
             auto.SendKeys("{Ctrl}v")
             time.sleep(1.2)
 
-            after_search = _capture_bbox(win_bbox)
+            after_search = _capture_bbox(win_bbox).crop(crops["search"])
             search_diff = pixel_diff_score(before_search, after_search)
             if search_diff < MIN_SEARCH_DIFF_PX:
                 raise RuntimeError(f"search_diff_too_low:{search_diff:.2f}")
 
             fresh = _find_top_window(auto, WINDOW_CLASS_MAIN) or win
             chat_list = _find_descendant_by_class(fresh, CHAT_LIST_CLASS)
-            if chat_list is None:
-                raise RuntimeError("chat_list_missing")
-
             chat_rows = []
-            for ch in chat_list.GetChildren():
-                if ch.ControlTypeName != "ListItemControl":
-                    continue
-                rect = ch.BoundingRectangle
-                if (rect.bottom - rect.top) >= MIN_CHAT_ROW_HEIGHT_PX and rect.right > rect.left:
-                    chat_rows.append(ch)
-            if not chat_rows:
-                raise RuntimeError("keep_memo_row_not_found")
+            if chat_list is not None:
+                try:
+                    for ch in chat_list.GetChildren():
+                        if ch.ControlTypeName != "ListItemControl":
+                            continue
+                        rect = ch.BoundingRectangle
+                        if (rect.bottom - rect.top) >= MIN_CHAT_ROW_HEIGHT_PX and rect.right > rect.left:
+                            chat_rows.append(ch)
+                except Exception:
+                    chat_rows = []
 
-            _click_center(auto, chat_rows[0].BoundingRectangle)
+            if chat_rows:
+                _click_center(auto, chat_rows[0].BoundingRectangle)
+            else:
+                auto.Click(*coords["first_result"])
             time.sleep(1.0)
 
             fresh = _find_top_window(auto, WINDOW_CLASS_MAIN) or win
-            _capture_bbox(_win_rect_tuple(fresh), shot_open)
-            candidates = _shallow_texts(fresh, max_depth=6, max_items=60)
+            win_bbox = _win_rect_tuple(fresh) or win_bbox
+            coords = line_ui_coords(win_bbox)
+            crops = line_ui_crops(win_bbox[2] - win_bbox[0], win_bbox[3] - win_bbox[1])
+            _capture_bbox(win_bbox, shot_open)
+
+            candidates = _shallow_texts(fresh)
             ok_hdr, hdr_or_err = is_keep_memo_header_safe(candidates)
+            if not ok_hdr and not hdr_or_err.startswith("forbidden_room_detected"):
+                ocr_txt = ocr_header_from_window_image(shot_open)
+                if ocr_txt:
+                    ok_hdr, hdr_or_err = is_keep_memo_header_safe([ocr_txt])
             if not ok_hdr:
                 raise RuntimeError(hdr_or_err)
             header_text = hdr_or_err
 
-            msg_input = _find_descendant_by_class(fresh, MSG_INPUT_CLASS)
-            if msg_input is None:
-                raise RuntimeError("composer_missing")
-            comp_bbox = _win_rect_tuple(msg_input)
-            win_bbox = _win_rect_tuple(fresh)
+            # Stage/test image onto clipboard BEFORE pasting text canary so clipboard holds clean text during Enter.
+            if image_path is not None and image_path.is_file():
+                _set_clipboard_image(image_path)
+                image_staged = True
 
-            before_comp = _capture_bbox(comp_bbox or win_bbox)
-            _click_center(auto, msg_input.BoundingRectangle)
+            msg_input = _find_descendant_by_class(fresh, MSG_INPUT_CLASS)
+            before_comp = _capture_bbox(win_bbox).crop(crops["composer"])
+            if msg_input is not None and _win_rect_tuple(msg_input) is not None:
+                _click_center(auto, msg_input.BoundingRectangle)
+            else:
+                auto.Click(*coords["composer"])
             time.sleep(0.2)
             auto.SendKeys("{Ctrl}a")
             auto.SendKeys("{Delete}")
@@ -681,26 +892,21 @@ def run_keep_memo_drytest(job: dict[str, Any]) -> int:
             time.sleep(0.25)
             auto.SendKeys("{Ctrl}v")
             time.sleep(0.4)
-            after_comp = _capture_bbox(comp_bbox or win_bbox)
+            after_comp = _capture_bbox(win_bbox).crop(crops["composer"])
             composer_diff = pixel_diff_score(before_comp, after_comp)
             if composer_diff < MIN_COMPOSER_DIFF_PX:
                 raise RuntimeError(f"composer_diff_too_low:{composer_diff:.2f}")
-
-            if image_path is not None and image_path.is_file():
-                # Validate decode + CF_DIB clipboard staging without pressing Enter on the image.
-                _set_clipboard_image(image_path)
-                image_staged = True
 
             if no_send:
                 auto.SendKeys("{Ctrl}a")
                 auto.SendKeys("{Delete}")
                 _capture_bbox(win_bbox, shot_km)
             else:
-                before_chat = _capture_bbox(win_bbox)
+                before_chat = _capture_bbox(win_bbox).crop(crops["chat"])
                 auto.SendKeys("{Enter}")
                 time.sleep(1.0)
-                after_chat = _capture_bbox(win_bbox, shot_km)
-                chat_diff = pixel_diff_score(before_chat, after_chat)
+                after_chat_full = _capture_bbox(win_bbox, shot_km)
+                chat_diff = pixel_diff_score(before_chat, after_chat_full.crop(crops["chat"]))
                 canary_sent = True
                 if chat_diff < MIN_CHAT_DIFF_PX:
                     raise RuntimeError(f"chat_diff_too_low:{chat_diff:.2f}")
@@ -740,19 +946,38 @@ def run_keep_memo_drytest(job: dict[str, Any]) -> int:
         finally:
             try:
                 fresh = _find_top_window(auto, WINDOW_CLASS_MAIN) or win
+                win_bbox = _win_rect_tuple(fresh) or (0, 0, 1920, 1040)
                 srch = _find_descendant_by_class(fresh, SEARCH_FIELD_CLASS)
-                if srch is not None:
+                if srch is not None and _win_rect_tuple(srch) is not None:
                     _click_center(auto, srch.BoundingRectangle)
-                    time.sleep(0.15)
-                    auto.SendKeys("{Ctrl}a")
-                    auto.SendKeys("{Delete}")
+                else:
+                    auto.Click(*line_ui_coords(win_bbox)["search_box"])
+                time.sleep(0.15)
+                auto.SendKeys("{Ctrl}a")
+                auto.SendKeys("{Delete}")
             except Exception:
                 pass
 
 
+def run_ocr_header(job: dict[str, Any]) -> int:
+    img_path = Path(job["image_path"])
+    result_path = Path(job["result_json"])
+    text = ocr_header_from_window_image(
+        img_path,
+        tesseract_exe=str(job.get("tesseract_exe") or DEFAULT_TESSERACT_EXE),
+    )
+    _write_json_atomic(result_path, {
+        "ok": bool(text),
+        "header_text": text,
+        "image_path": str(img_path),
+        "ts": _utc_now_iso(),
+    })
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--mode", required=True, choices=("peek", "open-relay", "keep-memo-drytest"))
+    ap.add_argument("--mode", required=True, choices=("peek", "open-relay", "keep-memo-drytest", "ocr-header"))
     ap.add_argument("--job-json", required=True)
     args = ap.parse_args(argv)
     job = json.loads(Path(args.job_json).read_text(encoding="utf-8-sig"))
@@ -760,6 +985,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_peek(job)
     if args.mode == "open-relay":
         return run_open_relay(job)
+    if args.mode == "ocr-header":
+        return run_ocr_header(job)
     return run_keep_memo_drytest(job)
 
 

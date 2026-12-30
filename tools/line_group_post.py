@@ -572,7 +572,7 @@ def build_ask_run_argv(pf: PreflightResult, *, why: str, quiet: bool = False) ->
         str(REPO_ROOT / "tools" / "ask_run.py"),
         "create",
         "--host", "contabo",
-        "--risk", "red",
+        "--risk", "amber",
         "--timeout", "600",
         "--template", "post",
         "--fields", json.dumps(fields, ensure_ascii=False),
@@ -616,7 +616,7 @@ def build_unsend_ask_run_argv(post_key: str, *, why: str, quiet: bool = False) -
         str(REPO_ROOT / "tools" / "ask_run.py"),
         "create",
         "--host", "contabo",
-        "--risk", "red",
+        "--risk", "amber",
         "--timeout", "600",
         "--template", "post",
         "--fields", json.dumps(fields, ensure_ascii=False),
@@ -767,7 +767,7 @@ class WinboxOps:
         win_dir = f"{WIN_REPO}\\state\\jobs\\pipe-peek-{post_key}-{attempt}"
         fwd = win_dir.replace("\\", "/")
         shot_dir = win_dir + "\\shots"
-        job = {"shot_dir": shot_dir, "result_json": win_dir + "\\result.json", "state_dir": WIN_REPO + "\\state"}
+        job = {"shot_dir": shot_dir, "result_json": win_dir + "\\result.json", "state_dir": WIN_REPO + "\\state", "launch_if_closed": True}
         local_dir.mkdir(parents=True, exist_ok=True)
         job_path = local_dir / f"peek-{attempt}.job.json"
         job_path.write_text(json.dumps(job), encoding="utf-8")
@@ -882,19 +882,43 @@ class WinboxOps:
                 pass
         return res
 
-    def open_group(self, pf: PreflightResult, staged: dict[str, Any], local_dir: Path) -> dict[str, Any]:
-        win_dir = f"{staged['win_dir']}\\open"
-        fwd = win_dir.replace("\\", "/")
-        job = {
+    def build_open_group_job(self, pf: PreflightResult, win_dir: str, *, now: datetime | None = None) -> dict[str, Any]:
+        ref = now or datetime.now(timezone.utc)
+        return {
             "mode": "open",
             "group": pf.canonical_group,
             "screen_guard": True,
             "on_game": "wait",
             "assume_leased": True,
+            "deadline": (ref + timedelta(minutes=15)).isoformat(),
             "shot_dir": win_dir + "\\shots",
             "result_json": win_dir + "\\result.json",
             "env_file": WIN_REPO + "\\.env",
         }
+
+    def ocr_remote_header(self, post_key: str, win_image_path: str, local_dir: Path) -> str:
+        ocr_dir = f"{WIN_REPO}\\state\\jobs\\pipe-ocr-{post_key}"
+        fwd = ocr_dir.replace("\\", "/")
+        job = {"image_path": win_image_path, "result_json": ocr_dir + "\\result.json"}
+        job_path = local_dir / "ocr-header.job.json"
+        job_path.write_text(json.dumps(job), encoding="utf-8")
+        _win_ps(f"New-Item -ItemType Directory -Force '{ocr_dir}' | Out-Null\n")
+        _win_scp(str(job_path), f"winbox:{fwd}/job.json")
+        res = _run_session1_task(
+            task_name=f"LinePipeOCR_{post_key}",
+            exe=f"{WIN_REPO}\\.venv\\Scripts\\pythonw.exe",
+            arguments=f'"{WIN_HELPER_PATH}" --mode ocr-header --job-json "{ocr_dir}\\job.json"',
+            win_dir=ocr_dir,
+            local_dir=local_dir,
+            max_polls=12,
+            poll_s=2.0,
+        )
+        return str(res.get("header_text") or "").strip()
+
+    def open_group(self, pf: PreflightResult, staged: dict[str, Any], local_dir: Path) -> dict[str, Any]:
+        win_dir = f"{staged['win_dir']}\\open"
+        fwd = win_dir.replace("\\", "/")
+        job = self.build_open_group_job(pf, win_dir)
         job_path = local_dir / "open.job.json"
         job_path.write_text(json.dumps(job), encoding="utf-8")
         _win_ps(f"New-Item -ItemType Directory -Force '{win_dir}\\shots' | Out-Null\n")
@@ -912,6 +936,11 @@ class WinboxOps:
             _win_scp(f"winbox:{fwd}/shots/shot-open.png", str(local_dir / "shot-open.png"))
         except subprocess.SubprocessError:
             pass
+        if res.get("ok") and not str(res.get("header_text") or "").strip():
+            ocr_text = self.ocr_remote_header(pf.post_key, f"{win_dir}\\shots\\shot-open.png", local_dir)
+            if ocr_text:
+                res["header_text"] = ocr_text
+                res["header_source"] = "tesseract_ocr"
         return res
 
     def post_group(self, pf: PreflightResult, staged: dict[str, Any], local_dir: Path) -> dict[str, Any]:
