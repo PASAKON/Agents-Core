@@ -44,6 +44,28 @@ EXIT_SIGNED_OUT = 4
 _HASHTAG_TOKEN_RE = re.compile(r"#[^\s#]+")
 _GLUED_HASHTAG_RE = re.compile(r"#[A-Za-z0-9_\u0E00-\u0E7F]+#[A-Za-z0-9_\u0E00-\u0E7F]+")
 _MALFORMED_HASHTAG_RE = re.compile(r"#(?:$|[!?,.:;()\[\]{}\"']|[^\s#]*[!@$%^&*()+=\\|<>/]+)")
+_PULL_DATE_RE = re.compile(r"^pull-(\d{4}-\d{2}-\d{2})\.(json|csv)$")
+_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_SNOWFLAKE_ID_RE = re.compile(r"^\d{18,20}$")
+_MIN_EPOCH_TS = 1_451_606_400  # 2016-01-01T00:00:00Z
+_MAX_EPOCH_TS = 2_524_608_000  # 2050-01-01T00:00:00Z
+_CSV_FLOAT_FIELDS = (
+    "duration_s",
+    "avg_watch_time_s",
+    "watched_full_video_pct",
+    "hold_3s_pct",
+    "hold_5s_pct",
+    "hold_10s_pct",
+    "drop_3s_to_5s_pts",
+)
+_CSV_INT_FIELDS = (
+    "views",
+    "likes",
+    "comments",
+    "shares",
+    "saves",
+    "new_followers",
+)
 
 
 def load_config(config_path: Path | None = None) -> dict[str, Any]:
@@ -69,6 +91,130 @@ def _parse_utc(raw: Any) -> datetime | None:
         return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
     except ValueError:
         return None
+
+
+def _parse_epoch_utc(raw: Any) -> datetime | None:
+    """Parse Unix epoch seconds (or milliseconds when > 1e12) within a sane 2016-2050 window."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s or not re.fullmatch(r"\d+(?:\.\d+)?", s):
+            return None
+        val = float(s)
+    elif isinstance(raw, (int, float)):
+        val = float(raw)
+    else:
+        return None
+    if val > 1_000_000_000_000.0:
+        val /= 1000.0
+    if not (_MIN_EPOCH_TS <= val <= _MAX_EPOCH_TS):
+        return None
+    return datetime.fromtimestamp(val, tz=timezone.utc)
+
+
+def _decode_tiktok_snowflake_utc(video_id: Any) -> datetime | None:
+    """Decode exact UTC creation time embedded in a TikTok 19-digit Snowflake ID (`int(id) >> 32`)."""
+    s = str(video_id or "").strip()
+    if not _SNOWFLAKE_ID_RE.fullmatch(s):
+        return None
+    ts = int(s) >> 32
+    if not (_MIN_EPOCH_TS <= ts <= _MAX_EPOCH_TS):
+        return None
+    return datetime.fromtimestamp(ts, tz=timezone.utc)
+
+
+def _resolve_post_time_utc(video: Mapping[str, Any]) -> tuple[datetime | None, bool]:
+    """Return `(post_dt_utc, has_exact_timestamp)` using ISO/epoch -> Snowflake ID -> date-only fallback."""
+    date_only_candidate: str | None = None
+    for key in ("post_time_utc", "published_at", "create_time_utc", "create_time"):
+        raw = video.get(key)
+        if raw is None or isinstance(raw, bool) or str(raw).strip() == "":
+            continue
+        if isinstance(raw, (int, float)):
+            ep = _parse_epoch_utc(raw)
+            if ep is not None:
+                return ep, True
+            continue
+        s = str(raw).strip()
+        if _DATE_ONLY_RE.fullmatch(s):
+            if date_only_candidate is None:
+                date_only_candidate = s
+            continue
+        if re.fullmatch(r"\d+(?:\.\d+)?", s):
+            ep = _parse_epoch_utc(s)
+            if ep is not None:
+                return ep, True
+            continue
+        dt = _parse_utc(s)
+        if dt is not None:
+            return dt, True
+
+    sf_dt = _decode_tiktok_snowflake_utc(video.get("video_id"))
+    if sf_dt is not None:
+        return sf_dt, True
+
+    if date_only_candidate is None:
+        raw_pd = str(video.get("post_date") or "").strip()
+        if _DATE_ONLY_RE.fullmatch(raw_pd):
+            date_only_candidate = raw_pd
+    if date_only_candidate is not None:
+        d = datetime.strptime(date_only_candidate, "%Y-%m-%d").date()
+        return datetime(d.year, d.month, d.day, tzinfo=BKK).astimezone(timezone.utc), False
+
+    return None, False
+
+
+def _compute_maturity(
+    post_dt: datetime | None,
+    has_exact_ts: bool,
+    ref_now: datetime,
+    *,
+    d1_age_days: int = 1,
+    d3_age_days: int = 3,
+    d7_age_days: int = 7,
+    d30_age_days: int = 30,
+) -> dict[str, Any]:
+    """Compute D+1/D+3/D+7/D+30 maturity by exact elapsed hours, guarding pre-noon date-only posts."""
+    if post_dt is None:
+        return {
+            "age_hours": None,
+            "age_days": None,
+            "d1_mature": False,
+            "d3_mature": False,
+            "d7_mature": False,
+            "d30_mature": False,
+            "maturity_source": "missing",
+        }
+    if has_exact_ts:
+        age_h = (ref_now - post_dt).total_seconds() / 3600.0
+        elapsed_days = int(age_h // 24.0) if age_h >= 0 else None
+        return {
+            "age_hours": age_h,
+            "age_days": elapsed_days,
+            "d1_mature": age_h >= d1_age_days * 24.0,
+            "d3_mature": age_h >= d3_age_days * 24.0,
+            "d7_mature": age_h >= d7_age_days * 24.0,
+            "d30_mature": age_h >= d30_age_days * 24.0,
+            "maturity_source": "elapsed_hours",
+        }
+    now_bkk = ref_now.astimezone(BKK)
+    cal_days = (now_bkk.date() - post_dt.astimezone(BKK).date()).days
+    if cal_days > 0 and now_bkk.hour < 12:
+        eff_days = cal_days - 1
+        source = "calendar_date_pre_noon_guard"
+    else:
+        eff_days = cal_days
+        source = "calendar_date"
+    return {
+        "age_hours": None,
+        "age_days": eff_days,
+        "d1_mature": eff_days >= d1_age_days,
+        "d3_mature": eff_days >= d3_age_days,
+        "d7_mature": eff_days >= d7_age_days,
+        "d30_mature": eff_days >= d30_age_days,
+        "maturity_source": source,
+    }
 
 
 def _resolve_path(root: Path, raw: str) -> Path:
@@ -287,6 +433,132 @@ def _find_latest_pull(out_dir: Path, target_date: str) -> Path | None:
     return None
 
 
+def _parse_bool_cell(raw: Any) -> bool | None:
+    if raw is None or str(raw).strip() == "":
+        return None
+    s = str(raw).strip().lower()
+    if s in ("true", "1", "yes"):
+        return True
+    if s in ("false", "0", "no"):
+        return False
+    return None
+
+
+def _read_pull_csv(path: Path, snap_date: str) -> dict[str, Any] | None:
+    """Load a prior `pull-YYYY-MM-DD.csv` snapshot into the normalized pull JSON dict shape."""
+    rows: list[dict[str, Any]] = []
+    try:
+        with path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+            for raw in csv.DictReader(fh):
+                if not raw:
+                    continue
+                vid = str(raw.get("video_id") or "").strip()
+                if not vid:
+                    continue
+                item: dict[str, Any] = {
+                    "video_id": vid,
+                    "post_time_utc": (raw.get("post_time_utc") or "").strip() or None,
+                    "caption_80": raw.get("caption_80") or raw.get("caption") or "",
+                }
+                for key in _CSV_INT_FIELDS:
+                    val = str(raw.get(key) or "").strip()
+                    if val != "":
+                        try:
+                            item[key] = int(float(val))
+                        except ValueError:
+                            pass
+                for key in _CSV_FLOAT_FIELDS:
+                    val = str(raw.get(key) or "").strip()
+                    if val != "":
+                        try:
+                            item[key] = float(val)
+                        except ValueError:
+                            pass
+                srch = str(raw.get("traffic_search_pct") or "").strip()
+                if srch != "":
+                    try:
+                        item["traffic_sources"] = {"search": float(srch)}
+                    except ValueError:
+                        pass
+                fyp_val = _parse_bool_cell(raw.get("fyp_ineligible"))
+                if fyp_val is not None:
+                    item["fyp_ineligible"] = fyp_val
+                if raw.get("fyp_ineligible_reason"):
+                    item["fyp_ineligible_reason"] = str(raw["fyp_ineligible_reason"])
+                older_val = _parse_bool_cell(raw.get("older_than_30d"))
+                if older_val is not None:
+                    item["older_than_30d"] = older_val
+                pen: dict[str, Any] = {}
+                for pk, col in (("type", "penalty_type"), ("source", "penalty_source"), ("trigger", "penalty_trigger")):
+                    cv = str(raw.get(col) or "").strip()
+                    if cv != "":
+                        pen[pk] = cv
+                if pen:
+                    item["penalty"] = pen
+                rows.append(item)
+    except OSError:
+        return None
+    if not rows:
+        return None
+    return {"pull_date": snap_date, "videos": rows, "source_format": "csv"}
+
+
+def _read_pull_snapshot(path: Path, snap_date: str) -> dict[str, Any] | None:
+    if path.suffix.lower() == ".json":
+        obj = _read_json(path)
+        if not isinstance(obj, dict):
+            return None
+        videos = obj.get("videos")
+        if not isinstance(videos, list) or len(videos) == 0:
+            return None
+        return obj
+    if path.suffix.lower() == ".csv":
+        return _read_pull_csv(path, snap_date)
+    return None
+
+
+def _snapshot_timestamp_utc(data: Mapping[str, Any], snap_date: str) -> datetime:
+    for key in ("pulled_at_utc", "generated_at_utc"):
+        dt = _parse_utc(data.get(key))
+        if dt is not None:
+            return dt
+    d = datetime.strptime(snap_date, "%Y-%m-%d").date()
+    return datetime(d.year, d.month, d.day, 0, 5, tzinfo=BKK).astimezone(timezone.utc)
+
+
+def _find_previous_valid_pull(out_dir: Path, target_date: str, ref_now: datetime) -> dict[str, Any] | None:
+    """Return the newest valid `pull-<prev>.json` (or `.csv`) strictly earlier than `target_date`."""
+    if not out_dir.is_dir():
+        return None
+    candidates: list[tuple[str, int, str, Path]] = []
+    for entry in out_dir.iterdir():
+        if not entry.is_file():
+            continue
+        m = _PULL_DATE_RE.match(entry.name)
+        if not m:
+            continue
+        snap_date, ext = m.group(1), m.group(2)
+        if snap_date >= target_date:
+            continue
+        candidates.append((snap_date, 1 if ext == "json" else 0, ext, entry))
+    candidates.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    for snap_date, _rank, ext, path in candidates:
+        data = _read_pull_snapshot(path, snap_date)
+        if data is None:
+            continue
+        snap_dt = _snapshot_timestamp_utc(data, snap_date)
+        stale_h = round(max(0.0, (ref_now - snap_dt).total_seconds() / 3600.0), 2)
+        return {
+            "path": path,
+            "date": snap_date,
+            "format": ext,
+            "data": data,
+            "snapshot_at_utc": snap_dt.isoformat(timespec="seconds").replace("+00:00", "Z"),
+            "stale_hours": stale_h,
+        }
+    return None
+
+
 def _find_d3_views_snapshot(out_dir: Path, video_id: str, post_dt: datetime, d3_age_days: int) -> int | None:
     """Look up a video's views from its historical D+3 pull JSON if present."""
     d3_date = (post_dt.astimezone(BKK).date() + timedelta(days=d3_age_days)).isoformat()
@@ -392,6 +664,7 @@ def build_daily_digest(
     """Pure-Python digest generator writing zero fabricated numbers (`null` + `reason` on missing)."""
     th = cfg.get("thresholds") or {}
     recent_h = float(th.get("recent_hours", 24))
+    d1_age = int(th.get("d1_age_days", 1))
     d3_age = int(th.get("d3_age_days", 3))
     d7_age = int(th.get("d7_age_days", 7))
     d30_age = int(th.get("d30_age_days", 30))
@@ -419,25 +692,93 @@ def build_daily_digest(
 
     anomalies: list[dict[str, Any]] = []
     new_clips: list[dict[str, Any]] = []
+    d1_due: list[dict[str, Any]] = []
     d3_due: list[dict[str, Any]] = []
     d7_due: list[dict[str, Any]] = []
     d30_due: list[dict[str, Any]] = []
     missing_data: list[dict[str, str]] = []
     accounts_summary: dict[str, Any] = {}
+    captcha_channels: list[dict[str, Any]] = []
 
     for acct in cfg.get("tiktok_accounts") or ():
         name = str(acct["name"])
         out_dir = _resolve_path(root, str(acct["out_dir"]))
+        step_key = f"tiktok_{name}"
+        step_st = statuses.get(step_key) or {}
+        is_captcha = (
+            step_st.get("exit_code") == EXIT_CAPTCHA
+            or step_st.get("reason") == "captcha"
+            or step_st.get("studio_pull_status") == "captcha_fallback"
+        )
         pull_path = _find_latest_pull(out_dir, date_str)
         pull_data = _read_json(pull_path) if pull_path is not None else None
+        is_stale_fallback = False
+        fb_meta: dict[str, Any] | None = None
+        if pull_data is None and is_captcha:
+            fb_meta = _find_previous_valid_pull(out_dir, date_str, ref_now)
+            if fb_meta is not None:
+                pull_path = fb_meta["path"]
+                pull_data = fb_meta["data"]
+                is_stale_fallback = True
+            captcha_entry: dict[str, Any] = {
+                "account": name,
+                "exit_code": EXIT_CAPTCHA,
+                "studio_pull_status": "captcha_fallback",
+                "relay_login_needed": True,
+                "fallback_available": fb_meta is not None,
+                "fallback_path": str(fb_meta["path"]) if fb_meta is not None else None,
+                "fallback_date": fb_meta["date"] if fb_meta is not None else None,
+                "fallback_format": fb_meta["format"] if fb_meta is not None else None,
+                "stale_hours": fb_meta["stale_hours"] if fb_meta is not None else None,
+            }
+            captcha_channels.append(captcha_entry)
+            if fb_meta is not None:
+                missing_data.append({
+                    "source": step_key,
+                    "field": "pull_json",
+                    "reason": f"captcha_fallback_using_{fb_meta['date']}_stale_{fb_meta['stale_hours']}h",
+                })
+            else:
+                missing_data.append({
+                    "source": step_key,
+                    "field": "pull_json",
+                    "reason": "captcha_no_previous_pull",
+                })
+                accounts_summary[name] = {
+                    "available": False,
+                    "reason": "captcha_no_previous_pull",
+                    "video_count": None,
+                    "studio_pull_status": "captcha_fallback",
+                    "is_stale_fallback": False,
+                    "stale_hours": None,
+                    "relay_login_needed": True,
+                }
+                continue
         if pull_data is None:
-            missing_data.append({"source": f"tiktok_{name}", "field": "pull_json", "reason": f"missing pull-{date_str}.json"})
+            missing_data.append({"source": step_key, "field": "pull_json", "reason": f"missing pull-{date_str}.json"})
             accounts_summary[name] = {"available": False, "reason": f"missing pull-{date_str}.json", "video_count": None}
             continue
         videos = [v for v in (pull_data.get("videos") or ()) if isinstance(v, Mapping)]
-        accounts_summary[name] = {"available": True, "pull_path": str(pull_path), "video_count": len(videos)}
+        if is_stale_fallback and fb_meta is not None:
+            accounts_summary[name] = {
+                "available": True,
+                "pull_path": str(pull_path),
+                "video_count": len(videos),
+                "studio_pull_status": "captcha_fallback",
+                "is_stale_fallback": True,
+                "fallback_date": fb_meta["date"],
+                "fallback_format": fb_meta["format"],
+                "stale_hours": fb_meta["stale_hours"],
+                "relay_login_needed": True,
+            }
+        else:
+            accounts_summary[name] = {
+                "available": True,
+                "pull_path": str(pull_path),
+                "video_count": len(videos),
+                "studio_pull_status": "ok",
+            }
         if len(videos) == 0:
-            step_key = f"tiktok_{name}"
             prev_st = statuses.get(step_key) or {}
             if prev_st.get("status") != "failed":
                 statuses[step_key] = {
@@ -456,9 +797,19 @@ def build_daily_digest(
 
         for v in videos:
             vid = str(v.get("video_id") or "")
-            post_dt = _parse_utc(v.get("post_time_utc"))
-            age_h = ((ref_now - post_dt).total_seconds() / 3600.0) if post_dt is not None else None
-            age_days = ((ref_now.astimezone(BKK).date() - post_dt.astimezone(BKK).date()).days) if post_dt is not None else None
+            post_dt, has_exact_ts = _resolve_post_time_utc(v)
+            mat = _compute_maturity(
+                post_dt,
+                has_exact_ts,
+                ref_now,
+                d1_age_days=d1_age,
+                d3_age_days=d3_age,
+                d7_age_days=d7_age,
+                d30_age_days=d30_age,
+            )
+            age_h = mat["age_hours"]
+            age_days = mat["age_days"]
+            age_h_rounded = round(age_h, 2) if age_h is not None else None
             views = int(v["views"]) if isinstance(v.get("views"), (int, float)) else None
             caption = str(v.get("caption") or v.get("caption_80") or "")
             ret = _video_retention_metrics(v)
@@ -468,7 +819,15 @@ def build_daily_digest(
             saves = int(v["saves"]) if isinstance(v.get("saves"), (int, float)) else None
 
             if age_h is not None and 0 <= age_h <= recent_h:
-                new_clips.append({"account": name, "video_id": vid, "views": views, "post_time_utc": v.get("post_time_utc")})
+                new_clips.append({
+                    "account": name,
+                    "video_id": vid,
+                    "views": views,
+                    "post_time_utc": v.get("post_time_utc") or (post_dt.isoformat(timespec="seconds").replace("+00:00", "Z") if post_dt else None),
+                    "age_hours": age_h_rounded,
+                    "d1_mature": mat["d1_mature"],
+                    "maturity_source": mat["maturity_source"],
+                })
                 # [a] 24h anomalies
                 for h_issue in _check_hashtags(caption, max_tags=max_hashtags):
                     anomalies.append({
@@ -501,8 +860,20 @@ def build_daily_digest(
                         "threshold": max_drop_pts,
                     })
 
+            # [a2] D+1 maturity (>= 24h elapsed, or conservative pre-noon calendar guard)
+            if mat["d1_mature"] and age_days == d1_age:
+                d1_due.append({
+                    "account": name,
+                    "video_id": vid,
+                    "age_days": age_days,
+                    "age_hours": age_h_rounded,
+                    "d1_mature": True,
+                    "maturity_source": mat["maturity_source"],
+                    "views": views,
+                })
+
             # [b] D+3
-            if age_days == d3_age:
+            if mat["d3_mature"] and age_days == d3_age:
                 verdict = ("PASS" if views >= d3_pass_views else "FAIL") if views is not None else None
                 follows_1k = (
                     round((new_followers / views) * 1000.0, 2)
@@ -513,6 +884,9 @@ def build_daily_digest(
                     "account": name,
                     "video_id": vid,
                     "age_days": age_days,
+                    "age_hours": age_h_rounded,
+                    "d3_mature": True,
+                    "maturity_source": mat["maturity_source"],
                     "views": views,
                     "verdict": verdict,
                     "verdict_reason": None if verdict is not None else "missing_views",
@@ -525,7 +899,7 @@ def build_daily_digest(
                 })
 
             # [c] D+7 and D+30
-            if age_days in (d7_age, d30_age):
+            if (mat["d7_mature"] and age_days == d7_age) or (mat["d30_mature"] and age_days == d30_age):
                 saves_1k = (
                     round((saves / views) * 1000.0, 2)
                     if (saves is not None and views is not None and views > 0)
@@ -551,6 +925,8 @@ def build_daily_digest(
                     "account": name,
                     "video_id": vid,
                     "age_days": age_days,
+                    "age_hours": age_h_rounded,
+                    "maturity_source": mat["maturity_source"],
                     "views": views,
                     "ratio_30d_over_3d": ratio_30_3,
                     "ratio_reason": (
@@ -563,8 +939,10 @@ def build_daily_digest(
                     "saves_reason": None if saves_1k is not None else "missing_saves_or_zero_views",
                 }
                 if age_days == d7_age:
+                    entry["d7_mature"] = True
                     d7_due.append(entry)
                 else:
+                    entry["d30_mature"] = True
                     d30_due.append(entry)
 
     # YouTube read-only check (streak anomaly if per-video Shorts list is present).
@@ -653,17 +1031,27 @@ def build_daily_digest(
                 "reason": f"{type(exc).__name__}: {exc}",
             })
 
+    studio_pull_status = (
+        "captcha_fallback"
+        if captcha_channels
+        else ("ok" if all(a.get("available") for a in accounts_summary.values()) else "degraded")
+    )
+
     digest: dict[str, Any] = {
         "schema_version": "cgo-daily-digest.v1",
         "date": date_str,
         "generated_at_utc": ref_now.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
         "daily_dir": str(daily_dir),
+        "studio_pull_status": studio_pull_status,
+        "relay_login_needed": bool(captcha_channels),
+        "captcha_channels": captcha_channels,
         "step_statuses": statuses,
         "failed_steps": failed_steps,
         "accounts": accounts_summary,
         "youtube": yt_summary,
         "new_clips": new_clips,
         "anomalies": anomalies,
+        "d1_due": d1_due,
         "d3_due": d3_due,
         "d7_due": d7_due,
         "d30_due": d30_due,
@@ -858,6 +1246,7 @@ def _refresh_daily_intel(
 
     try:
         doc = cgo_intel_store.export_latest_yaml(store_dir, out_path=latest_path, date_str=date_str)
+        need_rewrite = False
         # Inject active video experiment arms into latest.yaml when experiments.jsonl exists (#124 PR 3).
         if (store_dir / "experiments.jsonl").is_file():
             try:
@@ -867,9 +1256,7 @@ def _refresh_daily_intel(
                 arms = exp_rec["active_video_arms"]
                 if arms:
                     doc["active_experiments"] = arms
-                    tmp_yaml = latest_path.with_suffix(latest_path.suffix + ".tmp")
-                    tmp_yaml.write_text(yaml.safe_dump(dict(doc), allow_unicode=True, sort_keys=False), encoding="utf-8")
-                    os.replace(tmp_yaml, latest_path)
+                    need_rewrite = True
                 bad_lines = list(exp_rec.get("bad_lines") or ())
                 if bad_lines:
                     step_statuses["intel_experiments_inject"] = {
@@ -883,6 +1270,26 @@ def _refresh_daily_intel(
                     "exit_code": None,
                     "reason": f"{type(exc).__name__}: {exc}",
                 }
+        captcha_flags = [
+            {
+                "account": k.removeprefix("tiktok_"),
+                "studio_pull_status": "captcha_fallback",
+                "fallback_date": v.get("fallback_date"),
+                "stale_hours": v.get("stale_hours"),
+                "relay_login_needed": True,
+            }
+            for k, v in sorted(step_statuses.items())
+            if k.startswith("tiktok_") and v.get("studio_pull_status") == "captcha_fallback"
+        ]
+        if captcha_flags:
+            doc["studio_pull_status"] = "captcha_fallback"
+            doc["relay_login_needed"] = True
+            doc["captcha_channels"] = captcha_flags
+            need_rewrite = True
+        if need_rewrite:
+            tmp_yaml = latest_path.with_suffix(latest_path.suffix + ".tmp")
+            tmp_yaml.write_text(yaml.safe_dump(dict(doc), allow_unicode=True, sort_keys=False), encoding="utf-8")
+            os.replace(tmp_yaml, latest_path)
         step_statuses["intel_export_latest"] = {
             "status": "ok",
             "exit_code": 0,
@@ -958,16 +1365,44 @@ def run_pull_pipeline(
                 step_statuses[step_key] = {"status": "ok", "exit_code": 0, "reason": None}
             elif rc in (EXIT_CAPTCHA, EXIT_SIGNED_OUT):
                 kind = "captcha" if rc == EXIT_CAPTCHA else "signed_out"
-                step_statuses[step_key] = {"status": "failed", "exit_code": rc, "reason": kind}
+                if rc == EXIT_CAPTCHA:
+                    ref_now = now or datetime.now(timezone.utc)
+                    fb = _find_previous_valid_pull(_resolve_path(root, str(acct["out_dir"])), eff_date, ref_now)
+                    step_statuses[step_key] = {
+                        "status": "failed",
+                        "exit_code": rc,
+                        "reason": kind,
+                        "studio_pull_status": "captcha_fallback",
+                        "relay_login_needed": True,
+                        "fallback_available": fb is not None,
+                        "fallback_path": str(fb["path"]) if fb is not None else None,
+                        "fallback_date": fb["date"] if fb is not None else None,
+                        "fallback_format": fb["format"] if fb is not None else None,
+                        "stale_hours": fb["stale_hours"] if fb is not None else None,
+                    }
+                    fb_note = (
+                        f"Fallback loaded: {fb['path'].name} (stale_hours={fb['stale_hours']})."
+                        if fb is not None
+                        else "No prior valid pull snapshot available for fallback."
+                    )
+                    alert_body = (
+                        f"bl_studio_pull for {name} exited {rc} ({kind}) on {eff_date}.\n"
+                        f"relay_login_needed=true. {fb_note}\n"
+                        "Pipeline did NOT attempt to solve captcha or sign in; "
+                        "remaining daily pull steps continued."
+                    )
+                else:
+                    step_statuses[step_key] = {"status": "failed", "exit_code": rc, "reason": kind}
+                    alert_body = (
+                        f"bl_studio_pull for {name} exited {rc} ({kind}) on {eff_date}.\n"
+                        "Pipeline did NOT attempt to solve captcha or sign in; please resolve manually. "
+                        "Remaining daily pull steps continued."
+                    )
                 _send_alert_once(
                     alerts_path,
                     f"{step_key}:{kind}",
                     f"CGO pull blocked ({kind}): {name} {eff_date}",
-                    (
-                        f"bl_studio_pull for {name} exited {rc} ({kind}) on {eff_date}.\n"
-                        "Pipeline did NOT attempt to solve captcha or sign in; please resolve manually. "
-                        "Remaining daily pull steps continued."
-                    ),
+                    alert_body,
                     role=cgo_role,
                     preferred_sid=cgo_sid,
                     sender_fn=alert_sender,
