@@ -239,3 +239,246 @@ def test_export_to_sqlite_adds_missing_completion_evidence_column() -> None:
     assert n == 1
     row = dst.execute("SELECT id, title, completion_evidence FROM tasks").fetchone()
     assert row == ("t1", "hello", '{"sha":"abc"}')
+
+
+def _make_actions_db(path: Path, now: datetime) -> Path:
+    t1 = (now - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    t_old = (now - timedelta(hours=36)).isoformat().replace("+00:00", "Z")
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE actions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            account TEXT NOT NULL,
+            subject TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            status TEXT NOT NULL,
+            author TEXT NOT NULL DEFAULT '',
+            context TEXT NOT NULL DEFAULT '',
+            text TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        """
+    )
+    conn.executemany(
+        "INSERT INTO actions (account, subject, kind, status, author, context, text, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            ("bl", "cmt-101", "reply", "sent", "viewer01", "สนใจคืนสเปรดครับ โทร 089-999-1111", "ทักแชทได้เลยครับ", t1, t1),
+            ("bl", "cmt-102", "reply", "failed", "viewer02", "ถามเพิ่ม", "fail reply", t1, t1),
+            ("bl", "cmt-old", "reply", "sent", "viewer03", "old comment", "old reply", t_old, t_old),
+        ],
+    )
+    conn.commit()
+    conn.close()
+    return path
+
+
+def test_v2_discover_sources_plugs_and_globs(tmp_path: Path) -> None:
+    plugs = tmp_path / "plugs"
+    plugs.mkdir()
+    hq = tmp_path / "hq"
+    root = tmp_path / "core"
+    dm_new = hq / "Work" / "alpha-dm" / "state" / "alpha_dm.sqlite3"
+    dm_new.parent.mkdir(parents=True)
+    dm_new.write_bytes(b"")
+    care_new = hq / "Work" / "MoonieXCare" / "state" / "care_beta_runtime.db"
+    care_new.parent.mkdir(parents=True)
+    care_new.write_bytes(b"")
+    cmt_new = root / "state" / "alpha-comment-reply" / "ledger.sqlite3"
+    cmt_new.parent.mkdir(parents=True)
+    cmt_new.write_bytes(b"")
+    j_dir = tmp_path / "jsonl"
+    j_dir.mkdir()
+    (j_dir / "yt_main.jsonl").write_text("", encoding="utf-8")
+
+    plug_dm = tmp_path / "gamma_dm.sqlite3"
+    plug_dm.write_bytes(b"")
+    plug_cmt = tmp_path / "gamma_cmt.sqlite3"
+    plug_cmt.write_bytes(b"")
+    (plugs / "gamma.yaml").write_text(
+        f"channel: '@gamma'\nenabled: true\ndm_db: {plug_dm}\ncomment_ledger: {plug_cmt}\n",
+        encoding="utf-8",
+    )
+    (plugs / "disabled.yaml").write_text(
+        f"channel: '@off'\nenabled: false\ndm_db: {plug_dm}\n",
+        encoding="utf-8",
+    )
+
+    msgs, cmts = audit.discover_audit_sources(
+        plugs_dir=plugs,
+        hq_dir=hq,
+        root_dir=root,
+        comment_jsonl_dir=j_dir,
+        base_message_sources=(),
+        base_comment_sources=(),
+    )
+    msg_chs = {m["channel"] for m in msgs}
+    cmt_chs = {c["channel"] for c in cmts}
+    assert msg_chs == {"@alpha", "@beta", "@gamma"}
+    assert cmt_chs == {"@alpha", "@gamma", "@yt_main"}
+
+
+def test_v2_per_channel_1msg_1comment_uncertain_and_qg_batch(tmp_path: Path) -> None:
+    now = datetime(2026, 12, 30, 8, 35, tzinfo=timezone.utc)
+    t1 = (now - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+
+    bl_db = _make_bl_dm_db(tmp_path / "bl_dm.sqlite3", now)
+    mpk_db = _make_bl_dm_db(tmp_path / "mpk_dm.sqlite3", now)
+    bl_cmt_db = _make_actions_db(tmp_path / "bl_cmt.sqlite3", now)
+    ext_jsonl = tmp_path / "ext.jsonl"
+    ext_jsonl.write_text(
+        json.dumps(
+            {
+                "channel": "@mooniex",
+                "comment_id": "j1",
+                "post_title": "Clip #1",
+                "author": "userA",
+                "comment_text": "ขอวิธีสมัครหน่อยครับ",
+                "reply_text": "ส่งข้อมูลให้ทาง Inbox แล้วนะครับ",
+                "ts": t1,
+            },
+            ensure_ascii=False,
+        ) + "\n",
+        encoding="utf-8",
+    )
+
+    # Mock QG-... group creation response matching 1 Q-... per item
+    def fake_group_raiser(cases, pngs, *, date_str, dry_run=False):
+        return {
+            "ok": True,
+            "group_id": "QG-20261230-0835-9999",
+            "card_id": "QG-20261230-0835-9999",
+            "questions": [
+                {"id": f"Q-20261230-0835-00{i:02d}"} for i in range(1, len(cases) + 1)
+            ],
+        }
+
+    cards_dir = tmp_path / "cards"
+    res = audit.run_daily(
+        date_str="2026-12-30",
+        sources=[
+            {"channel": "@black_liquidity", "kind": "bl_dm", "db": bl_db},
+            {"channel": "@mypasakon", "kind": "bl_dm", "db": mpk_db},
+        ],
+        comment_sources=[
+            {"channel": "@black_liquidity", "kind": "actions_db", "db": bl_cmt_db},
+            {"channel": "@mooniex", "kind": "jsonl", "db": ext_jsonl},
+        ],
+        out_dir=tmp_path / "pngs",
+        sampled_path=tmp_path / "sampled.json",
+        weights_path=tmp_path / "weights.json",
+        cards_dir=cards_dir,
+        max_uncertain=2,
+        now=now,
+        card_raiser=fake_group_raiser,
+    )
+    assert res["status"] == "ok"
+    assert res["mode"] == "per_channel"
+    # Expected: BL(1 msg + 1 cmt), MPK(1 msg, 0 cmt clean skip), MOONIEX(0 msg, 1 cmt), + 2 uncertain (needs_human) = 6
+    by_kind = {}
+    for c in res["cases"]:
+        by_kind.setdefault(c["item_kind"], []).append(c["channel"])
+    assert sorted(by_kind["message"]) == ["@black_liquidity", "@mypasakon"]
+    assert sorted(by_kind["comment"]) == ["@black_liquidity", "@mooniex"]
+    assert len(by_kind["uncertain"]) == 2
+
+    # PII redacted in comment ledger + rich confidence/turns fields populated
+    bl_cmt = next(c for c in res["cases"] if c["item_kind"] == "comment" and c["channel"] == "@black_liquidity")
+    assert "089-999-1111" not in bl_cmt["comment_text"] and "[PHONE]" in bl_cmt["comment_text"]
+    assert bl_cmt["confidence_tier"] == "high" and bl_cmt["confidence_score"] == 88
+    assert isinstance(bl_cmt["target_turn_indices"], list)
+
+    # Comment PNG is valid 1080x1350
+    from PIL import Image
+
+    with Image.open(bl_cmt["png_path"]) as im:
+        assert im.size == (1080, 1350)
+
+    # Per-question metadata AND group manifest written cleanly
+    assert (cards_dir / "QG-20261230-0835-9999.json").is_file()
+    q_meta = json.loads((cards_dir / "Q-20261230-0835-0001.json").read_text(encoding="utf-8"))
+    assert q_meta["group_id"] == "QG-20261230-0835-9999"
+    assert q_meta["item_kind"] in ("message", "comment", "uncertain")
+
+    # Dry-run group payload passes ask_run.prepare_question_group (1 media per item, quiet)
+    from tools import ask_run
+
+    dry = audit.raise_audit_group_card(res["cases"], [Path(p) for p in res["pngs"]], date_str="2026-12-30", dry_run=True)
+    args = ask_run._parser().parse_args(
+        ["ask", "--batch", "-", "--quiet", "--session", "coo-t", "--role", "coo", "--host", "contabo"]
+    )
+    payload = ask_run.prepare_question_group(dry["items"], args)
+    assert payload["delivery"] == "quiet"
+    assert len(payload["questions"]) == len(res["cases"])
+    assert all(len(q["media"]) == 1 for q in payload["questions"])
+
+
+def test_v2_2x2_confidence_matrix_and_weekly_breakdown(tmp_path: Path) -> None:
+    cards_dir = tmp_path / "cards"
+    cards_dir.mkdir()
+    reviews = tmp_path / "reviews.jsonl"
+    gold = tmp_path / "gold.jsonl"
+    boost = tmp_path / "boost.jsonl"
+    weights = tmp_path / "weights.json"
+    now = datetime(2026, 12, 30, 10, 0, tzinfo=timezone.utc)
+
+    fixtures = [
+        ("Q-lc-5", "uncertain", 38, "low", "escalated: needs_human"),
+        ("Q-lc-2", "uncertain", 45, "low", "silent_after_bot"),
+        ("Q-hc-1", "comment", 88, "high", "verified_clean"),
+        ("Q-hc-4", "message", 88, "high", "verified_clean"),
+        ("Q-mc-2", "message", 65, "medium", "short_fallback"),
+    ]
+    for cid, kind, score, tier, reason in fixtures:
+        (cards_dir / f"{cid}.json").write_text(
+            json.dumps({
+                "card_id": cid,
+                "item_kind": kind,
+                "confidence_score": score,
+                "confidence_tier": tier,
+                "confidence_reason": reason,
+                "cases": [{"channel": "@black_liquidity", "item_kind": kind, "slot": "slot4_edge", "messages": [{"role": "lunar", "text": "ok"}]}],
+            }),
+            encoding="utf-8",
+        )
+
+    sent: list[tuple[str, str, str]] = []
+    sender = lambda role, subj, body, kind: sent.append((role, kind, subj)) or True  # noqa: E731
+
+    # Low Conf + 5★ -> confidence_boost AND gold_voice_bank
+    r1 = audit.ingest_review(card_id="Q-lc-5", stars=5, comment="actually great", cards_dir=cards_dir, reviews_path=reviews, gold_bank_path=gold, boost_bank_path=boost, weights_path=weights, sender_fn=sender, now=now)
+    assert r1["action"] == "confidence_boost"
+    assert boost.is_file() and gold.is_file()
+
+    # Low Conf + 2★ -> coach_and_calibrate (report to coo only)
+    r2 = audit.ingest_review(card_id="Q-lc-2", stars=2, comment="needs coaching", cards_dir=cards_dir, reviews_path=reviews, gold_bank_path=gold, boost_bank_path=boost, weights_path=weights, sender_fn=sender, now=now)
+    assert r2["action"] == "coach_and_calibrate"
+    assert sent[-1][0] == "coo" and sent[-1][1] == "report"
+
+    # High Conf + 1★ -> overconfident_critical (P0 blocker to coo + cto)
+    sent.clear()
+    r3 = audit.ingest_review(card_id="Q-hc-1", stars=1, comment="wrong claim", cards_dir=cards_dir, reviews_path=reviews, gold_bank_path=gold, boost_bank_path=boost, weights_path=weights, sender_fn=sender, now=now)
+    assert r3["action"] == "overconfident_critical"
+    assert {(x[0], x[1]) for x in sent} == {("coo", "blocker"), ("cto", "blocker")}
+    assert all("[OVERCONFIDENT CRITICAL]" in x[2] for x in sent)
+
+    # High Conf + 4★ (no comment) -> healthy_baseline, zero alerts
+    sent.clear()
+    r4 = audit.ingest_review(card_id="Q-hc-4", stars=4, comment="", cards_dir=cards_dir, reviews_path=reviews, gold_bank_path=gold, boost_bank_path=boost, weights_path=weights, sender_fn=sender, now=now)
+    assert r4["action"] == "healthy_baseline"
+    assert sent == []
+
+    # Medium Conf + 2★ -> blocker_wake_coo_cto
+    sent.clear()
+    r5 = audit.ingest_review(card_id="Q-mc-2", stars=2, comment="missed context", cards_dir=cards_dir, reviews_path=reviews, gold_bank_path=gold, boost_bank_path=boost, weights_path=weights, sender_fn=sender, now=now)
+    assert r5["action"] == "blocker_wake_coo_cto"
+    assert {(x[0], x[1]) for x in sent} == {("coo", "blocker"), ("cto", "blocker")}
+
+    ws = audit.weekly_summary(reviews_path=reviews, now=now)
+    assert ws["by_item_kind"]["comment"]["count"] == 1
+    assert ws["by_item_kind"]["message"]["count"] == 2
+    assert ws["by_item_kind"]["uncertain"]["count"] == 2
+    assert ws["matrix_counts"]["overconfident_critical"] == 1
+    assert ws["matrix_counts"]["confidence_boost"] == 1

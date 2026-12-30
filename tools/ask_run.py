@@ -176,9 +176,12 @@ COMMENT_IMAGES_MAX = 5
 CARD_ATTACHMENTS_DIR = ROOT / "state" / "card-attachments"
 _COMMENT_EXT = {"jpeg": "jpg", "png": "png", "webp": "webp", "gif": "gif"}
 _MIME_TO_EXT = {"image/jpeg": "jpg", "image/jpg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif"}
-GROUP_MAX = 6                              # questions in one group (§10)
+GROUP_MAX = 20                             # questions in one group (#162 v2 CEO 2026-12-30 19:53 TH)
 GROUP_TERMINAL_STATES = ("done",)          # a group is done when none of its questions is pending
-GROUP_ITEM_KEYS = ("question", "why", "options", "recommended", "free_text", "what", "does", "impact")
+GROUP_ITEM_KEYS = (
+    "question", "why", "options", "recommended", "free_text",
+    "what", "does", "impact", "template", "fields", "media", "delivery",
+)
 BATCH_FILE_MAX = 64 * 1024
 
 DEFAULT_RISK = "amber"          # DESIGN §6 signature: risk="amber"
@@ -2682,17 +2685,18 @@ def _item_refusal(index: int, err: Refused) -> Refused:
     return Refused(f"{code}: questions[{index}]: {rest}")
 
 
-def prepare_question_group(items: Any, args: argparse.Namespace, env: dict | None = None) -> dict:
-    """The POST /api/run/question-groups body (QUESTIONS.md §10): every item
-    through prepare_question(), the same checks as a lone `ask`, then one body
-    that carries the requester and expiry once. An item may not set its own
-    requester, host or expiry: the group has one asker and one deadline."""
+def _prepare_group_media_split(
+    items: Any, args: argparse.Namespace, env: dict | None = None
+) -> tuple[dict, dict[int, list[str]]]:
+    """Internal helper returning `(group_payload, local_media_paths_by_item_index)`."""
     if isinstance(items, dict) and set(items) == {"questions"}:
         items = items["questions"]
     if not isinstance(items, list) or not 1 <= len(items) <= GROUP_MAX:
         raise Refused(f"invalid_questions: a group is a list of 1 to {GROUP_MAX} questions"
                       + (f" (got {len(items)})" if isinstance(items, list) else ""))
-    bodies = []
+    bodies: list[dict] = []
+    media_paths_by_idx: dict[int, list[str]] = {}
+    uploaded_media_by_idx: dict[int, list[dict]] = {}
     for i, item in enumerate(items):
         if not isinstance(item, dict):
             raise Refused(f"invalid_questions: questions[{i}] is not an object")
@@ -2706,20 +2710,110 @@ def prepare_question_group(items: Any, args: argparse.Namespace, env: dict | Non
         for key in BRIEF_LIMITS:
             if key not in item:
                 shared[key] = getattr(args, key, None)
+        item_for_ns = dict(item)
+        raw_media = item_for_ns.get("media")
+        if raw_media not in (None, [], ""):
+            if not isinstance(raw_media, list) or len(raw_media) != 1 or not isinstance(raw_media[0], dict):
+                raise _item_refusal(
+                    i,
+                    Refused("invalid_media: a group item carries at most 1 media object ({path, caption} or {id, caption})"),
+                )
+            m0 = raw_media[0]
+            if "id" in m0 and "path" not in m0:
+                if not isinstance(m0.get("id"), str) or not _MEDIA_ID_RE.match(m0["id"]):
+                    raise _item_refusal(i, Refused("invalid_media: media[0].id is not a valid uploaded media id"))
+                up_entry: dict[str, Any] = {"id": m0["id"]}
+                if isinstance(m0.get("caption"), str) and m0["caption"].strip():
+                    up_entry["caption"] = m0["caption"].strip()
+                if isinstance(m0.get("poster_id"), str) and _MEDIA_ID_RE.match(m0["poster_id"]):
+                    up_entry["poster_id"] = m0["poster_id"]
+                uploaded_media_by_idx[i] = [up_entry]
+                item_for_ns.pop("media", None)
+            else:
+                media_paths_by_idx[i] = [str(m0.get("path") or "")]
         try:
-            body = prepare_question(_mcp_question_namespace({**item, **shared}), env)
+            body = prepare_question(_mcp_question_namespace({**item_for_ns, **shared}), env)
         except Refused as e:
             raise _item_refusal(i, e) from None
+        if i in uploaded_media_by_idx:
+            body["media"] = uploaded_media_by_idx[i]
         bodies.append(body)
-    payload = {
-        "questions": [{k: b[k] for k in ("question", "why", "options", "free_text", *BRIEF_LIMITS) if k in b} for b in bodies],
+    q_keys = ("question", "why", "options", "free_text", *BRIEF_LIMITS, "template", "fields", "media", "delivery")
+    payload: dict[str, Any] = {
+        "questions": [{k: b[k] for k in q_keys if k in b} for b in bodies],
         "expires_in_s": bodies[0]["expires_in_s"],
         "requester": bodies[0]["requester"],
     }
+    group_delivery = resolve_delivery(args)
+    if group_delivery is not None:
+        payload["delivery"] = group_delivery
     hits = find_secret_shapes(payload)
     if hits:  # each item was checked; this is the body as sent
         raise Refused("secret_shaped_value; nothing was sent: " + "; ".join(hits))
+    return payload, media_paths_by_idx
+
+
+def prepare_question_group(items: Any, args: argparse.Namespace, env: dict | None = None) -> dict:
+    """The POST /api/run/question-groups body (QUESTIONS.md §10, upgraded for #162 v2): every item
+    through prepare_question(), allowing optional template/fields/delivery and 1 media object per item.
+    An item may not set its own requester, host or expiry: the group has one asker and one deadline."""
+    payload, _media_paths = _prepare_group_media_split(items, args, env)
     return payload
+
+
+def send_question_group(
+    payload: dict,
+    media_paths_by_idx: dict[int, list[str]],
+    *,
+    dry_run: bool,
+) -> tuple[dict, dict | None, list[str]]:
+    """Stage & upload per-item group media (1 file per item), then POST /api/run/question-groups."""
+    if not media_paths_by_idx:
+        if dry_run:
+            return payload, None, []
+        return payload, submit_question_group(payload), []
+    session = str((payload.get("requester") or {}).get("session") or "")
+    questions = [dict(q) for q in payload["questions"]]
+    lines: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="ask-run-group-media-") as tmp:
+        staged_by_idx: dict[int, Staged] = {}
+        for idx in sorted(media_paths_by_idx):
+            sub_dir = Path(tmp) / f"q{idx}"
+            sub_dir.mkdir(parents=True, exist_ok=True)
+            s = stage_media(media_paths_by_idx[idx], sub_dir)[0]
+            staged_by_idx[idx] = s
+            lines.append(f"questions[{idx}].{_staged_line(s)}")
+            existing = (questions[idx].get("media") or [{}])[0]
+            entry: dict[str, Any] = {"id": PENDING_MEDIA_ID}
+            if existing.get("caption"):
+                entry["caption"] = existing["caption"]
+            if s.poster:
+                entry["poster_id"] = PENDING_MEDIA_ID
+            questions[idx]["media"] = [entry]
+        body = {**payload, "questions": questions}
+        if dry_run:
+            return body, None, lines
+        for idx in sorted(staged_by_idx):
+            s = staged_by_idx[idx]
+            entry = questions[idx]["media"][0]
+            entry["id"] = upload_staged(s.path, s.size, s.sha256, s.name, session)
+            if s.poster:
+                entry["poster_id"] = upload_staged(
+                    s.poster,
+                    s.poster_size,
+                    s.poster_sha256,
+                    f"{s.name}.poster.jpg"[:MEDIA_NAME_MAX],
+                    session,
+                )
+        return body, submit_question_group(body), lines
+
+
+def prepare_and_upload_question_group(
+    items: Any, args: argparse.Namespace, env: dict | None = None, *, dry_run: bool = False
+) -> tuple[dict, dict | None, list[str]]:
+    """Validate a group batch, stage/upload any per-item media, and POST once unless dry_run."""
+    payload, media_paths = _prepare_group_media_split(items, args, env)
+    return send_question_group(payload, media_paths, dry_run=dry_run)
 
 
 def submit_question_group(payload: dict) -> dict:
@@ -2903,7 +2997,8 @@ def _mcp_question_namespace(a: dict) -> argparse.Namespace:
         job=None if a.get("job") == "" else a.get("job"),
         dry_run=bool(a.get("dry_run")), json=False,
         media=paths or None, caption=captions if any(captions) else None, pick=pick,
-        template=a.get("template") or None, fields=a.get("fields"))
+        template=a.get("template") or None, fields=a.get("fields"),
+        delivery=a.get("delivery") or None, quiet=bool(a.get("quiet")))
 
 
 def _mcp_ask_ceo_group(arguments: dict, env: dict | None) -> dict:
@@ -3065,14 +3160,19 @@ def cmd_create(args: argparse.Namespace, script_args: list[str]) -> int:
 
 
 def cmd_ask_batch(args: argparse.Namespace) -> int:
-    payload = prepare_question_group(load_batch_file(args.batch), args)
+    payload, resp, lines = prepare_and_upload_question_group(
+        load_batch_file(args.batch), args, dry_run=args.dry_run
+    )
     base = question_base_url()
+    for line in lines:
+        _say(line)
     if args.dry_run:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
         sys.stdout.flush()
         _say(f"dry run: nothing sent (would POST {base}{GROUPS_PATH})")
         return EXIT_OK
-    resp = submit_question_group(payload)
+    if resp is None:
+        raise HubError("question group submission returned no result")
     group_id = resp["group_id"]
     _auto_bind_agy_session(payload, group_id)
     if args.json:
