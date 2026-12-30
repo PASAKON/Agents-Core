@@ -1,0 +1,59 @@
+{
+  "type": "flex",
+  "template": "pending_verification",
+  "altText": "[DEMO] บัญชี ****1234: กำลังรอตรวจสอบสิทธิ์ IB (30 ธ.ค. 2569 16:40:00 น. (TH))",
+  "transport": "replyToken_only",
+  "push_allowed": false,
+  "meta": {
+    "env": "DEMO",
+    "masked_account": "****1234",
+    "timestamp_th": "30 ธ.ค. 2569 16:40:00 น. (TH)",
+    "command_buttons_enabled": false
+  },
+  "contents": {
+    "type": "bubble",
+    "header": {
+      "type": "box",
+      "layout": "horizontal",
+      "contents": [
+        { "type": "text", "text": "รอตรวจสอบสิทธิ์บัญชี", "weight": "bold", "size": "md", "flex": 1 },
+        {
+          "type": "box",
+          "layout": "vertical",
+          "backgroundColor": "#1D4ED8",
+          "cornerRadius": "4px",
+          "paddingStart": "8px",
+          "paddingEnd": "8px",
+          "paddingTop": "2px",
+          "paddingBottom": "2px",
+          "flex": 0,
+          "contents": [{ "type": "text", "text": "DEMO", "color": "#FFFFFF", "size": "xxs", "weight": "bold", "align": "center" }]
+        }
+      ]
+    },
+    "body": {
+      "type": "box",
+      "layout": "vertical",
+      "spacing": "sm",
+      "contents": [
+        { "type": "box", "layout": "baseline", "spacing": "sm", "contents": [{ "type": "text", "text": "บัญชี", "color": "#6B7280", "size": "xs", "flex": 4 }, { "type": "text", "text": "****1234", "color": "#111827", "size": "xs", "weight": "bold", "flex": 6, "wrap": true, "align": "end" }] },
+        { "type": "box", "layout": "baseline", "spacing": "sm", "contents": [{ "type": "text", "text": "เซิร์ฟเวอร์", "color": "#6B7280", "size": "xs", "flex": 4 }, { "type": "text", "text": "XMGlobal-MT5-Demo2", "color": "#111827", "size": "xs", "weight": "bold", "flex": 6, "wrap": true, "align": "end" }] },
+        { "type": "box", "layout": "baseline", "spacing": "sm", "contents": [{ "type": "text", "text": "สถานะ IB", "color": "#6B7280", "size": "xs", "flex": 4 }, { "type": "text", "text": "กำลังรอตรวจสอบสิทธิ์ IB", "color": "#111827", "size": "xs", "weight": "bold", "flex": 6, "wrap": true, "align": "end" }] },
+        { "type": "box", "layout": "baseline", "spacing": "sm", "contents": [{ "type": "text", "text": "หมายเหตุ", "color": "#6B7280", "size": "xs", "flex": 4 }, { "type": "text", "text": "ยังไม่มีข้อมูล", "color": "#111827", "size": "xs", "weight": "bold", "flex": 6, "wrap": true, "align": "end" }] },
+        { "type": "box", "layout": "baseline", "spacing": "sm", "contents": [{ "type": "text", "text": "อัปเดตล่าสุด", "color": "#6B7280", "size": "xs", "flex": 4 }, { "type": "text", "text": "30 ธ.ค. 2569 16:40:00 น. (TH)", "color": "#111827", "size": "xs", "weight": "bold", "flex": 6, "wrap": true, "align": "end" }] }
+      ]
+    },
+    "footer": {
+      "type": "box",
+      "layout": "vertical",
+      "spacing": "xs",
+      "contents": [
+        {
+          "type": "button",
+          "style": "secondary",
+          "action": { "type": "postback", "label": "เช็กสถานะอีกครั้ง", "data": "ns=mxea.v1&action=check_verification&account_ref=acc_fixture_01" }
+        }
+      ]
+    }
+  }
+}

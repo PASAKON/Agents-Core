@@ -1,0 +1,54 @@
+{
+  "type": "flex",
+  "template": "action_confirmation",
+  "altText": "[DEMO] ยืนยันคำสั่ง พักเปิดไม้ใหม่ บัญชี ****1234 (หมดอายุ 30 ธ.ค. 2569 16:41:00 น. (TH))",
+  "transport": "replyToken_only",
+  "push_allowed": false,
+  "meta": {
+    "env": "DEMO",
+    "masked_account": "****1234",
+    "timestamp_th": "30 ธ.ค. 2569 16:40:00 น. (TH)",
+    "command_buttons_enabled": true
+  },
+  "contents": {
+    "type": "bubble",
+    "header": {
+      "type": "box",
+      "layout": "horizontal",
+      "contents": [
+        { "type": "text", "text": "ยืนยันคำสั่ง EA", "weight": "bold", "size": "md", "flex": 1 },
+        {
+          "type": "box",
+          "layout": "vertical",
+          "backgroundColor": "#1D4ED8",
+          "cornerRadius": "4px",
+          "paddingStart": "8px",
+          "paddingEnd": "8px",
+          "paddingTop": "2px",
+          "paddingBottom": "2px",
+          "flex": 0,
+          "contents": [{ "type": "text", "text": "DEMO", "color": "#FFFFFF", "size": "xxs", "weight": "bold", "align": "center" }]
+        }
+      ]
+    },
+    "body": {
+      "type": "box",
+      "layout": "vertical",
+      "spacing": "sm",
+      "contents": [
+        { "type": "box", "layout": "baseline", "spacing": "sm", "contents": [{ "type": "text", "text": "คำสั่ง", "color": "#6B7280", "size": "xs", "flex": 4 }, { "type": "text", "text": "พักเปิดไม้ใหม่", "color": "#111827", "size": "xs", "weight": "bold", "flex": 6, "wrap": true, "align": "end" }] },
+        { "type": "box", "layout": "baseline", "spacing": "sm", "contents": [{ "type": "text", "text": "บัญชี", "color": "#6B7280", "size": "xs", "flex": 4 }, { "type": "text", "text": "****1234", "color": "#111827", "size": "xs", "weight": "bold", "flex": 6, "wrap": true, "align": "end" }] },
+        { "type": "box", "layout": "baseline", "spacing": "sm", "contents": [{ "type": "text", "text": "หมดอายุ (60 วินาที)", "color": "#6B7280", "size": "xs", "flex": 4 }, { "type": "text", "text": "30 ธ.ค. 2569 16:41:00 น. (TH)", "color": "#111827", "size": "xs", "weight": "bold", "flex": 6, "wrap": true, "align": "end" }] }
+      ]
+    },
+    "footer": {
+      "type": "box",
+      "layout": "horizontal",
+      "spacing": "sm",
+      "contents": [
+        { "type": "button", "style": "primary", "action": { "type": "postback", "label": "ยืนยันคำสั่ง", "data": "ns=mxea.v1&action=confirm_command&command_id=cmd_000001_demo&nonce=placeholder_opaque_nonce_01" } },
+        { "type": "button", "style": "secondary", "action": { "type": "postback", "label": "ยกเลิก", "data": "ns=mxea.v1&action=cancel_command&command_id=cmd_000001_demo&nonce=placeholder_opaque_nonce_01" } }
+      ]
+    }
+  }
+}

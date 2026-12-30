@@ -1,0 +1,54 @@
+{
+  "type": "flex",
+  "template": "offline_stale",
+  "altText": "[DEMO] EA ออฟไลน์/ข้อมูลเก่า บัญชี ****1234 (Heartbeat ล่าสุด 30 ธ.ค. 2569 16:36:00 น. (TH)) ปิดปุ่มคำสั่งชั่วคราว",
+  "transport": "replyToken_only",
+  "push_allowed": false,
+  "meta": {
+    "env": "DEMO",
+    "masked_account": "****1234",
+    "timestamp_th": "30 ธ.ค. 2569 16:40:00 น. (TH)",
+    "command_buttons_enabled": false
+  },
+  "contents": {
+    "type": "bubble",
+    "header": {
+      "type": "box",
+      "layout": "horizontal",
+      "contents": [
+        { "type": "text", "text": "EA ออฟไลน์ / ข้อมูลเก่า", "weight": "bold", "size": "md", "color": "#B91C1C", "flex": 1 },
+        {
+          "type": "box",
+          "layout": "vertical",
+          "backgroundColor": "#1D4ED8",
+          "cornerRadius": "4px",
+          "paddingStart": "8px",
+          "paddingEnd": "8px",
+          "paddingTop": "2px",
+          "paddingBottom": "2px",
+          "flex": 0,
+          "contents": [{ "type": "text", "text": "DEMO", "color": "#FFFFFF", "size": "xxs", "weight": "bold", "align": "center" }]
+        }
+      ]
+    },
+    "body": {
+      "type": "box",
+      "layout": "vertical",
+      "spacing": "sm",
+      "contents": [
+        { "type": "box", "layout": "baseline", "spacing": "sm", "contents": [{ "type": "text", "text": "บัญชี", "color": "#6B7280", "size": "xs", "flex": 4 }, { "type": "text", "text": "****1234", "color": "#111827", "size": "xs", "weight": "bold", "flex": 6, "wrap": true, "align": "end" }] },
+        { "type": "box", "layout": "baseline", "spacing": "sm", "contents": [{ "type": "text", "text": "สถานะ EA", "color": "#6B7280", "size": "xs", "flex": 4 }, { "type": "text", "text": "ออฟไลน์ / เกิน 180 วินาที", "color": "#111827", "size": "xs", "weight": "bold", "flex": 6, "wrap": true, "align": "end" }] },
+        { "type": "text", "text": "ปิดปุ่มคำสั่งชั่วคราว: ไม่ได้รับสัญญาณ Heartbeat เกิน 180 วินาที", "color": "#991B1B", "size": "xs", "wrap": true, "margin": "sm" }
+      ]
+    },
+    "footer": {
+      "type": "box",
+      "layout": "vertical",
+      "spacing": "xs",
+      "contents": [
+        { "type": "button", "style": "secondary", "action": { "type": "postback", "label": "รีเฟรชสถานะ", "data": "ns=mxea.v1&action=status&account_ref=acc_fixture_01" } },
+        { "type": "button", "style": "link", "action": { "type": "message", "label": "ติดต่อแอดมิน", "text": "#ติดต่อแอดมิน" } }
+      ]
+    }
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "name": "mxea-tab2-ea",
+  "chatBarText": "เมนู EA",
+  "selected": true,
+  "size": { "width": 2500, "height": 1686 },
+  "scope": "per_user_only",
+  "overridesChannelDefault": false,
+  "tab": "ea",
+  "areas": [
+    { "bounds": { "x": 0, "y": 0, "width": 1250, "height": 240 }, "action": { "type": "postback", "label": "บริการ", "data": "ns=mxea.v1&action=switch_tab&tab=services" } },
+    { "bounds": { "x": 1250, "y": 0, "width": 1250, "height": 240 }, "action": { "type": "postback", "label": "EA", "data": "ns=mxea.v1&action=switch_tab&tab=ea" } },
+    { "bounds": { "x": 0, "y": 240, "width": 833, "height": 723 }, "action": { "type": "uri", "label": "ภาพรวม", "uri": "https://liff.example.invalid/mxea#overview" } },
+    { "bounds": { "x": 833, "y": 240, "width": 834, "height": 723 }, "action": { "type": "uri", "label": "บัญชีของฉัน", "uri": "https://liff.example.invalid/mxea#accounts" } },
+    { "bounds": { "x": 1667, "y": 240, "width": 833, "height": 723 }, "action": { "type": "postback", "label": "สถานะ EA", "data": "ns=mxea.v1&action=status" } },
+    { "bounds": { "x": 0, "y": 963, "width": 833, "height": 723 }, "action": { "type": "postback", "label": "พักเปิดไม้ใหม่/ทำงานต่อ", "data": "ns=mxea.v1&action=pause_new_entries" } },
+    { "bounds": { "x": 833, "y": 963, "width": 834, "height": 723 }, "action": { "type": "postback", "label": "ความเสี่ยง", "data": "ns=mxea.v1&action=risk_summary" } },
+    { "bounds": { "x": 1667, "y": 963, "width": 833, "height": 723 }, "action": { "type": "message", "label": "ติดต่อแอดมิน", "text": "#ติดต่อแอดมิน" } }
+  ]
+}

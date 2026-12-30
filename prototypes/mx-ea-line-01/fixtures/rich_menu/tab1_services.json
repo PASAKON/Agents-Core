@@ -1,0 +1,17 @@
+{
+  "name": "mxea-tab1-services",
+  "chatBarText": "เมนูบริการ",
+  "selected": true,
+  "size": { "width": 2500, "height": 1686 },
+  "scope": "per_user_only",
+  "overridesChannelDefault": false,
+  "tab": "services",
+  "areas": [
+    { "bounds": { "x": 0, "y": 0, "width": 1250, "height": 240 }, "action": { "type": "postback", "label": "บริการ", "data": "ns=mxea.v1&action=switch_tab&tab=services" } },
+    { "bounds": { "x": 1250, "y": 0, "width": 1250, "height": 240 }, "action": { "type": "postback", "label": "EA", "data": "ns=mxea.v1&action=switch_tab&tab=ea" } },
+    { "bounds": { "x": 0, "y": 240, "width": 1250, "height": 723 }, "action": { "type": "message", "label": "รีเบตของฉัน", "text": "รีเบตของฉัน" } },
+    { "bounds": { "x": 1250, "y": 240, "width": 1250, "height": 723 }, "action": { "type": "message", "label": "คู่มือใช้งาน", "text": "คู่มือใช้งาน" } },
+    { "bounds": { "x": 0, "y": 963, "width": 1250, "height": 723 }, "action": { "type": "message", "label": "โปรโมชั่น/ข่าวสาร", "text": "ข่าวสารล่าสุด" } },
+    { "bounds": { "x": 1250, "y": 963, "width": 1250, "height": 723 }, "action": { "type": "message", "label": "ติดต่อแอดมิน", "text": "#ติดต่อแอดมิน" } }
+  ]
+}

@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mooniex.local/contracts/mx-ea-line-01/mxea_v1_postback.schema.json",
+  "title": "MX-EA-LINE-01 Signed Postback Contract (mxea.v1)",
+  "description": "Strict query-encoded or JSON postback payload allowed into the EA Router.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["ns", "action"],
+  "properties": {
+    "ns": {
+      "const": "mxea.v1",
+      "description": "Exact namespace required for EA routing."
+    },
+    "action": {
+      "enum": [
+        "start_pairing",
+        "check_verification",
+        "status",
+        "pause_new_entries",
+        "resume_ea",
+        "confirm_command",
+        "cancel_command",
+        "switch_account",
+        "unlink_account",
+        "risk_summary",
+        "switch_tab"
+      ]
+    },
+    "nonce": {
+      "type": "string",
+      "minLength": 16,
+      "maxLength": 128,
+      "description": "Opaque single-use token required for mutating/confirm actions."
+    },
+    "command_id": {
+      "type": "string",
+      "minLength": 8,
+      "maxLength": 64
+    },
+    "account_ref": {
+      "type": "string",
+      "minLength": 4,
+      "maxLength": 64,
+      "description": "Opaque server-issued account reference (never raw MT5 password)."
+    },
+    "env": {
+      "enum": ["DEMO", "LIVE"]
+    },
+    "tab": {
+      "enum": ["services", "ea"]
+    },
+    "code": {
+      "type": "string",
+      "minLength": 8,
+      "maxLength": 64,
+      "description": "Single-use 5-minute pairing code."
+    }
+  }
+}
