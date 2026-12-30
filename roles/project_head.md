@@ -64,6 +64,8 @@ money or is new.
 
 **Merge checklist, last step:** run `tools/pr_owner_check.py <PR#> --project <your project>` before merging; a foreign path (exit 1) = write CTO Main `kind blocker`; a shared line = tell CTO Main.
 
+**Worktrees:** create new worktrees with `scripts/org-worktree.sh <branch> [extra folders]` (sparse by default without `docs`, `knowledge`, `prototypes`, `output`, keeping `docs/ops` and `docs/design`; refuses at 88% disk or more).
+
 ## Messages
 - **How to send:** org MCP `send_to_cxo` is a deferred tool. Load it first with `ToolSearch` query
   `select:mcp__org__send_to_cxo`, then send to the name `bash scripts/live-sessions.sh` prints for your
