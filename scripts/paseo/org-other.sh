@@ -381,16 +381,24 @@ if [ -n "$HOST_KEY" ] && [ -n "$ROLE" ] && [ -n "${CXO_SESSION_ID:-}" ]; then
   (cd "$ROOT" && bash scripts/hub/org-python.sh -m tools.register_cxo --role "$ROLE" \
       --session "$CXO_SESSION_ID" --host "$HOST_KEY" --keep-spawned 2>/dev/null || true) >/dev/null 2>&1 </dev/null &
 fi
+# Apply the same host-controlled room limits as org-claude.sh. Otherwise these
+# providers and their children share the daemon's cgroup and can throttle it.
+# shellcheck source=scripts/lib/ph-prepare.sh
+. "$ROOT/scripts/lib/ph-prepare.sh"
+room_limit "$ROLE-$CXO_SESSION_ID"
+# shellcheck source=scripts/lib/job-scope.sh
+. "$ROOT/scripts/lib/job-scope.sh"
+job_scope_setup "$ROLE" "$CXO_SESSION_ID" >&2
 if [ "$cli_base" = codex ]; then
   export ORG_CODEX_GUARD_BRIDGE="$PY_ROOT/scripts/hook-codex-guard-bridge.py"
   for a in "$@"; do
     if [ "$a" = app-server ] || [ "$a" = acp ]; then
-      exec bash "$ROOT/scripts/hub/with-org-db-env.sh" "$ORG_PY" "$PY_ROOT/scripts/paseo/codex-default-mode.py" "$cli" "$@"
+      exec ${ROOM[@]+"${ROOM[@]}"} bash "$ROOT/scripts/hub/with-org-db-env.sh" "$ORG_PY" "$PY_ROOT/scripts/paseo/codex-default-mode.py" "$cli" "$@"
     fi
   done
-  exec bash "$ROOT/scripts/hub/with-org-db-env.sh" "$cli" "$@"
+  exec ${ROOM[@]+"${ROOM[@]}"} bash "$ROOT/scripts/hub/with-org-db-env.sh" "$cli" "$@"
 fi
 # agy acp has no mode flag: the filter keeps the session in mode default.
 PY_GUARDS="$PY_ROOT/scripts/paseo/agy-hooks"
-exec bash "$ROOT/scripts/hub/with-org-db-env.sh" "$ORG_PY" "$PY_ROOT/scripts/paseo/acp-default-mode.py" \
+exec ${ROOM[@]+"${ROOM[@]}"} bash "$ROOT/scripts/hub/with-org-db-env.sh" "$ORG_PY" "$PY_ROOT/scripts/paseo/acp-default-mode.py" \
   "$cli" "$@" --add-dir "$PY_GUARDS"
