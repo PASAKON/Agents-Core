@@ -1,0 +1,48 @@
+# Cross-family critic routing policy (CEO Q-20261231-1216-4c21, T009 final plan §1.2 item 4).
+# Text/config only: governs when and how `roles/objector.md` is invoked.
+# Uses only the two independent model families inside the AGY pool (`agy-claude` and
+# `agy-gemini`); never spends Claude Pro (`claude:`) or Codex (`codex:`) on routine critics.
+schema_version: "critic-routing.v1"
+order_ref: "Q-20261231-1216-4c21"
+source: "T009-final-plan §1.2 item 4 (2026-12-31)"
+enabled: true
+
+caps:
+  max_reviews_per_month: 20
+  max_brief_tokens: 2500
+
+forbidden_routine_buckets:
+  - claude
+  - codex
+
+# Cross-family pairing inside config/plans.yaml AGY buckets.
+routes:
+  gemini:
+    author_family: gemini
+    critic_bucket: agy-claude
+    critic_candidates:
+      - "agy:claude-sonnet-5-5-high"
+      - "agy:claude-opus-5-5-high"
+  claude:
+    author_family: claude
+    critic_bucket: agy-gemini
+    critic_candidates:
+      - "agy:gemini-4-carbon-high"
+
+# Closed allow-list from T009 §1.2 item 4 ("use only for hard-to-reverse decisions").
+allowed_triggers:
+  - id: new_template_or_module
+    label: "New template or module"
+  - id: origin_ceo_series
+    label: "origin: ceo series"
+  - id: spend_card_over_2usd
+    label: "Spend Run card over $2.00"
+  - id: cgo_formula_promote_or_rollback
+    label: "CGO formula promote or rollback"
+  - id: shared_security_or_schema_pr
+    label: "PR touching shared files, security, or database schema"
+  - id: lunar_low_rating_1_2
+    label: "LuNar audit case rated 1-2/5 stars"
+
+# Non-blocking rule: never fall back to Claude Pro / Codex and never block daily clips or merges.
+on_cap_or_bucket_exhausted: "skip_and_note_owner"

@@ -35,3 +35,18 @@ Each case record validated by `tools/objector_eval.py`:
 - Read-only review only (zero writes to repo/prod, zero paid API calls beyond the single pass, zero external sends).
 - Never read private chat memory or secrets; work from the sanitized review brief plus read-only repository facts and official primary sources.
 - Never self-review on the author's model family.
+
+## Critic Routing & Caps (`config/critic-routing.yaml`, T009 §1.2 item 4, `Q-20261231-1216-4c21`)
+- **Cross-family pairing inside the AGY pool only:**
+  - Author on `gemini` -> critic on `agy-claude` (`agy:claude-sonnet-5-5-high`, fallback `agy:claude-opus-5-5-high`).
+  - Author on `claude` -> critic on `agy-gemini` (`agy:gemini-4-carbon-high`).
+- **Do not touch Claude Pro (`claude:`) or Codex (`codex:`) for routine critics.**
+- **Caps:** at most `20` critic reviews per month; sanitized review brief `<= 2,500` tokens.
+- **Allowed trigger cases only (closed list from T009 §1.2 item 4):**
+  1. New template or module (`new_template_or_module`).
+  2. `origin: ceo` series (`origin_ceo_series`).
+  3. Spend Run card over `$2.00` (`spend_card_over_2usd`).
+  4. CGO formula promote or rollback (`cgo_formula_promote_or_rollback`).
+  5. PR touching shared files, security, or database schema (`shared_security_or_schema_pr`).
+  6. LuNar audit case rated `1-2/5` stars (`lunar_low_rating_1_2`).
+- If the monthly cap is reached or the target AGY bucket is exhausted, skip the critic and note it for the lane owner; never block daily clips or normal merges.
