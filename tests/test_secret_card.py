@@ -114,3 +114,27 @@ def test_spawn_failure(fake, monkeypatch, capsys):
     monkeypatch.setattr(tool.subprocess, "run", unavailable)
     assert invoke(monkeypatch, {"TEST_PASSWORD": "fakepass"}) == 1
     assert capsys.readouterr().out == "STEP store fail TEST_PASSWORD\n"
+
+
+def test_allowed_path_discord_voice_forwarded(fake, monkeypatch):
+    assert invoke(monkeypatch, {"ONE_PASSWORD": "fakeone", "TWO_PASSWORD": "faketwo"},
+                  ["--path", "/discord-voice"]) == 0
+    for argv, value in calls(fake):
+        assert argv[5:] == ["--path", "/discord-voice"]
+        assert value.strip() not in argv
+
+
+@pytest.mark.parametrize("bad_path", [
+    "/other",
+    "/org-join",
+    "/spend-guard",
+    "/discord-voice/",
+    "discord-voice",
+    "/../discord-voice",
+    "",
+])
+def test_disallowed_path_refused(fake, monkeypatch, bad_path):
+    with pytest.raises(SystemExit) as error:
+        invoke(monkeypatch, {"TEST_PASSWORD": "fakepass"}, ["--path", bad_path])
+    assert error.value.code == 2
+    assert not fake.exists()
