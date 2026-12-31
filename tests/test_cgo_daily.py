@@ -775,3 +775,29 @@ def test_captcha_exit3_non_blocking_fallback_json_and_csv_plus_live_feeds(tmp_pa
     assert all("relay_login_needed=true" in body for _, body in alerts)
 
 
+
+
+def test_pull_keeps_error_tail_and_exports_every_channel(tmp_path: Path, monkeypatch: Any) -> None:
+    """1 Jan 2027: the cause sits at the END of stderr after progress lines, and MPK leads were never scanned."""
+    seen: list[Any] = []
+
+    def fake_rebate_leads(*, out_path: Path, channel: str | None = None, **_: Any) -> tuple[dict[str, Any], Path]:
+        seen.append(channel)
+        payload: dict[str, Any] = {"sources": {}, "data_quality_flags": []}
+        _write_json(out_path, payload)
+        return payload, out_path
+
+    monkeypatch.setattr("tools.rebate_leads_export.export_rebate_leads", fake_rebate_leads)
+    monkeypatch.setattr("tools.competitor_fetch.run_competitor_fetch", lambda **_: {"sources": {}})
+    stderr = "[studio] video progress line\n" * 40 + "TimeoutError: page.goto exceeded 30000ms"
+    digest = cgo_daily.run_pull_pipeline(
+        date_str="2027-01-01",
+        cfg=_cfg(),
+        root=tmp_path,
+        run_cmd=lambda cmd, *, timeout: SimpleNamespace(returncode=1, stdout="", stderr=stderr),
+        alert_sender=lambda s, b: True,
+        now=datetime(2026, 12, 31, 17, 5, tzinfo=timezone.utc),
+    )
+    for step in ("tiktok_black_liquidity", "yt_jadetally"):
+        assert digest["step_statuses"][step]["reason"].endswith("TimeoutError: page.goto exceeded 30000ms")
+    assert seen == ["all"]
