@@ -164,6 +164,26 @@ unique_clip_keywords:
     route: mpk_wave1_stack
     enabled: true
 
+  # #175 / T006 Lo-Fi Story pilot, 2-16 Jan 2027 (CEO Q-20261231-1216-405c). Story-only keywords.
+  - channel: black_liquidity
+    clip_id: K-20261231-005
+    video_id: null
+    arm: K-20261231-005
+    keyword: "สตอรี่BL"
+    intent: rebate
+    fuzzy_aliases: []
+    route: rebate
+    enabled: true
+  - channel: mypasakon
+    clip_id: K-20261231-006
+    video_id: null
+    arm: K-20261231-006
+    keyword: "สตอรี่MPK"
+    intent: value_magnet
+    fuzzy_aliases: []
+    route: mpk_wave1_stack
+    enabled: true
+
 # Generic overlapping keywords mapped to clip_id "unattributed_generic".
 generic_intent_keywords:
   - channel: black_liquidity

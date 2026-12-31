@@ -46,6 +46,7 @@ def test_seeded_yaml_and_fail_safe_loader(tmp_path: Path) -> None:
         "รีเบต03",
         "คืนสเปรด04",
         "เช็กถอน05",
+        "สตอรี่BL",
     ]
     assert bl[0]["clip_id"] == "K-20261230-005"
     assert bl[0]["intent"] == "rebate"
@@ -59,6 +60,7 @@ def test_seeded_yaml_and_fail_safe_loader(tmp_path: Path) -> None:
         "กราฟทอง03",
         "ข่าวทอง04",
         "แผนทอง05",
+        "สตอรี่MPK",
     ]
     assert mpk[0]["clip_id"] == "K-20261230-008"
     assert mpk[0]["intent"] == "value_magnet"
