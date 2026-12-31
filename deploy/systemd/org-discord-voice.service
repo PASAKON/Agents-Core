@@ -18,8 +18,12 @@ Environment=PYTHONUNBUFFERED=1
 Environment=ORG_HOST=contabo
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=DISCORD_VOICE_NODE_BIN=/opt/node-v22/bin/node
+Environment=DISCORD_VOICE_PUBLIC_STATUS_PATH=/run/org-discord-voice/status.json
 Environment=PATH=/opt/node-v22/bin:/usr/local/bin:/usr/bin:/bin
 UMask=0077
+RuntimeDirectory=org-discord-voice
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
 MemoryHigh=300M
 MemoryMax=384M
 CPUQuota=40%

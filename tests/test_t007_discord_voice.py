@@ -293,11 +293,19 @@ def test_breaker5_host_fill_and_systemd_template():
     assert "Restart=no" in unit
     assert "RuntimeMaxSec=7200" in unit
     assert "DISCORD_VOICE_NODE_BIN=/opt/node-v22/bin/node" in unit
+    assert "RuntimeDirectory=org-discord-voice" in unit
+    assert "RuntimeDirectoryMode=0755" in unit
+    assert "RuntimeDirectoryPreserve=yes" in unit
+    assert "DISCORD_VOICE_PUBLIC_STATUS_PATH=/run/org-discord-voice/status.json" in unit
     assert "[Install]" not in unit
     assert "WantedBy=multi-user.target" not in unit
 
     runbook = (ROOT / "docs" / "ops" / "t007-discord-voice-phase1.md").read_text(encoding="utf-8")
     assert "enable --now" not in runbook
+    assert "systemctl enable" not in runbook
+    assert "ci --ignore-scripts --omit=dev" in runbook
+    assert "visudo -cf" in runbook
+    assert "sompong ALL=(root) NOPASSWD: /usr/bin/systemctl start org-discord-voice.service, /usr/bin/systemctl stop org-discord-voice.service, /usr/bin/systemctl is-active org-discord-voice.service" in runbook
     assert "generativelanguage.googleapis.com" in runbook
     assert "in-memory only" in runbook.lower()
 
@@ -1027,19 +1035,33 @@ def test_item5_start_and_stop_drive_systemd_unit(tmp_path: Path):
     import types
 
     calls: list[list[str]] = []
+    bdir = tmp_path / "b-sys"
+    pub = tmp_path / "run" / "status.json"
+    mgr = bridge_mod.VoiceSessionManager(bdir, public_status_path=pub)
 
     def _fake_systemctl(cmd, **_kw):
         calls.append(list(cmd))
+        if cmd[-2] == "start":
+            mgr.write_public_status("active", session_id="vs-1")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        if cmd[-2] == "is-active":
+            return types.SimpleNamespace(returncode=0, stdout="active\n", stderr="")
         return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    mgr = bridge_mod.VoiceSessionManager(tmp_path / "b-sys")
-    s_res = mgr.start_session(systemctl_fn=_fake_systemctl)
+    s_res = mgr.start_session(
+        euid_fn=lambda: 0,
+        systemctl_fn=_fake_systemctl,
+        poll_interval_s=0.01,
+        sleep_fn=lambda _s: None,
+    )
     assert s_res["ok"] is True
+    assert s_res["state"] == "active"
     assert calls[0] == ["/usr/bin/systemctl", "start", "org-discord-voice.service"]
+    assert calls[1] == ["/usr/bin/systemctl", "is-active", "org-discord-voice.service"]
 
-    st_res = mgr.stop_session(systemctl_fn=_fake_systemctl)
+    st_res = mgr.stop_session(euid_fn=lambda: 0, systemctl_fn=_fake_systemctl)
     assert st_res["ok"] is True
-    assert calls[1] == ["/usr/bin/systemctl", "stop", "org-discord-voice.service"]
+    assert calls[2] == ["/usr/bin/systemctl", "stop", "org-discord-voice.service"]
 
 
 def test_item6_preflight_checks_node_v22_modules_and_ffmpeg(tmp_path: Path):
@@ -1297,3 +1319,255 @@ def test_item11_sidecar_env_excludes_gemini_key_and_unrelated_secrets():
     assert "GEMINI_API_KEY" not in clean
     assert "ORG_DB_URL" not in clean
     assert "INFISICAL_TOKEN" not in clean
+
+
+# --- Follow-up PR tests (start waits, sompong sudo -n, public status 0644, TTS outside write_lock) ---
+
+def test_followup_start_waits_for_preflight_failure_and_timeout(tmp_path: Path):
+    import types
+
+    bdir = tmp_path / "b-wait"
+    pub = tmp_path / "run" / "status.json"
+    mgr = bridge_mod.VoiceSessionManager(bdir, public_status_path=pub)
+
+    # Preflight fails after systemd forks -> start returns ok: False with safe error codes.
+    def _fail_after_fork(cmd, **_kw):
+        if cmd[-2] == "start":
+            mgr.write_public_status("starting", preflight_errors=[])
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        if cmd[-2] == "is-active":
+            mgr.write_public_status(
+                "preflight_failed",
+                preflight_errors=["missing_isolated_key: set GEMINI_DISCORD_VOICE_API_KEY", "host_disk_high: 90.1%"],
+            )
+            return types.SimpleNamespace(returncode=3, stdout="failed\n", stderr="")
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    res = mgr.start_session(
+        wait_s=1.0,
+        poll_interval_s=0.01,
+        euid_fn=lambda: 0,
+        systemctl_fn=_fail_after_fork,
+        sleep_fn=lambda _s: None,
+    )
+    assert res["ok"] is False
+    assert res["reason"] == "preflight_failed"
+    assert res["errors"] == ["missing_isolated_key", "host_disk_high"]
+
+    # Timeout if unit stays activating without reporting active.
+    pub2 = tmp_path / "run2" / "status.json"
+    mgr2 = bridge_mod.VoiceSessionManager(tmp_path / "b-wait2", public_status_path=pub2)
+    t_now = [0.0]
+
+    def _tick():
+        t_now[0] += 0.2
+        return t_now[0]
+
+    def _stuck_activating(cmd, **_kw):
+        if cmd[-2] == "start":
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        return types.SimpleNamespace(returncode=3, stdout="activating\n", stderr="")
+
+    res2 = mgr2.start_session(
+        wait_s=0.5,
+        poll_interval_s=0.01,
+        euid_fn=lambda: 0,
+        systemctl_fn=_stuck_activating,
+        monotonic_fn=_tick,
+        sleep_fn=lambda _s: None,
+    )
+    assert res2["ok"] is False
+    assert res2["reason"] == "start_timeout"
+
+
+def test_followup_nonroot_sompong_uses_sudo_n_and_public_status_is_0644_nonsecret(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import types
+    from lib.discord_voice_guard import write_public_status_json
+
+    pub = tmp_path / "run" / "status.json"
+    saved = write_public_status_json(
+        pub,
+        {
+            "state": "preflight_failed",
+            "unit": "org-discord-voice.service",
+            "preflight_errors": ["missing_isolated_key: secret-detail-must-not-leak"],
+            "GEMINI_DISCORD_VOICE_API_KEY": "must-strip",
+            "api_key": "must-strip",
+        },
+    )
+    assert stat.S_IMODE(pub.stat().st_mode) == 0o644
+    assert "must-strip" not in pub.read_text(encoding="utf-8")
+    assert "secret-detail-must-not-leak" not in pub.read_text(encoding="utf-8")
+    assert saved["preflight_errors"] == ["missing_isolated_key"]
+
+    bdir = tmp_path / "private-bridge"
+    mgr = bridge_mod.VoiceSessionManager(bdir, public_status_path=pub)
+    calls: list[list[str]] = []
+
+    def _fake_sc(cmd, **_kw):
+        calls.append(list(cmd))
+        if cmd[-2] == "start":
+            mgr.write_public_status("active", session_id="vs-cos")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        if cmd[-2] == "is-active":
+            return types.SimpleNamespace(returncode=0, stdout="active\n", stderr="")
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    s_res = mgr.start_session(
+        euid_fn=lambda: 994,
+        systemctl_fn=_fake_sc,
+        poll_interval_s=0.01,
+        sleep_fn=lambda _s: None,
+    )
+    assert s_res["ok"] is True
+    assert calls[0] == ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "start", "org-discord-voice.service"]
+    assert calls[1] == ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "is-active", "org-discord-voice.service"]
+
+    # Simulate 0700 root-only session.json raising PermissionError for sompong (uid 994).
+    orig_read = bridge_mod.read_private_json
+
+    def _deny_session(path: Path):
+        if Path(path) == mgr.session_path:
+            raise PermissionError("Permission denied")
+        return orig_read(path)
+
+    monkeypatch.setattr(bridge_mod, "read_private_json", _deny_session)
+    assert mgr.status()["state"] == "active"
+    st_res = mgr.stop_session(euid_fn=lambda: 994, systemctl_fn=_fake_sc)
+    assert st_res["ok"] is True
+    assert calls[2] == ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", "org-discord-voice.service"]
+
+
+def test_followup_serve_stdio_writes_preflight_error_codes_to_public_status(tmp_path: Path):
+    pub = tmp_path / "run" / "status.json"
+    rc = bridge_mod.serve_stdio({}, bridge_dir=tmp_path / "b", public_status_path=pub)
+    assert rc == 2
+    saved = read_private_json(pub)
+    assert saved is not None
+    assert saved["state"] == "preflight_failed"
+    assert "missing_isolated_key" in saved["preflight_errors"]
+
+
+def test_followup_dispatch_ready_replies_runs_tts_outside_write_lock(tmp_path: Path):
+    import io
+    import threading
+
+    bdir = tmp_path / "b-lock"
+    bridge = bridge_mod.AdvisoryBridge(bdir)
+    write_private_json(
+        bdir / "replies" / "q-lock-1.json",
+        {
+            "role": "cto",
+            "full_text": "Advisory reply.",
+            "spoken_summary": "สั้นๆ ครับ",
+        },
+    )
+    out = io.StringIO()
+    lock = threading.Lock()
+    lock_held_during_tts: list[bool] = []
+
+    def _probe_tts(_text: str, _role: str, dest: Path) -> Path:
+        lock_held_during_tts.append(lock.locked())
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"ID3")
+        return dest
+
+    n = bridge_mod.dispatch_ready_replies(bridge, out, tts_fn=_probe_tts, write_lock=lock)
+    assert n == 1
+    assert lock_held_during_tts == [False]
+    msgs = [json.loads(ln) for ln in out.getvalue().splitlines() if ln.strip()]
+    assert [m["type"] for m in msgs] == ["post_text", "speak"]
+
+    # Inside supervise_sidecar, slow reply TTS must NOT block ceo_speaking_start barge-in.
+    tts_started = threading.Event()
+    release_tts = threading.Event()
+    barge_seen = threading.Event()
+    write_private_json(
+        bdir / "replies" / "q-slow-1.json",
+        {
+            "role": "cos",
+            "full_text": "Slow reply.",
+            "spoken_summary": "รอเสียงครับ",
+        },
+    )
+
+    class _SlowReplySidecar:
+        pid = 888401
+
+        def __init__(self) -> None:
+            self.stdin = io.StringIO()
+            self.returncode: int | None = None
+            self._step = 0
+            self._done = threading.Event()
+
+            class _Out:
+                def __init__(self, owner: _SlowReplySidecar) -> None:
+                    self._owner = owner
+
+                def __iter__(self):
+                    return self
+
+                def __next__(self):
+                    if self._owner._step == 0:
+                        self._owner._step = 1
+                        return json.dumps({"type": "ready"}) + "\n"
+                    if self._owner._step == 1:
+                        self._owner._step = 2
+                        assert tts_started.wait(timeout=1.0)
+                        return json.dumps({"type": "ceo_utterance", "turnId": "t-slow-bg", "text": "status"}) + "\n"
+                    if self._owner._step == 2:
+                        self._owner._step = 3
+                        assert turn_started.wait(timeout=1.0)
+                        return json.dumps({"type": "ceo_speaking_start", "userId": CEO_ID}) + "\n"
+                    self._owner._done.wait(timeout=0.5)
+                    raise StopIteration
+
+            self.stdout = _Out(self)
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = 0
+            self._done.set()
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            self.terminate()
+
+    turn_started = threading.Event()
+
+    def _blocking_reply_tts(_text: str, _role: str, dest: Path) -> Path:
+        tts_started.set()
+        release_tts.wait(timeout=1.0)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"ID3")
+        return dest
+
+    def _barge_turn(_msg, _out, _active, cancel_event, _lock):
+        turn_started.set()
+        if cancel_event.wait(timeout=1.0):
+            barge_seen.set()
+
+    sc = _SlowReplySidecar()
+    res_box: dict = {}
+
+    def _run_sup():
+        res_box["res"] = bridge_mod.supervise_sidecar(
+            sc,
+            bridge_dir=bdir,
+            max_session_s=0.6,
+            poll_interval_s=0.02,
+            reply_tts_fn=_blocking_reply_tts,
+            utterance_fn=_barge_turn,
+        )
+
+    sup_t = threading.Thread(target=_run_sup, daemon=True)
+    sup_t.start()
+    # Barge-in MUST complete while blocking_reply_tts is still blocked!
+    assert barge_seen.wait(timeout=1.0)
+    release_tts.set()
+    sup_t.join(timeout=2.0)
+    assert res_box["res"]["stop_reason"] == "max_session_reached"

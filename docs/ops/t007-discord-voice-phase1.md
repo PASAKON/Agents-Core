@@ -51,27 +51,36 @@ Template service and read-only bridge for the MoonieX Discord voice meeting room
   `.venv/bin/python tools/discord_voice_bridge.py latency-report --json`
 
 ## On-Demand Room Control (Never Enabled at Boot)
-- `start` and `stop` drive `org-discord-voice.service` via `/usr/bin/systemctl` only (never direct `Popen`), so `MemoryMax=384M`, `CPUQuota=40%`, `RuntimeMaxSec=7200`, cgroup isolation, and Infisical `/discord-voice` always apply. The systemd template has **no `[Install]` section** and `Restart=no`.
-- **Proposed narrowest COS permission (NOT installed — CTO review + CEO card required):**
-  `/etc/sudoers.d/org-discord-voice-cos` (`0440`, check with `visudo -cf`; verify COS Linux user before install):
+- `start` and `stop` drive `org-discord-voice.service` via `/usr/bin/systemctl` when root, or `sudo -n /usr/bin/systemctl` when non-root (COS runs as `sompong`, uid `994`). Never direct `Popen`, so `MemoryMax=384M`, `CPUQuota=40%`, `RuntimeMaxSec=7200`, cgroup isolation, and Infisical `/discord-voice` always apply. The systemd template has **no `[Install]` section** and `Restart=no`.
+- **Real startup confirmation (`start`):** Waits up to `15s` (`--wait-s`) for `/run/org-discord-voice/status.json` (`0644`, non-secret allow-list, preserved across exit via `RuntimeDirectoryPreserve=yes`) to reach `state=active` with `is-active == active`, or returns `ok: false` with safe `preflight_errors` codes if the unit exits early. `state/voice-bridge/` stays `0700 root:root` and is never loosened.
+- **Exact COS sudoers line (`/etc/sudoers.d/org-discord-voice-cos`, `0440`, validated with `visudo -cf`):**
   `sompong ALL=(root) NOPASSWD: /usr/bin/systemctl start org-discord-voice.service, /usr/bin/systemctl stop org-discord-voice.service, /usr/bin/systemctl is-active org-discord-voice.service`
-- **PID-verified crash-safe `stop`:** Calls `systemctl stop org-discord-voice.service` first. Any fallback PID cleanup compares `/proc/<pid>/stat` field 22 (`starttime`) and `/proc/<pid>/cmdline` stored in `state/voice-bridge/session.json`; on mismatch it refuses to signal and just marks `stopped`.
+- **PID-verified crash-safe `stop`:** Calls `systemctl stop org-discord-voice.service` (via `sudo -n` for `sompong`). Any root fallback PID cleanup compares `/proc/<pid>/stat` field 22 (`starttime`) and `/proc/<pid>/cmdline` stored in `state/voice-bridge/session.json`; on mismatch it refuses to signal and just marks `stopped`.
 - **Independent max-session timer:** Owned by the Python supervisor (`deadline_ts` checked in the non-blocking loop plus an independent `threading.Timer`), so the room tears down at the deadline even if `sidecar.mjs` hangs or dies.
 - **Auto-stop on CEO leave & cancel on rejoin:** `sidecar.mjs` emits `ceo_left` and `ceo_joined` on `voiceStateUpdate`; `ceo_joined` clears the leave timer immediately even if the CEO stays quiet.
+- **Reply TTS lock isolation:** `dispatch_ready_replies` runs on a single-flight background thread and synthesizes `edge-tts` outside `write_lock`, so slow TTS never blocks barge-in or the supervisor loop.
 - Commands:
   - Start: `.venv/bin/python tools/discord_voice_bridge.py start --json`
   - Status: `.venv/bin/python tools/discord_voice_bridge.py session-status --json`
   - Stop: `.venv/bin/python tools/discord_voice_bridge.py stop --json`
 
-## Install & Preflight (Contabo)
-1. Install Node sidecar dependencies on the host via an approved CEO Run card outside git (never commit `node_modules/`; commit `package-lock.json` after running `install` once on a networked host):
-   `PATH=/opt/node-v22/bin:$PATH /opt/node-v22/bin/npm --prefix tools/discord_voice install --omit=dev`
-2. Run preflight via Infisical (checks Node `>= 22`, required `node_modules` incl. `opusscript`, `ffmpeg`, and all 7 breakers; never prints secrets):
-   `python3 tools/infisical_setup.py run Agents-Core prod --path /discord-voice --as contabo -- .venv/bin/python tools/discord_voice_bridge.py preflight --json`
-3. Only after preflight returns `"ok": true` (disk must be `< 89.5%`):
-   - Copy `deploy/systemd/org-discord-voice.service` to `/etc/systemd/system/org-discord-voice.service`
-   - Run `systemctl daemon-reload` (do **not** enable at boot)
-   - Start on demand via `discord_voice_bridge.py start` or `systemctl start org-discord-voice.service`
+## Install (Single Card Block — Contabo, Do NOT Enable at Boot)
+Run once on Contabo after Infisical `/discord-voice` is populated and disk is `< 89.5%`:
+```bash
+set -euo pipefail
+PATH=/opt/node-v22/bin:$PATH /opt/node-v22/bin/npm --prefix /opt/MoonieXHQ/Agents/Core/tools/discord_voice ci --ignore-scripts --omit=dev
+install -m 0644 /opt/MoonieXHQ/Agents/Core/deploy/systemd/org-discord-voice.service /etc/systemd/system/org-discord-voice.service
+systemctl daemon-reload
+tmp_sudo="$(mktemp)"
+trap 'rm -f "$tmp_sudo"' EXIT
+printf '%s\n' 'sompong ALL=(root) NOPASSWD: /usr/bin/systemctl start org-discord-voice.service, /usr/bin/systemctl stop org-discord-voice.service, /usr/bin/systemctl is-active org-discord-voice.service' > "$tmp_sudo"
+visudo -cf "$tmp_sudo"
+install -m 0440 "$tmp_sudo" /etc/sudoers.d/org-discord-voice-cos
+# Do NOT enable org-discord-voice.service at boot.
+```
+
+Then verify preflight via Infisical (checks Node `>= 22`, required `node_modules` incl. `opusscript`, `ffmpeg`, and all 7 breakers; never prints secrets):
+`python3 tools/infisical_setup.py run Agents-Core prod --path /discord-voice --as contabo -- .venv/bin/python tools/discord_voice_bridge.py preflight --json`
 
 ## Rollback
 1. Run `.venv/bin/python tools/discord_voice_bridge.py stop --json` (and `systemctl stop org-discord-voice.service` if started via systemd).
