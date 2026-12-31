@@ -41,14 +41,17 @@ from lib.discord_voice_guard import (  # noqa: E402
     DEFAULT_FALLBACK_ERROR_THAI,
     DEFAULT_MAX_SESSION_S,
     DEFAULT_NODE_V22_BIN,
+    DEFAULT_START_WAIT_S,
     GEMINI_API_HOST,
     MAX_ALLOWED_SESSION_S,
     MAX_CONTEXT_TURNS,
     MIN_NODE_MAJOR,
     MONTHLY_LIST_CREDIT_CAP_USD,
+    PUBLIC_STATUS_PATH,
     REAL_CASH_CAP_USD,
     REQUIRED_SIDECAR_PACKAGES,
     STT_PROVIDER_POLICY,
+    SUDO_BIN,
     SYSTEMCTL_BIN,
     SYSTEMD_UNIT_NAME,
     VOICE_SYSTEM_PROMPT,
@@ -61,6 +64,7 @@ from lib.discord_voice_guard import (  # noqa: E402
     check_host_fill_for_voice,
     check_voice_action_boundary,
     estimate_gemini_cost_usd,
+    extract_error_codes,
     load_bot_roster,
     normalize_voice_cxo_role,
     read_latency_records,
@@ -75,6 +79,7 @@ from lib.discord_voice_guard import (  # noqa: E402
     validate_provider_config,
     validate_transport_url,
     write_private_json,
+    write_public_status_json,
 )
 
 DEFAULT_MODEL = ALLOWED_MODELS[0]
@@ -1238,17 +1243,106 @@ def _clear_tts_temp_files(bridge_dir: Path) -> int:
     return removed
 
 
+def _systemctl_cmd(
+    action: str,
+    unit_name: str,
+    *,
+    systemctl_bin: str = SYSTEMCTL_BIN,
+    sudo_bin: str = SUDO_BIN,
+    euid_fn: Callable[[], int] | None = None,
+) -> list[str]:
+    """Use `sudo -n /usr/bin/systemctl` when running as non-root (e.g. COS user `sompong`)."""
+    get_uid = euid_fn if euid_fn is not None else getattr(os, "geteuid", lambda: 0)
+    if get_uid() == 0:
+        return [systemctl_bin, action, unit_name]
+    return [sudo_bin, "-n", systemctl_bin, action, unit_name]
+
+
+def _resolve_public_status_path(bridge_dir: Path, environ: Mapping[str, str] | None = None) -> Path:
+    env = os.environ if environ is None else environ
+    explicit = str(env.get("DISCORD_VOICE_PUBLIC_STATUS_PATH") or "").strip()
+    if explicit:
+        return Path(explicit)
+    if os.name != "nt" and Path(bridge_dir).resolve() == DEFAULT_BRIDGE_DIR.resolve():
+        return PUBLIC_STATUS_PATH
+    if os.name != "nt" and (PUBLIC_STATUS_PATH.exists() or PUBLIC_STATUS_PATH.parent.is_dir()):
+        return PUBLIC_STATUS_PATH
+    return Path(bridge_dir) / "public_status.json"
+
+
 class VoiceSessionManager:
     """On-demand systemd session controller & PID-verified crash-safe stop (`state/voice-bridge/session.json`)."""
 
-    def __init__(self, bridge_dir: Path | None = None, *, unit_name: str = SYSTEMD_UNIT_NAME) -> None:
+    def __init__(
+        self,
+        bridge_dir: Path | None = None,
+        *,
+        unit_name: str = SYSTEMD_UNIT_NAME,
+        public_status_path: Path | None = None,
+    ) -> None:
         self.bridge_dir = DEFAULT_BRIDGE_DIR if bridge_dir is None else Path(bridge_dir)
         self.session_path = self.bridge_dir / "session.json"
+        self.public_status_path = (
+            _resolve_public_status_path(self.bridge_dir) if public_status_path is None else Path(public_status_path)
+        )
         self.unit_name = unit_name
 
-    def status(self, *, alive_fn: Callable[[int | None], bool] = _pid_alive) -> dict[str, Any]:
-        rec = read_private_json(self.session_path)
+    def write_public_status(self, state: str, **extra: Any) -> dict[str, Any] | None:
+        payload: dict[str, Any] = {
+            "state": str(state),
+            "unit": self.unit_name,
+            "updated_at": _utc_now_iso(),
+            **extra,
+        }
+        try:
+            return write_public_status_json(self.public_status_path, payload)
+        except OSError:
+            return None
+
+    def read_public_status(self) -> dict[str, Any] | None:
+        try:
+            return read_private_json(self.public_status_path)
+        except OSError:
+            return None
+
+    def status(
+        self,
+        *,
+        alive_fn: Callable[[int | None], bool] = _pid_alive,
+        systemctl_bin: str = SYSTEMCTL_BIN,
+        sudo_bin: str = SUDO_BIN,
+        euid_fn: Callable[[], int] | None = None,
+        systemctl_fn: Callable[..., Any] = subprocess.run,
+        check_unit: bool = True,
+    ) -> dict[str, Any]:
+        def _verify_live(out: dict[str, Any]) -> dict[str, Any]:
+            if check_unit and out.get("state") in ("active", "starting"):
+                unit_state = self._query_unit_state(
+                    systemctl_bin=systemctl_bin,
+                    sudo_bin=sudo_bin,
+                    euid_fn=euid_fn,
+                    systemctl_fn=systemctl_fn,
+                )
+                out["unit_state"] = unit_state
+                if unit_state in ("inactive", "failed", "dead", "deactivating"):
+                    out["state"] = "stopped"
+                    out["stop_reason"] = "unit_not_active"
+                    out["alive"] = False
+                elif unit_state == "activating":
+                    out["state"] = "starting"
+            return out
+
+        try:
+            rec = read_private_json(self.session_path)
+        except PermissionError:
+            pub = self.read_public_status()
+            if pub:
+                return _verify_live(dict(pub))
+            return {"state": "unknown", "unit": self.unit_name, "alive": None, "reason": "permission_denied"}
         if not rec:
+            pub = self.read_public_status()
+            if pub:
+                return _verify_live(dict(pub))
             return {"state": "stopped", "pid": None, "sidecar_pid": None, "alive": False, "unit": self.unit_name}
         pid = rec.get("pid")
         spid = rec.get("sidecar_pid")
@@ -1261,7 +1355,7 @@ class VoiceSessionManager:
         out["alive"] = bridge_alive or sidecar_alive
         if out.get("state") in ("starting", "active") and not bridge_alive:
             out["stale"] = True
-        return out
+        return _verify_live(out)
 
     def mark_active(
         self,
@@ -1296,6 +1390,16 @@ class VoiceSessionManager:
             "stopped_at": None,
         }
         write_private_json(self.session_path, rec)
+        self.write_public_status(
+            "active",
+            session_id=rec["session_id"],
+            started_at=rec["started_at"],
+            deadline_ts=rec["deadline_ts"],
+            max_session_s=rec["max_session_s"],
+            auto_leave_grace_s=rec["auto_leave_grace_s"],
+            stop_reason=None,
+            preflight_errors=[],
+        )
         return rec
 
     def mark_stopped(self, reason: str, *, clear_temp: bool = True) -> dict[str, Any]:
@@ -1315,20 +1419,77 @@ class VoiceSessionManager:
             "rss_mb_after": _read_rss_mb(),
         }
         write_private_json(self.session_path, updated)
+        self.write_public_status(
+            "stopped",
+            session_id=updated.get("session_id"),
+            stop_reason=updated["stop_reason"],
+        )
         return updated
+
+    def _query_unit_state(
+        self,
+        *,
+        systemctl_bin: str = SYSTEMCTL_BIN,
+        sudo_bin: str = SUDO_BIN,
+        euid_fn: Callable[[], int] | None = None,
+        systemctl_fn: Callable[..., Any] = subprocess.run,
+    ) -> str:
+        cmd = _systemctl_cmd(
+            "is-active",
+            self.unit_name,
+            systemctl_bin=systemctl_bin,
+            sudo_bin=sudo_bin,
+            euid_fn=euid_fn,
+        )
+        try:
+            res = systemctl_fn(cmd, check=False, capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            return "unknown"
+        return (getattr(res, "stdout", "") or "").strip().lower() or "unknown"
 
     def start_session(
         self,
         *,
+        wait_s: float = DEFAULT_START_WAIT_S,
+        poll_interval_s: float = 0.25,
         systemctl_bin: str = SYSTEMCTL_BIN,
+        sudo_bin: str = SUDO_BIN,
+        euid_fn: Callable[[], int] | None = None,
         systemctl_fn: Callable[..., Any] = subprocess.run,
+        monotonic_fn: Callable[[], float] = time.monotonic,
+        sleep_fn: Callable[[float], Any] = time.sleep,
     ) -> dict[str, Any]:
-        """Start strictly via org-discord-voice.service so MemoryMax/CPUQuota/RuntimeMaxSec/Infisical apply."""
-        cmd = [systemctl_bin, "start", self.unit_name]
+        """Start via org-discord-voice.service and wait for state=active or preflight/unit failure."""
+        prev_pub = self.read_public_status()
+        if prev_pub is not None and prev_pub.get("state") == "active":
+            cur_state = self._query_unit_state(
+                systemctl_bin=systemctl_bin,
+                sudo_bin=sudo_bin,
+                euid_fn=euid_fn,
+                systemctl_fn=systemctl_fn,
+            )
+            if cur_state == "active":
+                return {
+                    "ok": True,
+                    "unit": self.unit_name,
+                    "action": "start",
+                    "state": "active",
+                    "unit_state": "active",
+                    "already_running": True,
+                    "status": prev_pub,
+                }
+        cmd = _systemctl_cmd(
+            "start",
+            self.unit_name,
+            systemctl_bin=systemctl_bin,
+            sudo_bin=sudo_bin,
+            euid_fn=euid_fn,
+        )
         try:
             res = systemctl_fn(cmd, check=False, capture_output=True, text=True, timeout=15)
-        except OSError as exc:
-            return {"ok": False, "reason": "systemctl_unavailable", "error": type(exc).__name__, "unit": self.unit_name}
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            reason = "systemctl_timeout" if isinstance(exc, subprocess.TimeoutExpired) else "systemctl_unavailable"
+            return {"ok": False, "reason": reason, "error": type(exc).__name__, "unit": self.unit_name}
         rc = getattr(res, "returncode", 1)
         if rc != 0:
             err = (getattr(res, "stderr", "") or "").strip()[:240]
@@ -1339,7 +1500,63 @@ class VoiceSessionManager:
                 "stderr": err,
                 "unit": self.unit_name,
             }
-        return {"ok": True, "unit": self.unit_name, "action": "start", "state": "starting"}
+
+        deadline = monotonic_fn() + max(0.0, float(wait_s))
+        last_unit_state = "activating"
+        pub = prev_pub
+        while True:
+            pub = self.read_public_status()
+            is_fresh = pub is not None and pub != prev_pub
+            last_unit_state = self._query_unit_state(
+                systemctl_bin=systemctl_bin,
+                sudo_bin=sudo_bin,
+                euid_fn=euid_fn,
+                systemctl_fn=systemctl_fn,
+            )
+            if is_fresh and pub is not None and pub.get("state") == "active" and last_unit_state == "active":
+                return {
+                    "ok": True,
+                    "unit": self.unit_name,
+                    "action": "start",
+                    "state": "active",
+                    "unit_state": last_unit_state,
+                    "status": pub,
+                }
+            if is_fresh and pub is not None and pub.get("state") in ("preflight_failed", "failed"):
+                errors = extract_error_codes(pub.get("preflight_errors") or [])
+                return {
+                    "ok": False,
+                    "unit": self.unit_name,
+                    "action": "start",
+                    "reason": "preflight_failed" if pub.get("state") == "preflight_failed" else "start_failed",
+                    "unit_state": last_unit_state,
+                    "errors": errors,
+                    "status": pub,
+                }
+            if last_unit_state in ("failed", "inactive", "deactivating", "dead"):
+                pub = self.read_public_status()
+                is_fresh = pub is not None and pub != prev_pub
+                errors = extract_error_codes(pub.get("preflight_errors") or []) if is_fresh and isinstance(pub, dict) else []
+                return {
+                    "ok": False,
+                    "unit": self.unit_name,
+                    "action": "start",
+                    "reason": "preflight_failed" if errors else "unit_exited",
+                    "unit_state": last_unit_state,
+                    "errors": errors,
+                    "status": pub,
+                }
+            if monotonic_fn() >= deadline:
+                return {
+                    "ok": False,
+                    "unit": self.unit_name,
+                    "action": "start",
+                    "reason": "start_timeout",
+                    "unit_state": last_unit_state,
+                    "wait_s": float(wait_s),
+                    "status": pub,
+                }
+            sleep_fn(max(0.01, float(poll_interval_s)))
 
     def stop_session(
         self,
@@ -1347,6 +1564,8 @@ class VoiceSessionManager:
         reason: str = "manual_stop",
         timeout_s: float = 3.0,
         systemctl_bin: str = SYSTEMCTL_BIN,
+        sudo_bin: str = SUDO_BIN,
+        euid_fn: Callable[[], int] | None = None,
         systemctl_fn: Callable[..., Any] = subprocess.run,
         use_systemctl: bool = True,
         kill_fn: Callable[[int, int], Any] = os.kill,
@@ -1354,22 +1573,39 @@ class VoiceSessionManager:
         identity_fn: Callable[[int | None], dict[str, Any] | None] = _read_proc_identity,
         sleep_fn: Callable[[float], Any] = time.sleep,
     ) -> dict[str, Any]:
-        """Stop via systemctl first, then identity-verified fallback only (never kills recycled PIDs)."""
+        """Stop via systemctl (sudo -n when non-root), then identity-verified fallback when readable."""
         systemctl_rc: int | None = None
         if use_systemctl:
+            cmd = _systemctl_cmd(
+                "stop",
+                self.unit_name,
+                systemctl_bin=systemctl_bin,
+                sudo_bin=sudo_bin,
+                euid_fn=euid_fn,
+            )
             try:
                 sres = systemctl_fn(
-                    [systemctl_bin, "stop", self.unit_name],
+                    cmd,
                     check=False,
                     capture_output=True,
                     text=True,
                     timeout=15,
                 )
                 systemctl_rc = int(getattr(sres, "returncode", 1))
-            except OSError:
+            except (OSError, subprocess.TimeoutExpired):
                 systemctl_rc = None
 
-        rec = read_private_json(self.session_path)
+        try:
+            rec = read_private_json(self.session_path)
+        except PermissionError:
+            return {
+                "ok": systemctl_rc == 0,
+                "unit": self.unit_name,
+                "systemctl_rc": systemctl_rc,
+                "state": "stopped" if systemctl_rc == 0 else "unknown",
+                "reason": reason,
+                "status": self.read_public_status(),
+            }
         if not rec:
             removed = _clear_tts_temp_files(self.bridge_dir)
             return {
@@ -1585,17 +1821,19 @@ def dispatch_ready_replies(
     *,
     tts_dir: Path | None = None,
     tts_fn: Callable[[str, str, Path], Path] = synthesize_edge_tts,
+    write_lock: threading.Lock | None = None,
 ) -> int:
-    """Post full_text to Discord text channel AND synthesize spoken_summary via edge-tts for voice playback."""
+    """Post full_text and synthesized spoken_summary; run TTS OUTSIDE write_lock."""
     audio_dir = (bridge.bridge_dir / "tts") if tts_dir is None else Path(tts_dir)
     sent = 0
     for reply in bridge.collect_ready_replies():
         body = reply["full_text"]
         if reply["run_card_url"]:
             body = f"{body}\n/run Card: {reply['run_card_url']}"
-        _emit_jsonl(out_stream, {"type": "post_text", "role": reply["role"], "text": body})
+        _emit_jsonl(out_stream, {"type": "post_text", "role": reply["role"], "text": body}, write_lock=write_lock)
         audio_out = audio_dir / f"{reply['query_id']}-{reply['role']}.mp3"
         try:
+            # Synthesize completely outside write_lock so barge-in and other writes never stall.
             mp3_path = tts_fn(reply["spoken_summary"], reply["role"], audio_out)
             _emit_jsonl(
                 out_stream,
@@ -1605,6 +1843,7 @@ def dispatch_ready_replies(
                     "audioPath": str(mp3_path),
                     "text": reply["spoken_summary"],
                 },
+                write_lock=write_lock,
             )
         except Exception as exc:  # noqa: BLE001 -- text reply already delivered; log TTS degradation safely
             _emit_jsonl(sys.stderr, {"type": "tts_degraded", "query_id": reply["query_id"], "error": type(exc).__name__})
@@ -1624,6 +1863,7 @@ def supervise_sidecar(
     poll_interval_s: float = 0.05,
     utterance_fn: Callable[..., dict[str, Any]] | None = None,
     tts_stream_fn: Callable[..., dict[str, Any]] = stream_edge_tts_to_sidecar,
+    reply_tts_fn: Callable[[str, str, Path], Path] = synthesize_edge_tts,
     monotonic_fn: Callable[[], float] = time.monotonic,
     time_fn: Callable[[], float] = time.time,
 ) -> dict[str, Any]:
@@ -1641,6 +1881,7 @@ def supervise_sidecar(
     state_lock = threading.Lock()
     active_turn_cancel: list[threading.Event] = []
     worker_threads: list[threading.Thread] = []
+    reply_thread: threading.Thread | None = None
     deadline_event = threading.Event()
     stop_reason = "sidecar_exited"
     ceo_left_at: float | None = None
@@ -1830,12 +2071,20 @@ def supervise_sidecar(
                 )
                 worker_threads.append(worker)
                 worker.start()
-            if proc.stdin is not None:
-                try:
-                    with write_lock:
-                        dispatch_ready_replies(bridge, proc.stdin)
-                except Exception as exc:  # noqa: BLE001
-                    _emit_jsonl(sys.stderr, {"type": "dispatch_error", "error": type(exc).__name__})
+            if proc.stdin is not None and (reply_thread is None or not reply_thread.is_alive()):
+                def _dispatch_replies() -> None:
+                    try:
+                        dispatch_ready_replies(
+                            bridge,
+                            proc.stdin,
+                            tts_fn=reply_tts_fn,
+                            write_lock=write_lock,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        _emit_jsonl(sys.stderr, {"type": "dispatch_error", "error": type(exc).__name__})
+
+                reply_thread = threading.Thread(target=_dispatch_replies, daemon=True)
+                reply_thread.start()
             if eof and proc.poll() is not None and not worker_threads:
                 break
     finally:
@@ -1848,6 +2097,8 @@ def supervise_sidecar(
         _stop_proc()
         for t in worker_threads:
             t.join(timeout=1.5)
+        if reply_thread is not None:
+            reply_thread.join(timeout=1.5)
         manager.mark_stopped(stop_reason, clear_temp=True)
     return {
         "returncode": int(proc.returncode or 0),
@@ -1859,22 +2110,36 @@ def serve_stdio(
     environ: Mapping[str, str] | None = None,
     *,
     bridge_dir: Path | None = None,
+    public_status_path: Path | None = None,
     max_session_s: int = DEFAULT_MAX_SESSION_S,
     auto_leave_grace_s: int = DEFAULT_AUTO_LEAVE_GRACE_S,
     model: str = DEFAULT_MODEL,
 ) -> int:
     """Run preflight (incl. Node >= 22, node_modules, ffmpeg), then supervise sidecar with minimal env."""
     env = os.environ if environ is None else environ
+    bdir = DEFAULT_BRIDGE_DIR if bridge_dir is None else Path(bridge_dir)
+    pub_path = _resolve_public_status_path(bdir, env) if public_status_path is None else Path(public_status_path)
+    mgr = VoiceSessionManager(bdir, public_status_path=pub_path)
+    mgr.write_public_status("starting", model=model, preflight_errors=[])
     report = run_preflight(env, model=model, check_runtime_deps=True)
     if not report["ok"]:
-        _emit_jsonl(sys.stderr, {"type": "preflight_failed", "errors": report["errors"]})
+        err_codes = extract_error_codes(report["errors"])
+        mgr.write_public_status(
+            "preflight_failed",
+            model=model,
+            node_version=str(report.get("node_version") or ""),
+            preflight_errors=err_codes,
+        )
+        _emit_jsonl(sys.stderr, {"type": "preflight_failed", "errors": err_codes})
         return 2
     if max_session_s < 1 or max_session_s > MAX_ALLOWED_SESSION_S:
+        mgr.write_public_status("failed", model=model, preflight_errors=["invalid_max_session_s"])
         _emit_jsonl(sys.stderr, {"type": "invalid_max_session_s", "max_session_s": max_session_s})
         return 2
 
     sidecar = ROOT / "tools" / "discord_voice" / "sidecar.mjs"
     if not sidecar.exists():
+        mgr.write_public_status("failed", model=model, preflight_errors=["sidecar_missing"])
         _emit_jsonl(sys.stderr, {"type": "sidecar_missing", "path": str(sidecar)})
         return 2
 
@@ -1889,7 +2154,7 @@ def serve_stdio(
     )
     res = supervise_sidecar(
         proc,
-        bridge_dir=bridge_dir,
+        bridge_dir=bdir,
         environ=env,
         model=model,
         max_session_s=max_session_s,
@@ -1925,6 +2190,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     start_p = sub.add_parser("start", help="Start org-discord-voice.service on demand (COS-callable)")
     start_p.add_argument("--bridge-dir", default=str(DEFAULT_BRIDGE_DIR))
+    start_p.add_argument("--wait-s", type=float, default=DEFAULT_START_WAIT_S)
     start_p.add_argument("--json", action="store_true")
 
     stop_p = sub.add_parser("stop", help="Crash-safe stop for the voice room session (COS-callable)")
@@ -1981,7 +2247,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "start":
         mgr = VoiceSessionManager(Path(args.bridge_dir))
-        res = mgr.start_session()
+        res = mgr.start_session(wait_s=args.wait_s)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 2
 

@@ -60,6 +60,25 @@ REQUIRED_SIDECAR_PACKAGES = (
 )
 SYSTEMD_UNIT_NAME = "org-discord-voice.service"
 SYSTEMCTL_BIN = "/usr/bin/systemctl"
+SUDO_BIN = "/usr/bin/sudo"
+COS_SYSTEMD_USER = "sompong"
+PUBLIC_STATUS_PATH = Path("/run/org-discord-voice/status.json")
+DEFAULT_START_WAIT_S = 15.0
+PUBLIC_STATUS_KEYS = frozenset({
+    "state",
+    "unit",
+    "updated_at",
+    "session_id",
+    "started_at",
+    "deadline_ts",
+    "max_session_s",
+    "auto_leave_grace_s",
+    "stop_reason",
+    "preflight_errors",
+    "model",
+    "node_version",
+})
+_SAFE_ERROR_CODE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
 DEFAULT_FALLBACK_ERROR_THAI = "ระบบขัดข้องชั่วคราวครับ ลองถามใหม่อีกครั้งนะครับ"
 STT_PROVIDER_POLICY: dict[str, str] = {
     "provider": "google-gemini-generateContent",
@@ -286,6 +305,66 @@ def read_private_json(path: Path) -> dict[str, Any] | None:
     if not isinstance(data, dict):
         raise VoiceCircuitBreakerError(f"invalid_json_object: {path.name}")
     return data
+
+
+def extract_error_codes(errors: Sequence[Any]) -> list[str]:
+    """Extract safe machine-readable snake_case error codes (never secret values)."""
+    codes: list[str] = []
+    for item in errors:
+        head = str(item or "").split(":", 1)[0].strip().lower()
+        code = head if _SAFE_ERROR_CODE_RE.fullmatch(head) else "preflight_error"
+        if code not in codes:
+            codes.append(code)
+    return codes
+
+
+def write_public_status_json(path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Atomically write allow-listed non-secret status JSON with 0644 perms (O_NOFOLLOW).
+
+    Lives outside `state/voice-bridge/` (e.g. `/run/org-discord-voice/status.json`) so COS
+    (`sompong`, uid 994) can read start/stop state without loosening the 0700 bridge folder.
+    """
+    path = Path(path)
+    if path.is_symlink():
+        raise VoiceCircuitBreakerError(f"symlink_refused: {path.name}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.parent.is_symlink():
+        raise VoiceCircuitBreakerError(f"symlink_dir_refused: {path.parent.name}")
+    filtered: dict[str, Any] = {}
+    for key in PUBLIC_STATUS_KEYS:
+        if key not in payload:
+            continue
+        val = payload[key]
+        if key == "preflight_errors":
+            filtered[key] = extract_error_codes(val) if isinstance(val, (list, tuple)) else []
+        elif isinstance(val, (str, int, float, bool)) or val is None:
+            filtered[key] = val
+    filtered.setdefault("updated_at", _utc_now_iso())
+    raw = (json.dumps(filtered, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    if tmp.is_symlink():
+        raise VoiceCircuitBreakerError(f"symlink_tmp_refused: {tmp.name}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(tmp, flags, 0o644)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise VoiceCircuitBreakerError(f"symlink_refused: {tmp.name}") from None
+        raise
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+        os.replace(tmp, path)
+        try:
+            os.chmod(path, 0o644)
+        except OSError:
+            pass
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    return filtered
 
 
 def append_private_jsonl(path: Path, payload: Mapping[str, Any]) -> None:
