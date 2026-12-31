@@ -15,6 +15,7 @@ import {
 } from './floor_lock.mjs';
 import {
   attachCeoAudioReceiver,
+  createOpusDecoderOrThrow,
   handleControlMessage,
   handleVoiceStateChange,
   joinReadyExecutiveBots,
@@ -661,4 +662,158 @@ test('Mouth streaming speak_stream_start/chunk/end/cancel and ceo_left voiceStat
     true,
   );
   assert.deepEqual(leftEvents, [{ type: 'ceo_left', userId: CEO_ID, channelId: VOICE_CH_ID, tsMs: 9999 }]);
+});
+
+test('Item 1: createOpusDecoderOrThrow fails hard without codec, and decodes real Opus packet when installed', async (t) => {
+  assert.throws(
+    () => createOpusDecoderOrThrow({}),
+    /opus_decoder_unavailable/,
+  );
+  assert.throws(
+    () =>
+      createOpusDecoderOrThrow({
+        opus: {
+          Decoder: class BrokenDecoder {
+            constructor() {
+              throw new Error("Cannot find module '@discordjs/opus'");
+            }
+          },
+        },
+      }),
+    /opus_decoder_unavailable/,
+  );
+
+  let opusscriptMod;
+  let prismMod;
+  try {
+    opusscriptMod = await import('opusscript');
+    prismMod = await import('prism-media');
+  } catch {
+    t.skip('node_modules/opusscript not installed in offline box (run npm --prefix tools/discord_voice install --omit=dev)');
+    return;
+  }
+  const OpusScript = opusscriptMod.default ?? opusscriptMod;
+  const encoder = new OpusScript(48000, 2, OpusScript.Application.VOIP);
+  const pcm = makePcm16StereoFrame({ durationMs: 20, sampleRate: 48000, amplitude: 6000 });
+  const encoded = encoder.encode(pcm, 960);
+  const decoder = createOpusDecoderOrThrow(prismMod.default ?? prismMod, { rate: 48000, channels: 2, frameSize: 960 });
+  const decoded = await new Promise((resolve, reject) => {
+    const out = [];
+    decoder.on('data', (b) => out.push(b));
+    decoder.on('error', reject);
+    decoder.on('end', () => resolve(Buffer.concat(out)));
+    decoder.write(encoded);
+    decoder.end();
+  });
+  assert.ok(decoded.length >= 960 * 2 * 2);
+});
+
+test('Item 2 + 8: SpeakingMap 100ms end during 300ms pause keeps ONE utterance and holds CEO floor', async () => {
+  const events = [];
+  const speaking = new EventEmitter();
+  const opusStream = new PassThrough();
+  let subscriptions = 0;
+  const floorLock = new FloorLock();
+  const conn = {
+    receiver: {
+      speaking,
+      subscribe: () => {
+        subscriptions += 1;
+        return opusStream;
+      },
+    },
+  };
+  const speechFrame = makePcm16StereoFrame({ durationMs: 20, amplitude: 6500 });
+  const silenceFrame = makePcm16StereoFrame({ durationMs: 20, amplitude: 0 });
+  const capture = createCeoAudioCapture({
+    ceoUserId: CEO_ID,
+    knownBotIds: [BOT_COS_ID],
+    silenceMs: 700,
+    minSpeechMs: 60,
+    rmsThreshold: 350,
+    nowMs: () => 1700000002000,
+    emit: (e) => events.push(e),
+  });
+  const opusDecoderFactory = () =>
+    new Transform({
+      transform(chunk, _enc, cb) {
+        cb(null, chunk.toString('ascii') === 'S' ? speechFrame : silenceFrame);
+      },
+    });
+
+  attachCeoAudioReceiver(conn, {
+    ceoUserId: CEO_ID,
+    knownBotIds: [BOT_COS_ID],
+    floorLock,
+    audioCapture: capture,
+    opusDecoderFactory,
+    silenceMs: 700,
+    emit: (e) => events.push(e),
+    nowMs: () => 1700000002000,
+  });
+
+  // First half of sentence (100ms speech).
+  speaking.emit('start', CEO_ID);
+  for (let i = 0; i < 5; i += 1) opusStream.write(Buffer.from('S'));
+  // SpeakingMap fires 'end' after 100ms pause; must NOT flush or release CEO floor.
+  speaking.emit('end', CEO_ID);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(events.filter((e) => e.type === 'ceo_utterance').length, 0);
+  assert.equal(floorLock.state().holder, 'ceo');
+  assert.equal(floorLock.requestAgentFloor('cos').granted, false);
+
+  // 300ms mid-sentence pause (15 x 20ms silence frames) then resume speaking.
+  for (let i = 0; i < 15; i += 1) opusStream.write(Buffer.from('Z'));
+  speaking.emit('start', CEO_ID);
+  for (let i = 0; i < 5; i += 1) opusStream.write(Buffer.from('S'));
+  // End via AfterSilence (stream closes after 700ms silence).
+  opusStream.end();
+  await new Promise((r) => setTimeout(r, 30));
+
+  const utterances = events.filter((e) => e.type === 'ceo_utterance');
+  assert.equal(utterances.length, 1);
+  assert.equal(utterances[0].eosReason, 'after_silence');
+  assert.ok(utterances[0].speechMs >= 200);
+  assert.equal(subscriptions, 1);
+  assert.equal(events.filter((e) => e.type === 'ceo_speaking_start').length, 1);
+  assert.equal(floorLock.state().holder, null);
+});
+
+test('Item 7: async sendText rejection is caught and emits send_text_error without unhandled rejection', async () => {
+  const events = [];
+  const unhandled = [];
+  const onUnhandled = (err) => unhandled.push(err);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const res = handleControlMessage(
+      { type: 'post_text', role: 'cos', text: 'hello' },
+      {
+        floorLock: new FloorLock(),
+        emit: (e) => events.push(e),
+        sendText: async () => {
+          throw new TypeError('Missing Permissions');
+        },
+      },
+    );
+    assert.equal(res.handled, true);
+    await new Promise((r) => setTimeout(r, 25));
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+  assert.equal(unhandled.length, 0);
+  assert.deepEqual(
+    events.filter((e) => e.type === 'send_text_error'),
+    [{ type: 'send_text_error', role: 'cos', error: 'TypeError' }],
+  );
+});
+
+test('Item 9: handleVoiceStateChange emits ceo_joined when CEO re-enters voice room', () => {
+  const events = [];
+  const res = handleVoiceStateChange(
+    { id: CEO_ID, channelId: null },
+    { id: CEO_ID, channelId: VOICE_CH_ID },
+    { voiceChannelId: VOICE_CH_ID, ceoUserId: CEO_ID, nowMs: () => 12345, emit: (e) => events.push(e) },
+  );
+  assert.equal(res.ceoJoined, true);
+  assert.deepEqual(events, [{ type: 'ceo_joined', userId: CEO_ID, channelId: VOICE_CH_ID, tsMs: 12345 }]);
 });

@@ -38,18 +38,25 @@ from lib.discord_voice_guard import (  # noqa: E402
     CXO_WAKE_COOLDOWN_S,
     DEFAULT_AUTO_LEAVE_GRACE_S,
     DEFAULT_BRIDGE_DIR,
+    DEFAULT_FALLBACK_ERROR_THAI,
     DEFAULT_MAX_SESSION_S,
+    DEFAULT_NODE_V22_BIN,
     GEMINI_API_HOST,
     MAX_ALLOWED_SESSION_S,
     MAX_CONTEXT_TURNS,
+    MIN_NODE_MAJOR,
     MONTHLY_LIST_CREDIT_CAP_USD,
     REAL_CASH_CAP_USD,
+    REQUIRED_SIDECAR_PACKAGES,
     STT_PROVIDER_POLICY,
+    SYSTEMCTL_BIN,
+    SYSTEMD_UNIT_NAME,
     VOICE_SYSTEM_PROMPT,
     ConversationWindow,
     HourlyCallLimiter,
     MonthlyBudgetTracker,
     VoiceCircuitBreakerError,
+    build_thinking_config,
     can_wake_cxo,
     check_host_fill_for_voice,
     check_voice_action_boundary,
@@ -75,6 +82,23 @@ DEFAULT_PROVIDER = "google-gemini"
 DEFAULT_TRANSPORT_URL = "wss://gateway.discord.gg/?v=10&encoding=json"
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_ROLE_RE = re.compile(r"^(?:coo|cos|cto|cmo|cgo|cfo)$")
+_NODE_VER_RE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
+_SIDECAR_ENV_ALLOWLIST = (
+    "PATH",
+    "HOME",
+    "TZ",
+    "NODE_ENV",
+    "DISCORD_GUILD_ID",
+    "DISCORD_VOICE_CHANNEL_ID",
+    "DISCORD_EXEC_TEXT_CHANNEL_ID",
+    "DISCORD_CEO_USER_ID",
+    "DISCORD_COS_BOT_TOKEN",
+    "DISCORD_CTO_BOT_TOKEN",
+    "DISCORD_CMO_BOT_TOKEN",
+    "DISCORD_CGO_BOT_TOKEN",
+    "DISCORD_CFO_BOT_TOKEN",
+    "DISCORD_VOICE_SILENCE_MS",
+)
 _STT_PROMPT = (
     "Transcribe the spoken Thai or English speech verbatim. "
     "Return only the spoken words, or an empty string if silent."
@@ -497,6 +521,93 @@ def synthesize_edge_tts(
     return target
 
 
+def resolve_node_binary(
+    environ: Mapping[str, str] | None = None,
+    *,
+    which_fn: Callable[[str], str | None] = shutil.which,
+) -> str:
+    """Prefer explicit DISCORD_VOICE_NODE_BIN, then /opt/node-v22/bin/node, then PATH."""
+    env = os.environ if environ is None else environ
+    explicit = str(env.get("DISCORD_VOICE_NODE_BIN") or "").strip()
+    if explicit:
+        return explicit
+    if os.name != "nt" and Path(DEFAULT_NODE_V22_BIN).exists():
+        return DEFAULT_NODE_V22_BIN
+    return which_fn("node") or DEFAULT_NODE_V22_BIN
+
+
+def build_sidecar_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Pass only Discord bot tokens, Discord IDs, and minimal runtime vars to the Node sidecar.
+
+    Explicitly excludes Gemini API keys, ORG_DB_URL, Infisical creds, and unrelated host env.
+    """
+    env = os.environ if environ is None else environ
+    minimal: dict[str, str] = {}
+    for key in _SIDECAR_ENV_ALLOWLIST:
+        val = env.get(key)
+        if val is not None and str(val) != "":
+            minimal[key] = str(val)
+    if os.name != "nt":
+        v22_dir = str(Path(DEFAULT_NODE_V22_BIN).parent)
+        cur_path = minimal.get("PATH") or "/usr/local/bin:/usr/bin:/bin"
+        if v22_dir not in cur_path.split(os.pathsep):
+            minimal["PATH"] = f"{v22_dir}{os.pathsep}{cur_path}"
+    return minimal
+
+
+def check_node_version(
+    node_bin: str,
+    *,
+    runner: Callable[..., Any] = subprocess.run,
+) -> str:
+    """Verify node_bin exists and is >= MIN_NODE_MAJOR (Contabo default `node` is v20)."""
+    try:
+        res = runner([node_bin, "--version"], check=False, capture_output=True, text=True, timeout=5)
+    except OSError as exc:
+        raise VoiceCircuitBreakerError(f"node_missing: {node_bin} ({type(exc).__name__})") from None
+    rc = getattr(res, "returncode", 1)
+    ver_str = (getattr(res, "stdout", "") or "").strip()
+    if rc != 0:
+        raise VoiceCircuitBreakerError(f"node_check_failed: {node_bin} rc={rc}")
+    m = _NODE_VER_RE.search(ver_str)
+    if not m:
+        raise VoiceCircuitBreakerError(f"node_version_unparseable: {ver_str!r}")
+    major = int(m.group(1))
+    if major < MIN_NODE_MAJOR:
+        raise VoiceCircuitBreakerError(f"node_version_too_old: {ver_str} < {MIN_NODE_MAJOR}")
+    return ver_str
+
+
+def check_sidecar_deps(root: Path = ROOT) -> list[str]:
+    """Verify required Node sidecar packages (including opusscript) are installed."""
+    nm = Path(root) / "tools" / "discord_voice" / "node_modules"
+    if not nm.is_dir():
+        raise VoiceCircuitBreakerError("sidecar_node_modules_missing")
+    missing = [pkg for pkg in REQUIRED_SIDECAR_PACKAGES if not (nm / pkg).exists()]
+    if missing:
+        raise VoiceCircuitBreakerError(f"sidecar_packages_missing: {','.join(missing)}")
+    return list(REQUIRED_SIDECAR_PACKAGES)
+
+
+def check_ffmpeg(
+    environ: Mapping[str, str] | None = None,
+    *,
+    which_fn: Callable[[str], str | None] = shutil.which,
+) -> str:
+    """Verify ffmpeg binary is present for audio transcoding."""
+    env = os.environ if environ is None else environ
+    found = which_fn("ffmpeg")
+    if not found and os.name != "nt" and Path("/usr/bin/ffmpeg").exists():
+        found = "/usr/bin/ffmpeg"
+    if not found:
+        explicit = str(env.get("FFMPEG_BIN") or "").strip()
+        if explicit and Path(explicit).exists():
+            found = explicit
+    if not found:
+        raise VoiceCircuitBreakerError("ffmpeg_missing")
+    return found
+
+
 def run_preflight(
     environ: Mapping[str, str] | None = None,
     *,
@@ -505,8 +616,13 @@ def run_preflight(
     provider: str = DEFAULT_PROVIDER,
     transport_url: str = DEFAULT_TRANSPORT_URL,
     usage_path: Path | None = None,
+    check_runtime_deps: bool = True,
+    sidecar_root: Path | None = None,
+    node_bin: str | None = None,
+    runner: Callable[..., Any] = subprocess.run,
+    which_fn: Callable[[str], str | None] = shutil.which,
 ) -> dict[str, Any]:
-    """Validate all 6 CFO circuit breakers without revealing any secret values."""
+    """Validate all 7 CFO/security circuit breakers and runtime deps without revealing secrets."""
     env = os.environ if environ is None else environ
     errors: list[str] = []
     checks: dict[str, bool] = {}
@@ -573,12 +689,26 @@ def run_preflight(
         checks["breaker7_guild_channel_isolation"] = False
         errors.append(str(exc))
 
+    resolved_node = node_bin or resolve_node_binary(env, which_fn=which_fn)
+    node_version = ""
+    if check_runtime_deps:
+        try:
+            node_version = check_node_version(resolved_node, runner=runner)
+            check_sidecar_deps(ROOT if sidecar_root is None else sidecar_root)
+            check_ffmpeg(env, which_fn=which_fn)
+            checks["runtime_deps"] = True
+        except VoiceCircuitBreakerError as exc:
+            checks["runtime_deps"] = False
+            errors.append(str(exc))
+
     return {
         "ok": all(checks.values()) and not errors,
         "checks": checks,
         "errors": errors,
         "model": model,
         "provider": provider,
+        "node_bin": resolved_node,
+        "node_version": node_version,
         "roster_roles": roster_roles,
         "ears": ears,
         "max_context_turns": MAX_CONTEXT_TURNS,
@@ -589,9 +719,20 @@ def run_preflight(
     }
 
 
-def _emit_jsonl(stream: Any, payload: Mapping[str, Any]) -> None:
-    stream.write(json.dumps(dict(payload), ensure_ascii=False) + "\n")
-    stream.flush()
+def _emit_jsonl(
+    stream: Any,
+    payload: Mapping[str, Any],
+    *,
+    write_lock: threading.Lock | None = None,
+) -> None:
+    line = json.dumps(dict(payload), ensure_ascii=False) + "\n"
+    if write_lock is not None:
+        with write_lock:
+            stream.write(line)
+            stream.flush()
+    else:
+        stream.write(line)
+        stream.flush()
 
 
 def _wav_duration_seconds(audio_bytes: bytes, mime_type: str = "audio/wav") -> float:
@@ -631,6 +772,7 @@ def _gemini_usage_cost_usd(
     if isinstance(usage, dict):
         prompt_tok = int(usage.get("promptTokenCount") or 0)
         cand_tok = int(usage.get("candidatesTokenCount") or 0)
+        thoughts_tok = int(usage.get("thoughtsTokenCount") or 0)
         aud_tok = 0
         details = usage.get("promptTokensDetails")
         if isinstance(details, list):
@@ -642,6 +784,7 @@ def _gemini_usage_cost_usd(
             model,
             input_tokens=text_in_tok,
             output_tokens=cand_tok,
+            thoughts_tokens=thoughts_tok,
             audio_tokens=aud_tok,
             audio_seconds=audio_seconds if aud_tok == 0 else 0.0,
             output_chars=output_chars if cand_tok == 0 else 0,
@@ -721,7 +864,11 @@ def transcribe_ceo_audio(
                 ],
             }
         ],
-        "generationConfig": {"temperature": 0.0, "maxOutputTokens": 200},
+        "generationConfig": {
+            "temperature": 0.0,
+            "maxOutputTokens": 384,
+            "thinkingConfig": build_thinking_config(clean_model),
+        },
     }
     headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
     transport = _default_post_json if post_json_fn is None else post_json_fn
@@ -752,6 +899,7 @@ def stream_voice_answer(
     budget: MonthlyBudgetTracker | None = None,
     limiter: HourlyCallLimiter | None = None,
     stream_post_fn: Callable[[str, Mapping[str, str], Mapping[str, Any], float], Iterator[dict[str, Any]]] | None = None,
+    cancel_event: threading.Event | None = None,
     timeout_s: float = 25.0,
     now_ts: float | None = None,
 ) -> dict[str, Any]:
@@ -808,7 +956,11 @@ def stream_voice_answer(
     body = {
         "system_instruction": {"parts": [{"text": VOICE_SYSTEM_PROMPT}]},
         "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-        "generationConfig": {"temperature": 0.4, "maxOutputTokens": 240},
+        "generationConfig": {
+            "temperature": 0.4,
+            "maxOutputTokens": 512,
+            "thinkingConfig": build_thinking_config(clean_model),
+        },
     }
     headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
     transport = _default_stream_sse if stream_post_fn is None else stream_post_fn
@@ -816,7 +968,11 @@ def stream_voice_answer(
     first_token_ms: float | None = None
     chunks: list[str] = []
     last_payload: dict[str, Any] = {}
+    cancelled = False
     for event in transport(url, headers, body, timeout_s):
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
+            break
         last_payload = event
         piece = _extract_gemini_text(event)
         if piece:
@@ -828,11 +984,23 @@ def stream_voice_answer(
     spoken_text = sanitize_spoken_thai(full_text)
     cost_usd = _gemini_usage_cost_usd(last_payload, clean_model, output_chars=len(full_text))
     tracker.record_call(cost_usd, now_ts=now_ts)
+    if cancelled:
+        return {
+            "blocked_action": False,
+            "cancelled": True,
+            "spoken_text": "",
+            "full_text": "",
+            "llm_first_token_ms": first_token_ms if first_token_ms is not None else llm_total_ms,
+            "llm_total_ms": llm_total_ms,
+            "cost_usd": cost_usd,
+            "model": clean_model,
+        }
     win.add_turn("ceo", clean_text)
     if spoken_text:
         win.add_turn("cos", spoken_text)
     return {
         "blocked_action": False,
+        "cancelled": False,
         "spoken_text": spoken_text,
         "full_text": full_text or spoken_text,
         "llm_first_token_ms": first_token_ms if first_token_ms is not None else llm_total_ms,
@@ -892,8 +1060,9 @@ def stream_edge_tts_to_sidecar(
     *,
     chunk_iter_fn: Callable[[str, str], Iterator[bytes]] | None = None,
     cancel_event: threading.Event | None = None,
+    write_lock: threading.Lock | None = None,
 ) -> dict[str, Any]:
-    """Emit speak_stream_start/chunk/end (or cancel on barge-in) to the Node sidecar."""
+    """Emit speak_stream_start/chunk/end (always cancel on barge-in or error) to the Node sidecar."""
     clean_text = sanitize_spoken_thai(text)
     if not clean_text:
         return {"first_audio_ms": 0.0, "chunks": 0, "bytes": 0, "cancelled": False}
@@ -903,33 +1072,51 @@ def stream_edge_tts_to_sidecar(
     chunks = 0
     total_bytes = 0
     cancelled = False
+    ended = False
 
     _emit_jsonl(
         out_stream,
         {"type": "speak_stream_start", "role": role, "turnId": turn_id, "text": clean_text},
+        write_lock=write_lock,
     )
-    for chunk in iterator_fn(clean_text, role):
-        if cancel_event is not None and cancel_event.is_set():
-            cancelled = True
-            _emit_jsonl(out_stream, {"type": "speak_stream_cancel", "role": role, "turnId": turn_id})
-            break
-        if not chunk:
-            continue
-        if first_audio_ms is None:
-            first_audio_ms = round((time.monotonic() - t0) * 1000.0, 2)
-        chunks += 1
-        total_bytes += len(chunk)
-        _emit_jsonl(
-            out_stream,
-            {
-                "type": "speak_stream_chunk",
-                "role": role,
-                "turnId": turn_id,
-                "chunkB64": base64.b64encode(chunk).decode("ascii"),
-            },
-        )
-    if not cancelled:
-        _emit_jsonl(out_stream, {"type": "speak_stream_end", "role": role, "turnId": turn_id})
+    try:
+        for chunk in iterator_fn(clean_text, role):
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
+            if not chunk:
+                continue
+            if first_audio_ms is None:
+                first_audio_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            chunks += 1
+            total_bytes += len(chunk)
+            _emit_jsonl(
+                out_stream,
+                {
+                    "type": "speak_stream_chunk",
+                    "role": role,
+                    "turnId": turn_id,
+                    "chunkB64": base64.b64encode(chunk).decode("ascii"),
+                },
+                write_lock=write_lock,
+            )
+        if not cancelled:
+            _emit_jsonl(
+                out_stream,
+                {"type": "speak_stream_end", "role": role, "turnId": turn_id},
+                write_lock=write_lock,
+            )
+            ended = True
+    finally:
+        if not ended:
+            try:
+                _emit_jsonl(
+                    out_stream,
+                    {"type": "speak_stream_cancel", "role": role, "turnId": turn_id},
+                    write_lock=write_lock,
+                )
+            except Exception:  # noqa: BLE001 -- pipe may already be closed
+                pass
     return {
         "first_audio_ms": first_audio_ms if first_audio_ms is not None else round((time.monotonic() - t0) * 1000.0, 2),
         "chunks": chunks,
@@ -965,34 +1152,75 @@ def _pid_alive(pid: int | None) -> bool:
         return False
 
 
-def _terminate_pid(
+def _read_proc_identity(pid: int | None) -> dict[str, Any] | None:
+    """Read Linux /proc/<pid>/stat field 22 (starttime) and /proc/<pid>/cmdline."""
+    if not isinstance(pid, int) or pid <= 0 or os.name == "nt":
+        return None
+    proc_dir = Path(f"/proc/{pid}")
+    try:
+        stat_raw = (proc_dir / "stat").read_text(encoding="utf-8", errors="replace")
+        rparen = stat_raw.rfind(")")
+        if rparen < 0:
+            return None
+        fields_after = stat_raw[rparen + 2 :].split()
+        # After comm `)`: index 0 is state (field 3), so field 22 (starttime) is index 19.
+        if len(fields_after) <= 19:
+            return None
+        start_time = fields_after[19]
+        cmd_raw = (proc_dir / "cmdline").read_bytes()
+        cmdline = " ".join(part for part in cmd_raw.decode("utf-8", errors="replace").split("\x00") if part)
+    except OSError:
+        return None
+    if not start_time or not cmdline:
+        return None
+    return {"pid": pid, "start_time": start_time, "cmdline": cmdline}
+
+
+def _identity_matches(expected: Mapping[str, Any] | None, actual: Mapping[str, Any] | None) -> bool:
+    if not isinstance(expected, Mapping) or not isinstance(actual, Mapping):
+        return False
+    exp_st = str(expected.get("start_time") or "").strip()
+    exp_cmd = str(expected.get("cmdline") or "").strip()
+    act_st = str(actual.get("start_time") or "").strip()
+    act_cmd = str(actual.get("cmdline") or "").strip()
+    if not exp_st or not exp_cmd or not act_st or not act_cmd:
+        return False
+    return exp_st == act_st and exp_cmd == act_cmd
+
+
+def _terminate_verified_pid(
     pid: int | None,
+    expected_identity: Mapping[str, Any] | None,
     *,
     timeout_s: float = 3.0,
     kill_fn: Callable[[int, int], Any] = os.kill,
     alive_fn: Callable[[int | None], bool] = _pid_alive,
+    identity_fn: Callable[[int | None], dict[str, Any] | None] = _read_proc_identity,
     sleep_fn: Callable[[float], Any] = time.sleep,
-) -> bool:
-    """Terminate a PID if alive; returns True if it was alive, never fails if already dead."""
+) -> dict[str, Any]:
+    """Terminate a PID only if /proc start_time and cmdline match expected_identity."""
     if not isinstance(pid, int) or pid <= 0 or not alive_fn(pid):
-        return False
+        return {"was_alive": False, "signaled": False, "identity_mismatch": False}
+    actual = identity_fn(pid)
+    if not _identity_matches(expected_identity, actual):
+        return {"was_alive": True, "signaled": False, "identity_mismatch": True}
     try:
         kill_fn(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return False
-    except OSError:
-        return False
+    except (ProcessLookupError, OSError):
+        return {"was_alive": False, "signaled": False, "identity_mismatch": False}
     deadline = time.monotonic() + max(0.0, float(timeout_s))
     while time.monotonic() < deadline:
         if not alive_fn(pid):
-            return True
+            return {"was_alive": True, "signaled": True, "identity_mismatch": False}
         sleep_fn(0.05)
     if alive_fn(pid):
-        try:
-            kill_fn(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
-        except (ProcessLookupError, OSError):
-            pass
-    return True
+        recheck = identity_fn(pid)
+        if _identity_matches(expected_identity, recheck):
+            try:
+                kill_fn(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+            except (ProcessLookupError, OSError):
+                pass
+    return {"was_alive": True, "signaled": True, "identity_mismatch": False}
 
 
 def _clear_tts_temp_files(bridge_dir: Path) -> int:
@@ -1011,21 +1239,23 @@ def _clear_tts_temp_files(bridge_dir: Path) -> int:
 
 
 class VoiceSessionManager:
-    """On-demand session state & crash-safe stop controller (`state/voice-bridge/session.json`)."""
+    """On-demand systemd session controller & PID-verified crash-safe stop (`state/voice-bridge/session.json`)."""
 
-    def __init__(self, bridge_dir: Path | None = None) -> None:
+    def __init__(self, bridge_dir: Path | None = None, *, unit_name: str = SYSTEMD_UNIT_NAME) -> None:
         self.bridge_dir = DEFAULT_BRIDGE_DIR if bridge_dir is None else Path(bridge_dir)
         self.session_path = self.bridge_dir / "session.json"
+        self.unit_name = unit_name
 
     def status(self, *, alive_fn: Callable[[int | None], bool] = _pid_alive) -> dict[str, Any]:
         rec = read_private_json(self.session_path)
         if not rec:
-            return {"state": "stopped", "pid": None, "sidecar_pid": None, "alive": False}
+            return {"state": "stopped", "pid": None, "sidecar_pid": None, "alive": False, "unit": self.unit_name}
         pid = rec.get("pid")
         spid = rec.get("sidecar_pid")
         bridge_alive = alive_fn(pid)
         sidecar_alive = alive_fn(spid)
         out = dict(rec)
+        out["unit"] = self.unit_name
         out["bridge_alive"] = bridge_alive
         out["sidecar_alive"] = sidecar_alive
         out["alive"] = bridge_alive or sidecar_alive
@@ -1041,15 +1271,20 @@ class VoiceSessionManager:
         max_session_s: int,
         auto_leave_grace_s: int,
         now_ts: float | None = None,
+        identity_fn: Callable[[int | None], dict[str, Any] | None] = _read_proc_identity,
     ) -> dict[str, Any]:
         if max_session_s < 1 or max_session_s > MAX_ALLOWED_SESSION_S:
             raise VoiceCircuitBreakerError(f"invalid_max_session_s: {max_session_s}")
         ts = time.time() if now_ts is None else float(now_ts)
+        spid = int(sidecar_pid) if isinstance(sidecar_pid, int) and sidecar_pid > 0 else None
         rec = {
             "state": "active",
+            "unit": self.unit_name,
             "session_id": f"vs-{int(ts * 1000)}",
             "pid": int(pid),
-            "sidecar_pid": int(sidecar_pid) if isinstance(sidecar_pid, int) and sidecar_pid > 0 else None,
+            "bridge_identity": identity_fn(int(pid)),
+            "sidecar_pid": spid,
+            "sidecar_identity": identity_fn(spid) if spid else None,
             "started_at": _utc_now_iso(),
             "started_ts": ts,
             "deadline_ts": ts + int(max_session_s),
@@ -1069,8 +1304,11 @@ class VoiceSessionManager:
         updated = {
             **rec,
             "state": "stopped",
+            "unit": self.unit_name,
             "pid": None,
+            "bridge_identity": None,
             "sidecar_pid": None,
+            "sidecar_identity": None,
             "stop_reason": str(reason),
             "stopped_at": _utc_now_iso(),
             "temp_files_removed": removed,
@@ -1082,99 +1320,110 @@ class VoiceSessionManager:
     def start_session(
         self,
         *,
-        environ: Mapping[str, str] | None = None,
-        max_session_s: int = DEFAULT_MAX_SESSION_S,
-        auto_leave_grace_s: int = DEFAULT_AUTO_LEAVE_GRACE_S,
-        preflight_fn: Callable[..., dict[str, Any]] = run_preflight,
-        popen_fn: Callable[..., Any] = subprocess.Popen,
-        alive_fn: Callable[[int | None], bool] = _pid_alive,
+        systemctl_bin: str = SYSTEMCTL_BIN,
+        systemctl_fn: Callable[..., Any] = subprocess.run,
     ) -> dict[str, Any]:
-        if max_session_s < 1 or max_session_s > MAX_ALLOWED_SESSION_S:
-            raise VoiceCircuitBreakerError(
-                f"invalid_max_session_s: must be 1..{MAX_ALLOWED_SESSION_S} (got {max_session_s})"
-            )
-        current = self.status(alive_fn=alive_fn)
-        if current.get("state") == "active" and current.get("bridge_alive"):
-            return {"ok": False, "reason": "already_active", "session": current}
-        report = preflight_fn(environ)
-        if not report.get("ok"):
-            return {"ok": False, "reason": "preflight_failed", "errors": report.get("errors", [])}
-        cmd = [
-            sys.executable,
-            str(ROOT / "tools" / "discord_voice_bridge.py"),
-            "serve",
-            "--max-session-s",
-            str(int(max_session_s)),
-            "--auto-leave-grace-s",
-            str(int(auto_leave_grace_s)),
-            "--bridge-dir",
-            str(self.bridge_dir),
-        ]
-        env = dict(os.environ if environ is None else environ)
-        proc = popen_fn(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=env,
-            start_new_session=True,
-        )
-        rec = self.mark_active(
-            pid=int(proc.pid),
-            sidecar_pid=None,
-            max_session_s=max_session_s,
-            auto_leave_grace_s=auto_leave_grace_s,
-        )
-        return {"ok": True, "session": rec}
+        """Start strictly via org-discord-voice.service so MemoryMax/CPUQuota/RuntimeMaxSec/Infisical apply."""
+        cmd = [systemctl_bin, "start", self.unit_name]
+        try:
+            res = systemctl_fn(cmd, check=False, capture_output=True, text=True, timeout=15)
+        except OSError as exc:
+            return {"ok": False, "reason": "systemctl_unavailable", "error": type(exc).__name__, "unit": self.unit_name}
+        rc = getattr(res, "returncode", 1)
+        if rc != 0:
+            err = (getattr(res, "stderr", "") or "").strip()[:240]
+            return {
+                "ok": False,
+                "reason": "systemctl_start_failed",
+                "returncode": int(rc),
+                "stderr": err,
+                "unit": self.unit_name,
+            }
+        return {"ok": True, "unit": self.unit_name, "action": "start", "state": "starting"}
 
     def stop_session(
         self,
         *,
         reason: str = "manual_stop",
         timeout_s: float = 3.0,
+        systemctl_bin: str = SYSTEMCTL_BIN,
+        systemctl_fn: Callable[..., Any] = subprocess.run,
+        use_systemctl: bool = True,
         kill_fn: Callable[[int, int], Any] = os.kill,
         alive_fn: Callable[[int | None], bool] = _pid_alive,
+        identity_fn: Callable[[int | None], dict[str, Any] | None] = _read_proc_identity,
         sleep_fn: Callable[[float], Any] = time.sleep,
     ) -> dict[str, Any]:
-        """Crash-safe stop: terminates sidecar and bridge independently; succeeds even if sidecar died."""
+        """Stop via systemctl first, then identity-verified fallback only (never kills recycled PIDs)."""
+        systemctl_rc: int | None = None
+        if use_systemctl:
+            try:
+                sres = systemctl_fn(
+                    [systemctl_bin, "stop", self.unit_name],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                systemctl_rc = int(getattr(sres, "returncode", 1))
+            except OSError:
+                systemctl_rc = None
+
         rec = read_private_json(self.session_path)
         if not rec:
             removed = _clear_tts_temp_files(self.bridge_dir)
             return {
                 "ok": True,
+                "unit": self.unit_name,
+                "systemctl_rc": systemctl_rc,
                 "state": "stopped",
                 "already_stopped": True,
                 "reason": reason,
                 "sidecar_was_alive": False,
                 "bridge_was_alive": False,
+                "sidecar_identity_mismatch": False,
+                "bridge_identity_mismatch": False,
                 "temp_files_removed": removed,
                 "ram_returned": True,
             }
+
         spid = rec.get("sidecar_pid")
-        bpid = rec.get("pid")
-        sidecar_was_alive = _terminate_pid(
+        s_res = _terminate_verified_pid(
             spid if isinstance(spid, int) else None,
+            rec.get("sidecar_identity"),
             timeout_s=timeout_s,
             kill_fn=kill_fn,
             alive_fn=alive_fn,
+            identity_fn=identity_fn,
             sleep_fn=sleep_fn,
         )
-        bridge_was_alive = False
+        bpid = rec.get("pid")
         if isinstance(bpid, int) and bpid != os.getpid():
-            bridge_was_alive = _terminate_pid(
+            b_res = _terminate_verified_pid(
                 bpid,
+                rec.get("bridge_identity"),
                 timeout_s=timeout_s,
                 kill_fn=kill_fn,
                 alive_fn=alive_fn,
+                identity_fn=identity_fn,
                 sleep_fn=sleep_fn,
             )
+        else:
+            b_res = {"was_alive": False, "signaled": False, "identity_mismatch": False}
+
         updated = self.mark_stopped(reason, clear_temp=True)
         return {
             "ok": True,
+            "unit": self.unit_name,
+            "systemctl_rc": systemctl_rc,
             "state": "stopped",
             "reason": reason,
-            "sidecar_was_alive": sidecar_was_alive,
-            "bridge_was_alive": bridge_was_alive,
+            "sidecar_was_alive": s_res["was_alive"],
+            "sidecar_signaled": s_res["signaled"],
+            "sidecar_identity_mismatch": s_res["identity_mismatch"],
+            "bridge_was_alive": b_res["was_alive"],
+            "bridge_signaled": b_res["signaled"],
+            "bridge_identity_mismatch": b_res["identity_mismatch"],
             "temp_files_removed": updated.get("temp_files_removed", 0),
             "ram_returned": True,
             "session": updated,
@@ -1197,6 +1446,7 @@ def process_ceo_utterance(
     llm_fn: Callable[..., dict[str, Any]] = stream_voice_answer,
     tts_stream_fn: Callable[..., dict[str, Any]] = stream_edge_tts_to_sidecar,
     cancel_event: threading.Event | None = None,
+    write_lock: threading.Lock | None = None,
     active_turns: dict[str, dict[str, Any]] | None = None,
     finalize_immediately: bool = False,
 ) -> dict[str, Any]:
@@ -1229,6 +1479,9 @@ def process_ceo_utterance(
         transcript = str(stt_res.get("text") or "").strip()
         stt_ms = float(stt_res.get("stt_ms") or 0.0)
 
+    if cancel_event is not None and cancel_event.is_set():
+        return {"ok": True, "dropped_barge_in": True, "turn_id": turn_id}
+
     if not transcript:
         return {"ok": False, "reason": "empty_transcript", "turn_id": turn_id}
 
@@ -1236,8 +1489,19 @@ def process_ceo_utterance(
     decision = check_voice_action_boundary(transcript)
     if decision.requires_run_card:
         spoken = sanitize_spoken_thai(decision.advisory_reply)
-        _emit_jsonl(out_stream, {"type": "post_text", "role": "cos", "text": decision.advisory_reply})
-        tts_res = tts_stream_fn(spoken, "cos", turn_id, out_stream, cancel_event=cancel_event)
+        _emit_jsonl(
+            out_stream,
+            {"type": "post_text", "role": "cos", "text": decision.advisory_reply},
+            write_lock=write_lock,
+        )
+        tts_res = tts_stream_fn(
+            spoken,
+            "cos",
+            turn_id,
+            out_stream,
+            cancel_event=cancel_event,
+            write_lock=write_lock,
+        )
         rec = {
             "turn_id": turn_id,
             "role": "cos",
@@ -1261,6 +1525,7 @@ def process_ceo_utterance(
             _emit_jsonl(
                 out_stream,
                 {"type": "post_text", "role": "cos", "text": f"Query {turn_id} parked for {role} ({res['reason']})."},
+                write_lock=write_lock,
             )
         return {"ok": True, "delegated_role": role, "turn_id": turn_id, "status": res["status"]}
 
@@ -1273,12 +1538,29 @@ def process_ceo_utterance(
         environ=environ,
         budget=budget,
         limiter=limiter,
+        cancel_event=cancel_event,
     )
+    if llm_res.get("cancelled") or (cancel_event is not None and cancel_event.is_set()):
+        return {"ok": True, "dropped_barge_in": True, "turn_id": turn_id}
+
     spoken_text = str(llm_res.get("spoken_text") or "").strip()
     full_text = str(llm_res.get("full_text") or spoken_text).strip()
     if full_text:
-        _emit_jsonl(out_stream, {"type": "post_text", "role": role, "text": full_text[:1950]})
-    tts_res = tts_stream_fn(spoken_text, role, turn_id, out_stream, cancel_event=cancel_event)
+        _emit_jsonl(
+            out_stream,
+            {"type": "post_text", "role": role, "text": full_text[:1950]},
+            write_lock=write_lock,
+        )
+    if cancel_event is not None and cancel_event.is_set():
+        return {"ok": True, "dropped_barge_in": True, "turn_id": turn_id}
+    tts_res = tts_stream_fn(
+        spoken_text,
+        role,
+        turn_id,
+        out_stream,
+        cancel_event=cancel_event,
+        write_lock=write_lock,
+    )
     rec = {
         "turn_id": turn_id,
         "role": role,
@@ -1339,12 +1621,14 @@ def supervise_sidecar(
     model: str = DEFAULT_MODEL,
     max_session_s: float = DEFAULT_MAX_SESSION_S,
     auto_leave_grace_s: float = DEFAULT_AUTO_LEAVE_GRACE_S,
-    poll_interval_s: float = 0.1,
+    poll_interval_s: float = 0.05,
     utterance_fn: Callable[..., dict[str, Any]] | None = None,
+    tts_stream_fn: Callable[..., dict[str, Any]] = stream_edge_tts_to_sidecar,
     monotonic_fn: Callable[[], float] = time.monotonic,
     time_fn: Callable[[], float] = time.time,
 ) -> dict[str, Any]:
-    """Supervise a running sidecar with an independent Python max-session timer & CEO-left auto-stop."""
+    """Supervise a running sidecar with worker-thread turns, barge-in, per-turn error recovery,
+    independent Python max-session timer, and CEO-left/CEO-joined auto-stop."""
     bdir = DEFAULT_BRIDGE_DIR if bridge_dir is None else Path(bridge_dir)
     manager = VoiceSessionManager(bdir)
     bridge = AdvisoryBridge(bdir)
@@ -1353,7 +1637,10 @@ def supervise_sidecar(
     limiter = HourlyCallLimiter()
     latency_path = bdir / "latency.jsonl"
     active_turns: dict[str, dict[str, Any]] = {}
-    cancel_event = threading.Event()
+    write_lock = threading.Lock()
+    state_lock = threading.Lock()
+    active_turn_cancel: list[threading.Event] = []
+    worker_threads: list[threading.Thread] = []
     deadline_event = threading.Event()
     stop_reason = "sidecar_exited"
     ceo_left_at: float | None = None
@@ -1367,12 +1654,74 @@ def supervise_sidecar(
         now_ts=time_fn(),
     )
 
-    def _stop_proc() -> None:
+    def _safe_emit_stdin(payload: Mapping[str, Any]) -> None:
+        if proc.stdin is None:
+            return
         try:
-            if proc.stdin is not None:
-                _emit_jsonl(proc.stdin, {"type": "shutdown"})
-        except Exception:  # noqa: BLE001 -- sidecar may already be hung/dead
+            _emit_jsonl(proc.stdin, payload, write_lock=write_lock)
+        except Exception:  # noqa: BLE001 -- sidecar pipe may already be closed
             pass
+
+    def _cancel_active_turn() -> None:
+        with state_lock:
+            for ev in active_turn_cancel:
+                ev.set()
+
+    def _handle_turn_worker(msg: Mapping[str, Any], turn_cancel: threading.Event) -> None:
+        turn_id = str(msg.get("turnId") or msg.get("query_id") or f"u-{int(time_fn() * 1000)}").strip()
+        if not _SAFE_ID_RE.fullmatch(turn_id):
+            turn_id = f"u-{int(time_fn() * 1000)}"
+        try:
+            if utterance_fn is not None:
+                utterance_fn(msg, proc.stdin, active_turns, turn_cancel, write_lock)
+            else:
+                process_ceo_utterance(
+                    msg,
+                    out_stream=proc.stdin,
+                    bridge=bridge,
+                    context_window=context_window,
+                    budget=budget,
+                    limiter=limiter,
+                    latency_path=latency_path,
+                    model=model,
+                    environ=environ,
+                    tts_stream_fn=tts_stream_fn,
+                    cancel_event=turn_cancel,
+                    write_lock=write_lock,
+                    active_turns=active_turns,
+                )
+        except Exception as exc:  # noqa: BLE001 -- keep room open across single-turn API/TTS failures
+            err_payload: dict[str, Any] = {
+                "type": "turn_error",
+                "turnId": turn_id,
+                "error": type(exc).__name__,
+            }
+            if isinstance(exc, urllib.error.HTTPError):
+                err_payload["status"] = int(exc.code)
+            _emit_jsonl(sys.stderr, err_payload)
+            _safe_emit_stdin({"type": "speak_stream_cancel", "role": "cos", "turnId": turn_id})
+            if isinstance(exc, VoiceCircuitBreakerError):
+                _safe_emit_stdin({"type": "post_text", "role": "cos", "text": f"Voice guard: {exc}"})
+            elif not turn_cancel.is_set():
+                try:
+                    tts_stream_fn(
+                        DEFAULT_FALLBACK_ERROR_THAI,
+                        "cos",
+                        f"{turn_id}-err",
+                        proc.stdin,
+                        cancel_event=turn_cancel,
+                        write_lock=write_lock,
+                    )
+                except Exception:  # noqa: BLE001 -- TTS itself may be down; always release floor
+                    _safe_emit_stdin({"type": "speak_stream_cancel", "role": "cos", "turnId": f"{turn_id}-err"})
+        finally:
+            with state_lock:
+                if turn_cancel in active_turn_cancel:
+                    active_turn_cancel.remove(turn_cancel)
+
+    def _stop_proc() -> None:
+        _cancel_active_turn()
+        _safe_emit_stdin({"type": "shutdown"})
         if proc.poll() is None:
             proc.terminate()
             try:
@@ -1382,6 +1731,7 @@ def supervise_sidecar(
 
     def _on_deadline() -> None:
         deadline_event.set()
+        _cancel_active_turn()
         if proc.poll() is None:
             try:
                 proc.terminate()
@@ -1420,6 +1770,7 @@ def supervise_sidecar(
     eof = False
     try:
         while True:
+            worker_threads[:] = [t for t in worker_threads if t.is_alive()]
             if sig_stop_event.is_set():
                 stop_reason = "signal_stop"
                 break
@@ -1429,8 +1780,8 @@ def supervise_sidecar(
             if ceo_left_at is not None and monotonic_fn() >= ceo_left_at + float(auto_leave_grace_s):
                 stop_reason = "ceo_left_auto_stop"
                 break
-            if proc.poll() is not None and line_q.empty():
-                stop_reason = "sidecar_exited"
+            if proc.poll() is not None and line_q.empty() and not worker_threads:
+                stop_reason = "max_session_reached" if (deadline_event.is_set() or monotonic_fn() >= mono_deadline) else "sidecar_exited"
                 break
             try:
                 raw_line = line_q.get(timeout=max(0.01, float(poll_interval_s)))
@@ -1438,8 +1789,8 @@ def supervise_sidecar(
                 continue
             if raw_line is None:
                 eof = True
-                if proc.poll() is not None:
-                    stop_reason = "sidecar_exited"
+                if proc.poll() is not None and not worker_threads:
+                    stop_reason = "max_session_reached" if (deadline_event.is_set() or monotonic_fn() >= mono_deadline) else "sidecar_exited"
                     break
                 continue
             raw = raw_line.strip()
@@ -1453,9 +1804,11 @@ def supervise_sidecar(
             if mtype == "ceo_left":
                 if ceo_left_at is None:
                     ceo_left_at = monotonic_fn()
+            elif mtype == "ceo_joined":
+                ceo_left_at = None
             elif mtype == "ceo_speaking_start":
                 ceo_left_at = None
-                cancel_event.set()
+                _cancel_active_turn()
             elif mtype == "played":
                 turn_id = str(msg.get("turnId") or "").strip()
                 pending = active_turns.pop(turn_id, None)
@@ -1466,30 +1819,24 @@ def supervise_sidecar(
                     record_latency_turn(latency_path, pending)
             elif mtype == "ceo_utterance":
                 ceo_left_at = None
-                cancel_event.clear()
-                try:
-                    if utterance_fn is not None:
-                        utterance_fn(msg, proc.stdin, active_turns)
-                    else:
-                        process_ceo_utterance(
-                            msg,
-                            out_stream=proc.stdin,
-                            bridge=bridge,
-                            context_window=context_window,
-                            budget=budget,
-                            limiter=limiter,
-                            latency_path=latency_path,
-                            model=model,
-                            environ=environ,
-                            cancel_event=cancel_event,
-                            active_turns=active_turns,
-                        )
-                except VoiceCircuitBreakerError as exc:
-                    if proc.stdin is not None:
-                        _emit_jsonl(proc.stdin, {"type": "post_text", "role": "cos", "text": f"Voice guard: {exc}"})
+                _cancel_active_turn()
+                turn_cancel = threading.Event()
+                with state_lock:
+                    active_turn_cancel.append(turn_cancel)
+                worker = threading.Thread(
+                    target=_handle_turn_worker,
+                    args=(msg, turn_cancel),
+                    daemon=True,
+                )
+                worker_threads.append(worker)
+                worker.start()
             if proc.stdin is not None:
-                dispatch_ready_replies(bridge, proc.stdin)
-            if eof and proc.poll() is not None:
+                try:
+                    with write_lock:
+                        dispatch_ready_replies(bridge, proc.stdin)
+                except Exception as exc:  # noqa: BLE001
+                    _emit_jsonl(sys.stderr, {"type": "dispatch_error", "error": type(exc).__name__})
+            if eof and proc.poll() is not None and not worker_threads:
                 break
     finally:
         timer.cancel()
@@ -1499,6 +1846,8 @@ def supervise_sidecar(
             except (ValueError, OSError):
                 pass
         _stop_proc()
+        for t in worker_threads:
+            t.join(timeout=1.5)
         manager.mark_stopped(stop_reason, clear_temp=True)
     return {
         "returncode": int(proc.returncode or 0),
@@ -1514,9 +1863,9 @@ def serve_stdio(
     auto_leave_grace_s: int = DEFAULT_AUTO_LEAVE_GRACE_S,
     model: str = DEFAULT_MODEL,
 ) -> int:
-    """Run preflight, then supervise the Node v22 Discord sidecar over stdio JSONL."""
+    """Run preflight (incl. Node >= 22, node_modules, ffmpeg), then supervise sidecar with minimal env."""
     env = os.environ if environ is None else environ
-    report = run_preflight(env, model=model)
+    report = run_preflight(env, model=model, check_runtime_deps=True)
     if not report["ok"]:
         _emit_jsonl(sys.stderr, {"type": "preflight_failed", "errors": report["errors"]})
         return 2
@@ -1529,13 +1878,14 @@ def serve_stdio(
         _emit_jsonl(sys.stderr, {"type": "sidecar_missing", "path": str(sidecar)})
         return 2
 
+    node_bin = report.get("node_bin") or resolve_node_binary(env)
     proc = subprocess.Popen(
-        ["node", str(sidecar)],
+        [node_bin, str(sidecar)],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=sys.stderr,
         text=True,
-        env=dict(env),
+        env=build_sidecar_env(env),
     )
     res = supervise_sidecar(
         proc,
@@ -1573,9 +1923,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sv.add_argument("--bridge-dir", default=str(DEFAULT_BRIDGE_DIR))
     sv.add_argument("--model", default=DEFAULT_MODEL)
 
-    start_p = sub.add_parser("start", help="Start an on-demand voice room session (COS-callable)")
-    start_p.add_argument("--max-session-s", type=int, default=DEFAULT_MAX_SESSION_S)
-    start_p.add_argument("--auto-leave-grace-s", type=int, default=DEFAULT_AUTO_LEAVE_GRACE_S)
+    start_p = sub.add_parser("start", help="Start org-discord-voice.service on demand (COS-callable)")
     start_p.add_argument("--bridge-dir", default=str(DEFAULT_BRIDGE_DIR))
     start_p.add_argument("--json", action="store_true")
 
@@ -1633,10 +1981,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "start":
         mgr = VoiceSessionManager(Path(args.bridge_dir))
-        res = mgr.start_session(
-            max_session_s=args.max_session_s,
-            auto_leave_grace_s=args.auto_leave_grace_s,
-        )
+        res = mgr.start_session()
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 2
 

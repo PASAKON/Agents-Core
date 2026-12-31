@@ -22,6 +22,20 @@ import {
   FloorLock,
 } from './floor_lock.mjs';
 
+export function createOpusDecoderOrThrow(prismMod, { rate = 48000, channels = 2, frameSize = 960 } = {}) {
+  const Decoder = prismMod?.opus?.Decoder;
+  if (typeof Decoder !== 'function') {
+    throw new Error('opus_decoder_unavailable:prism-media_missing_decoder');
+  }
+  let decoder;
+  try {
+    decoder = new Decoder({ rate, channels, frameSize });
+  } catch (err) {
+    throw new Error(`opus_decoder_unavailable:${err?.message ?? err}`);
+  }
+  return decoder;
+}
+
 export function handleVoiceStateChange(
   oldState,
   newState,
@@ -34,11 +48,18 @@ export function handleVoiceStateChange(
   const prevCh = String(oldState?.channelId ?? '').trim();
   const nextCh = String(newState?.channelId ?? '').trim();
   const uid = String(oldState?.id ?? newState?.id ?? '').trim();
-  if (targetCh && prevCh === targetCh && nextCh !== targetCh && uid && uid === String(ceoUserId ?? '').trim()) {
-    emit({ type: 'ceo_left', userId: uid, channelId: targetCh, tsMs: nowMs() });
-    return { ceoLeft: true, userId: uid };
+  const ceo = String(ceoUserId ?? '').trim();
+  if (targetCh && uid && uid === ceo) {
+    if (prevCh === targetCh && nextCh !== targetCh) {
+      emit({ type: 'ceo_left', userId: uid, channelId: targetCh, tsMs: nowMs() });
+      return { ceoLeft: true, ceoJoined: false, userId: uid };
+    }
+    if (prevCh !== targetCh && nextCh === targetCh) {
+      emit({ type: 'ceo_joined', userId: uid, channelId: targetCh, tsMs: nowMs() });
+      return { ceoLeft: false, ceoJoined: true, userId: uid };
+    }
   }
-  return { ceoLeft: false };
+  return { ceoLeft: false, ceoJoined: false };
 }
 
 export function attachCeoAudioReceiver(
@@ -53,6 +74,7 @@ export function attachCeoAudioReceiver(
     afterSilenceBehavior = null,
     silenceMs = 700,
     emit = () => {},
+    nowMs = () => Date.now(),
   } = {},
 ) {
   const activeStreams = new Map();
@@ -80,14 +102,28 @@ export function attachCeoAudioReceiver(
   };
 
   conn.receiver.speaking.on('start', (userId) => {
+    const prevHolder = floorLock.state().holder;
+    const uid = String(userId ?? '').trim();
     const res = handleControlMessage(
       { type: 'ceo_speaking_start', userId },
-      { ceoUserId, knownBotIds, floorLock, securityGuard, emit },
+      { ceoUserId, knownBotIds, floorLock, securityGuard, emit, nowMs },
     );
-    if (!res.handled || !audioCapture || typeof conn.receiver.subscribe !== 'function') {
+    if (!res.handled) {
       return;
     }
-    const uid = String(userId).trim();
+    // Emit ceo_speaking_start to Python supervisor whenever starting a new turn or interrupting.
+    if (prevHolder !== 'ceo' || res.bargedIn) {
+      emit({
+        type: 'ceo_speaking_start',
+        userId: uid,
+        bargedIn: Boolean(res.bargedIn),
+        tsMs: nowMs(),
+      });
+    }
+    if (!audioCapture || typeof conn.receiver.subscribe !== 'function') {
+      return;
+    }
+    // Keep existing AfterSilence subscription alive across mid-sentence SpeakingMap pauses.
     if (activeStreams.has(uid) || typeof opusDecoderFactory !== 'function') {
       return;
     }
@@ -96,7 +132,18 @@ export function attachCeoAudioReceiver(
         ? { end: { behavior: afterSilenceBehavior, duration: silenceMs } }
         : undefined;
     const opusStream = conn.receiver.subscribe(uid, subscribeOpts);
-    const decoder = opusDecoderFactory();
+    let decoder;
+    try {
+      decoder = opusDecoderFactory();
+    } catch (err) {
+      try {
+        opusStream?.destroy?.();
+      } catch {
+        // ignore close errors
+      }
+      emit({ type: 'ear_decoder_error', error: err?.name || 'Error' });
+      return;
+    }
     activeStreams.set(uid, { opusStream, decoder });
 
     let finalized = false;
@@ -105,10 +152,14 @@ export function attachCeoAudioReceiver(
       finalized = true;
       cleanupUserStream(uid);
       audioCapture.flush({ userId: uid, reason });
+      floorLock.onCeoSpeakingEnd();
     };
 
     decoder.on('data', (pcmBuf) => {
-      audioCapture.pushPcmFrame(uid, pcmBuf);
+      const pushRes = audioCapture.pushPcmFrame(uid, pcmBuf);
+      if (pushRes && pushRes.emitted) {
+        floorLock.onCeoSpeakingEnd();
+      }
     });
     decoder.on('error', () => finalize('decoder_error'));
     opusStream.on('error', () => finalize('stream_error'));
@@ -116,22 +167,22 @@ export function attachCeoAudioReceiver(
       if (typeof decoder.end === 'function') {
         decoder.end();
       } else {
-        finalize('receiver_end');
+        finalize('after_silence');
       }
     });
-    decoder.on('end', () => finalize('decoder_end'));
+    decoder.on('end', () => finalize('after_silence'));
     opusStream.pipe(decoder);
   });
 
+  // SpeakingMap fires 'end' after 100ms without packets. Do NOT flush, destroy the stream,
+  // or release the floor while AfterSilence (silenceMs) is still waiting for the sentence to finish.
   conn.receiver.speaking.on('end', (userId) => {
-    const res = handleControlMessage(
-      { type: 'ceo_speaking_end', userId },
-      { ceoUserId, knownBotIds, floorLock, securityGuard, emit },
-    );
-    if (res.handled && audioCapture) {
-      const uid = String(userId).trim();
-      cleanupUserStream(uid);
-      audioCapture.flush({ userId: uid, reason: 'speaking_end' });
+    if (!isAllowedSpeakerPacket(userId, ceoUserId, knownBotIds)) {
+      return;
+    }
+    const uid = String(userId).trim();
+    if (!activeStreams.has(uid) && (!audioCapture || !audioCapture.hasActiveSpeech())) {
+      floorLock.onCeoSpeakingEnd();
     }
   });
 
@@ -247,10 +298,12 @@ export function handleControlMessage(
     case 'speak_stream_cancel': {
       const role = String(msg.role ?? '').trim().toLowerCase();
       const turnId = String(msg.turnId ?? '').trim();
-      cancelAudioStream(role, turnId);
-      floorLock.releaseAgentFloor(role);
-      emit({ type: 'stream_cancelled', role, turnId, tsMs: nowMs() });
-      return { handled: true, role, turnId };
+      const cancelled = cancelAudioStream(role, turnId);
+      if (cancelled) {
+        floorLock.releaseAgentFloor(role);
+      }
+      emit({ type: 'stream_cancelled', role, turnId, cancelled: Boolean(cancelled), tsMs: nowMs() });
+      return { handled: true, role, turnId, cancelled: Boolean(cancelled) };
     }
     case 'post_text': {
       if (securityGuard && securityGuard.isLocked()) {
@@ -267,7 +320,16 @@ export function handleControlMessage(
       const role = String(msg.role ?? 'cos').trim().toLowerCase();
       const text = String(msg.text ?? '');
       if (!text) return { handled: false, reason: 'empty_text' };
-      sendText(role, text);
+      try {
+        const res = sendText(role, text);
+        if (res && typeof res.then === 'function') {
+          res.catch((err) => {
+            emit({ type: 'send_text_error', role, error: err?.name || 'Error' });
+          });
+        }
+      } catch (err) {
+        emit({ type: 'send_text_error', role, error: err?.name || 'Error' });
+      }
       return { handled: true, role };
     }
     case 'stop_all': {
@@ -413,12 +475,15 @@ export async function startSidecar(env = process.env) {
     AudioPlayerStatus,
     EndBehaviorType,
   } = voiceMod;
-  let prism = null;
+  // Require a working Opus decoder at startup (opusscript needs no native build).
+  // Fail fast instead of crashing on the CEO's first spoken word.
+  const prismMod = await import('prism-media');
+  const prism = prismMod.default ?? prismMod;
+  const probeDecoder = createOpusDecoderOrThrow(prism, { rate: 48000, channels: 2, frameSize: 960 });
   try {
-    const prismMod = await import('prism-media');
-    prism = prismMod.default ?? prismMod;
+    probeDecoder?.destroy?.();
   } catch {
-    emitJsonl(process.stderr, { type: 'ear_decoder_unavailable', reason: 'prism-media_missing' });
+    // ignore cleanup error after startup probe
   }
 
   const players = new Map();
@@ -547,9 +612,7 @@ export async function startSidecar(env = process.env) {
     silenceMs,
     emit,
   });
-  const opusDecoderFactory = prism?.opus?.Decoder
-    ? () => new prism.opus.Decoder({ rate: 48000, channels: 2, frameSize: 960 })
-    : null;
+  const opusDecoderFactory = () => createOpusDecoderOrThrow(prism, { rate: 48000, channels: 2, frameSize: 960 });
 
   const joinRes = joinReadyExecutiveBots({
     topology,
@@ -581,13 +644,17 @@ export async function startSidecar(env = process.env) {
   };
 
   const sendText = async (role, text) => {
-    const check = verifyExecTextChannel();
-    if (!check.ok) return;
-    const client = clients.get(role) ?? clients.get('cos');
-    const guild = client?.guilds.cache.get(guildId);
-    const ch = guild?.channels.cache.get(textChannelId);
-    if (ch && ch.isTextBased()) {
-      await ch.send(text.slice(0, 1950));
+    try {
+      const check = verifyExecTextChannel();
+      if (!check.ok) return;
+      const client = clients.get(role) ?? clients.get('cos');
+      const guild = client?.guilds.cache.get(guildId);
+      const ch = guild?.channels.cache.get(textChannelId);
+      if (ch && ch.isTextBased()) {
+        await ch.send(text.slice(0, 1950));
+      }
+    } catch (err) {
+      emit({ type: 'send_text_error', role, error: err?.name || 'Error' });
     }
   };
 
@@ -631,10 +698,18 @@ export async function startSidecar(env = process.env) {
 
   const cancelAudioStream = (role, turnId) => {
     const entry = activeStreams.get(role);
-    if (entry && (!turnId || entry.turnId === turnId)) {
+    const meta = activeTurnMeta.get(role);
+    const entryMatches = Boolean(entry && (!turnId || entry.turnId === turnId));
+    const metaMatches = Boolean(meta && (!turnId || meta.turnId === turnId));
+    if (!entryMatches && !metaMatches && turnId) {
+      return false;
+    }
+    if (entryMatches) {
       destroyRoleStream(role);
     }
-    activeTurnMeta.delete(role);
+    if (metaMatches) {
+      activeTurnMeta.delete(role);
+    }
     const player = players.get(role);
     if (player) player.stop(true);
     return true;

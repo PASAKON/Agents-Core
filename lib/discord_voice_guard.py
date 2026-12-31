@@ -40,13 +40,27 @@ DEFAULT_BRIDGE_DIR = ROOT / "state" / "voice-bridge"
 PRIMARY_KEY_ENV = "GEMINI_DISCORD_VOICE_API_KEY"
 ALIAS_KEY_ENV = "DISCORD_VOICE_GEMINI_KEY"
 FORBIDDEN_KEY_ENVS = ("CARE_GEMINI_API_KEY", "GEMINI_API_KEY")
-ALLOWED_MODELS = ("gemini-2.5-flash-lite", "gemini-3-flash-preview", "gemini-3-flash")
+ALLOWED_MODELS = ("gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-3-flash-preview")
 GEMINI_API_HOST = "generativelanguage.googleapis.com"
+# Official Gemini Developer API paid-tier list-credit rates (USD per 1M tokens).
+# Output rate includes reasoning tokens (usageMetadata.thoughtsTokenCount).
 GEMINI_LIST_RATES_USD_PER_1M: dict[str, dict[str, float]] = {
+    "gemini-3.5-flash-lite": {"input": 0.30, "output": 2.50, "audio_input": 0.30},
     "gemini-2.5-flash-lite": {"input": 0.10, "output": 0.40, "audio_input": 0.30},
     "gemini-3-flash-preview": {"input": 0.50, "output": 3.00, "audio_input": 1.00},
-    "gemini-3-flash": {"input": 0.50, "output": 3.00, "audio_input": 1.00},
 }
+DEFAULT_NODE_V22_BIN = "/opt/node-v22/bin/node"
+MIN_NODE_MAJOR = 22
+REQUIRED_SIDECAR_PACKAGES = (
+    "@discordjs/voice",
+    "@snazzah/davey",
+    "discord.js",
+    "opusscript",
+    "prism-media",
+)
+SYSTEMD_UNIT_NAME = "org-discord-voice.service"
+SYSTEMCTL_BIN = "/usr/bin/systemctl"
+DEFAULT_FALLBACK_ERROR_THAI = "ระบบขัดข้องชั่วคราวครับ ลองถามใหม่อีกครั้งนะครับ"
 STT_PROVIDER_POLICY: dict[str, str] = {
     "provider": "google-gemini-generateContent",
     "endpoint_host": GEMINI_API_HOST,
@@ -313,31 +327,45 @@ def sanitize_spoken_thai(text: str, *, max_chars: int = 260) -> str:
     return clean
 
 
+def build_thinking_config(model: str) -> dict[str, Any]:
+    """Keep thinking minimal so reasoning tokens cannot consume maxOutputTokens."""
+    clean = validate_model(model)
+    if clean.startswith("gemini-3"):
+        return {"thinkingLevel": "minimal"}
+    return {"thinkingBudget": 0}
+
+
 def estimate_gemini_cost_usd(
     model: str,
     *,
     input_tokens: int = 0,
     output_tokens: int = 0,
+    thoughts_tokens: int = 0,
     audio_tokens: int = 0,
     audio_seconds: float = 0.0,
     output_chars: int = 0,
 ) -> float:
-    """Conservative list-credit cost estimate for allow-listed Gemini voice models."""
+    """Conservative list-credit cost estimate for allow-listed Gemini voice models.
+
+    Billed output includes both response candidate tokens and `thoughtsTokenCount`.
+    """
     clean_model = validate_model(model)
     rates = GEMINI_LIST_RATES_USD_PER_1M[clean_model]
     in_tok = max(0, int(input_tokens))
     out_tok = max(0, int(output_tokens))
+    think_tok = max(0, int(thoughts_tokens))
     aud_tok = max(0, int(audio_tokens))
     if aud_tok == 0 and audio_seconds > 0:
         aud_tok = math.ceil(float(audio_seconds) * 32.0)
     if out_tok == 0 and output_chars > 0:
         out_tok = math.ceil(int(output_chars) / 3.0)
+    billed_out_tok = out_tok + think_tok
     usd = (
         (in_tok * rates["input"])
         + (aud_tok * rates["audio_input"])
-        + (out_tok * rates["output"])
+        + (billed_out_tok * rates["output"])
     ) / 1_000_000.0
-    return round(max(0.000001 if (in_tok or aud_tok or out_tok) else 0.0, usd), 6)
+    return round(max(0.000001 if (in_tok or aud_tok or billed_out_tok) else 0.0, usd), 6)
 
 
 def _percentile(sorted_vals: Sequence[float], pct: float) -> float:

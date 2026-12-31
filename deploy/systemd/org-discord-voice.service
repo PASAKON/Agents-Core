@@ -17,6 +17,8 @@ Environment=HOME=/root
 Environment=PYTHONUNBUFFERED=1
 Environment=ORG_HOST=contabo
 Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=DISCORD_VOICE_NODE_BIN=/opt/node-v22/bin/node
+Environment=PATH=/opt/node-v22/bin:/usr/local/bin:/usr/bin:/bin
 UMask=0077
 MemoryHigh=300M
 MemoryMax=384M
