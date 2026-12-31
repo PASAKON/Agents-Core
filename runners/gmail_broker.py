@@ -40,6 +40,8 @@ IDENTITY_SENDERS = frozenset({"account-security-noreply@accountprotection.micros
                               "no-reply@notify.microsoft.com", "noreply@github.com",
                               "no-reply@accounts.amazon.com", "no-reply@auth0.com"})
 ID = r"[A-Za-z0-9_-]+"
+# AGY saves a tool result of about 13 KB to a file the COS may not open; 8.5 KB still arrives inline.
+READ_PAGE_BYTES = 6000
 PATHS = {
     "GET": (r"/messages", rf"/messages/{ID}", rf"/messages/{ID}/attachments/{ID}",
             r"/drafts", rf"/drafts/{ID}", r"/labels"),
@@ -181,7 +183,8 @@ def extract(message, client=None):
         body = part.get("body", {})
         if part.get("filename") or (not part.get("parts") and part.get("mimeType") not in {"text/plain", "text/html"}):
             if body.get("attachmentId") or "data" in body:
-                attachments.append({"att_id": body.get("attachmentId", f"inline-{index}"), "filename": filename(part.get("filename", "")),
+                # Gmail returns a new, 400+ character attachmentId on every fetch, so callers get the part number.
+                attachments.append({"att_id": f"part-{index}", "filename": filename(part.get("filename", "")),
                     "mime_type": part.get("mimeType", "application/octet-stream"), "size": body.get("size", 0)})
             continue
         if part.get("mimeType") in {"text/plain", "text/html"}:
@@ -191,7 +194,7 @@ def extract(message, client=None):
                     # Uninspectable text must never release a potentially sensitive snippet.
                     texts.append("verification code")
                     continue
-                encoded = client.call("GET", f"/messages/{identifier(message['id'])}/attachments/{identifier(body['attachmentId'])}").get("data", "")
+                encoded = client.call("GET", f"/messages/{identifier(message['id'])}/attachments/{identifier(body['attachmentId'], 4096)}").get("data", "")
             text = decode(encoded).decode("utf-8", errors="replace")
             if part["mimeType"] == "text/html":
                 parser = TextHTML()
@@ -213,8 +216,19 @@ def extract(message, client=None):
     return result
 
 
-def identifier(value):
-    if not isinstance(value, str) or not re.fullmatch(ID, value) or len(value) > 256:
+def page(text, offset):
+    """Return one page of text that stays small once JSON-escaped, and the next offset (None at the end)."""
+    size = 0
+    for index in range(offset, len(text)):
+        char = text[index]
+        size += 6 if char in "<>" else len(json.dumps(char, ensure_ascii=False).encode()) - 2
+        if size > READ_PAGE_BYTES:
+            return text[offset:index], index
+    return text[offset:], None
+
+
+def identifier(value, longest=256):
+    if not isinstance(value, str) or not re.fullmatch(ID, value) or len(value) > longest:
         raise BrokerError("invalid_args", "invalid identifier")
     return value
 
@@ -292,10 +306,14 @@ def dispatch(op, args, client):
         return {"messages": messages, "next_page_token": listing.get("nextPageToken"), "untrusted": True}
     if op in {"read", "attachment"}:
         mid = identifier(args.get("id"))
+        offset = args.get("offset", 0)
+        if type(offset) is not int or offset < 0:
+            raise BrokerError("invalid_args", "offset must be an integer from 0")
         message = client.call("GET", "/messages/" + mid, {"format": "full"})
         info = extract(message, client)
         if op == "read":
             info.pop("snippet")
+            info["body_text"], info["next_offset"] = page(info["body_text"], offset)
             return info
         if info["security_withheld"]:
             raise BrokerError("security_withheld")
@@ -305,9 +323,9 @@ def dispatch(op, args, client):
             raise BrokerError("not_found", "attachment not found")
         if att["size"] > MAX_ATTACHMENT:
             raise BrokerError("too_large")
-        inline = next((part["body"] for index, part in enumerate(parts(message.get("payload", {})))
-            if aid == f"inline-{index}" and "data" in part.get("body", {}) and not part["body"].get("attachmentId")), None)
-        data = inline if inline is not None else client.call("GET", f"/messages/{mid}/attachments/{aid}")
+        body = next(part["body"] for index, part in enumerate(parts(message.get("payload", {}))) if aid == f"part-{index}")
+        data = body if not body.get("attachmentId") else client.call(
+            "GET", f"/messages/{mid}/attachments/{identifier(body['attachmentId'], 4096)}")
         raw = decode(data.get("data", ""))
         if len(raw) > MAX_ATTACHMENT or data.get("size", 0) > MAX_ATTACHMENT:
             raise BrokerError("too_large")

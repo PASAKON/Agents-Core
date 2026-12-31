@@ -100,7 +100,7 @@ def test_security_withholding_every_read_surface(cfg, text, subject, sender):
     assert read["security_withheld"] and read["body_text"] == "" and read["attachments"] == []
     item = request(cfg, client, "list")["result"]["messages"][0]
     assert item["security_withheld"] and item["snippet"] == ""
-    assert request(cfg, client, "attachment", id="m1", att_id="a1")["error"] == "security_withheld"
+    assert request(cfg, client, "attachment", id="m1", att_id="part-2")["error"] == "security_withheld"
     assert request(cfg, client, "draft_list")["result"]["drafts"][0]["snippet"] == ""
     assert not any("/attachments/" in c[1] for c in client.calls)
 
@@ -117,7 +117,51 @@ def test_html_unicode_and_truncation(cfg):
     read = request(cfg, FakeClient(msg), "read", id="m1")["result"]
     assert read["body_text"].startswith("\nHello & world")
     assert "bad()" not in read["body_text"] and "\u202e" not in read["body_text"]
-    assert "\u200b" not in read["body_text"] and len(read["body_text"]) == 50000 and read["truncated"]
+    assert "\u200b" not in read["body_text"] and read["truncated"]
+    whole, offset = read["body_text"], read["next_offset"]
+    while offset is not None:
+        read = request(cfg, FakeClient(msg), "read", id="m1", offset=offset)["result"]
+        whole, offset = whole + read["body_text"], read["next_offset"]
+    assert len(whole) == 50000 and whole.endswith("x")
+
+
+@pytest.mark.parametrize("text", ["x" * 9000, "ก" * 9000, "<" * 9000, "\n" * 9000, "😀" * 3000])
+def test_read_page_fits_inline_and_loses_nothing(cfg, text):
+    whole, offset = "", 0
+    while offset is not None:
+        read = request(cfg, FakeClient(message(text)), "read", id="m1", offset=offset)["result"]
+        shown = json.dumps(read, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
+        assert len(shown.encode()) < 8000
+        whole, offset = whole + read["body_text"], read["next_offset"]
+    assert whole == text
+
+
+@pytest.mark.parametrize("value", [-1, True, "0", None])
+def test_read_offset_guard(cfg, value):
+    client = FakeClient()
+    assert request(cfg, client, "read", id="m1", offset=value)["error"] == "invalid_args"
+    assert not client.calls
+
+
+class RotatingClient(FakeClient):
+    """Gmail's real behaviour: every fetch carries a new attachmentId of 400+ characters."""
+    def call(self, method, path, query=None, data=None):
+        if "/attachments/" in path:
+            self.calls.append((method, path, query, data))
+            assert path.rsplit("/", 1)[1] == self.current
+            return self.attachment
+        if method == "GET" and path == "/messages/m1":
+            self.current = f"ANGjdJ_-{len(self.calls)}" + "x" * 420
+            self.msg["payload"]["parts"][1]["body"]["attachmentId"] = self.current
+        return super().call(method, path, query, data)
+
+
+def test_attachment_id_survives_gmail_rotation(cfg):
+    client = RotatingClient(message(attachment=True))
+    first = request(cfg, client, "read", id="m1")["result"]["attachments"]
+    assert first == request(cfg, client, "read", id="m1")["result"]["attachments"]
+    result = request(cfg, client, "attachment", id="m1", att_id=first[0]["att_id"])["result"]
+    assert result["data_b64"] == "YWJj"
 
 
 @pytest.mark.parametrize("name", ["../../.secret", "a\\b\\.file", "\x00\n\t", "." * 200, "a" * 200, "a/\u202eb"])
@@ -129,16 +173,16 @@ def test_filename_sanitization(name):
 
 def test_attachment_and_size_guards(cfg):
     client = FakeClient(message(attachment=True))
-    result = request(cfg, client, "attachment", id="m1", att_id="a1")["result"]
+    result = request(cfg, client, "attachment", id="m1", att_id="part-2")["result"]
     assert result == {"filename": "safe.txt", "mime_type": "text/plain", "size": 3, "data_b64": "YWJj"}
     assert request(cfg, client, "attachment", id="m1", att_id="unknown")["error"] == "not_found"
     client.msg["payload"]["parts"][1]["body"]["size"] = b.MAX_ATTACHMENT + 1
     before = len(client.calls)
-    assert request(cfg, client, "attachment", id="m1", att_id="a1")["error"] == "too_large"
+    assert request(cfg, client, "attachment", id="m1", att_id="part-2")["error"] == "too_large"
     assert len(client.calls) == before + 1
     client.msg["payload"]["parts"][1]["body"]["size"] = 3
     client.attachment = {"data": encoded("x" * (b.MAX_ATTACHMENT + 1))}
-    assert request(cfg, client, "attachment", id="m1", att_id="a1")["error"] == "too_large"
+    assert request(cfg, client, "attachment", id="m1", att_id="part-2")["error"] == "too_large"
 
 
 def draft_mime(client):
