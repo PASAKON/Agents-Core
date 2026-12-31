@@ -250,3 +250,196 @@ export function createSecurityGuard({
     },
   };
 }
+
+/**
+ * Pure PCM16LE audio helpers for T007 Ear:
+ *   - RMS energy VAD on decoded 48kHz stereo (or arbitrary rate/channels) PCM16LE buffers.
+ *   - Downsample to 16kHz mono PCM16LE + 44-byte RIFF/WAVE header strictly in memory (zero disk).
+ */
+export function computePcm16Rms(pcmBuffer) {
+  const buf = Buffer.isBuffer(pcmBuffer) ? pcmBuffer : Buffer.from(pcmBuffer ?? []);
+  const sampleCount = Math.floor(buf.length / 2);
+  if (sampleCount <= 0) return 0;
+  let sumSq = 0;
+  for (let i = 0; i < sampleCount; i += 1) {
+    const sample = buf.readInt16LE(i * 2);
+    sumSq += sample * sample;
+  }
+  return Math.sqrt(sumSq / sampleCount);
+}
+
+export function downsamplePcm16ToMono(
+  pcmBuffer,
+  { inputRate = 48000, inputChannels = 2, outputRate = 16000 } = {},
+) {
+  const buf = Buffer.isBuffer(pcmBuffer) ? pcmBuffer : Buffer.from(pcmBuffer ?? []);
+  const ch = Math.max(1, Number(inputChannels) || 1);
+  const frameBytes = ch * 2;
+  const totalFrames = Math.floor(buf.length / frameBytes);
+  if (totalFrames <= 0) return Buffer.alloc(0);
+
+  const mono = new Int16Array(totalFrames);
+  for (let f = 0; f < totalFrames; f += 1) {
+    let acc = 0;
+    const base = f * frameBytes;
+    for (let c = 0; c < ch; c += 1) {
+      acc += buf.readInt16LE(base + c * 2);
+    }
+    mono[f] = Math.round(acc / ch);
+  }
+
+  const ratio = inputRate / outputRate;
+  if (ratio <= 1.01 && ratio >= 0.99) {
+    return Buffer.from(mono.buffer, mono.byteOffset, mono.byteLength);
+  }
+  const outFrames = Math.max(1, Math.floor(totalFrames / ratio));
+  const out = Buffer.alloc(outFrames * 2);
+  for (let i = 0; i < outFrames; i += 1) {
+    const srcIdx = Math.min(totalFrames - 1, Math.floor(i * ratio));
+    out.writeInt16LE(mono[srcIdx], i * 2);
+  }
+  return out;
+}
+
+export function encodePcm16ToWav(pcmBuffer, { sampleRate = 16000, channels = 1 } = {}) {
+  const data = Buffer.isBuffer(pcmBuffer) ? pcmBuffer : Buffer.from(pcmBuffer ?? []);
+  const header = Buffer.alloc(44);
+  const byteRate = sampleRate * channels * 2;
+  const blockAlign = channels * 2;
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + data.length, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20); // PCM
+  header.writeUInt16LE(channels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(16, 34); // bits per sample
+  header.write('data', 36);
+  header.writeUInt32LE(data.length, 40);
+  return Buffer.concat([header, data]);
+}
+
+/**
+ * CEO-only decoded PCM frame accumulator with RMS VAD and end-of-speech emit.
+ * Strictly drops any non-CEO or bot user ID before touching audio bytes.
+ * Keeps audio in memory only and wipes chunk buffers immediately after emit.
+ */
+export function createCeoAudioCapture({
+  ceoUserId,
+  knownBotIds = [],
+  sampleRate = 48000,
+  channels = 2,
+  targetSampleRate = 16000,
+  silenceMs = 700,
+  minSpeechMs = 160,
+  rmsThreshold = 350,
+  maxUtteranceMs = 30000,
+  nowMs = () => Date.now(),
+  emit = () => {},
+} = {}) {
+  let chunks = [];
+  let hasSpeech = false;
+  let speechMs = 0;
+  let trailingSilenceMs = 0;
+  let totalMs = 0;
+  let activeUserId = null;
+
+  const reset = () => {
+    chunks = [];
+    hasSpeech = false;
+    speechMs = 0;
+    trailingSilenceMs = 0;
+    totalMs = 0;
+    activeUserId = null;
+  };
+
+  const flush = ({ userId = activeUserId, reason = 'end_of_speech', tsMs } = {}) => {
+    if (!hasSpeech || speechMs < minSpeechMs || chunks.length === 0) {
+      reset();
+      return { emitted: false, reason: 'insufficient_speech' };
+    }
+    const uid = String(userId ?? ceoUserId ?? '').trim();
+    if (!isAllowedSpeakerPacket(uid, ceoUserId, knownBotIds)) {
+      reset();
+      emit({ type: 'packet_dropped', reason: 'speaker_not_ceo' });
+      return { emitted: false, reason: 'speaker_not_ceo' };
+    }
+    const rawPcm = Buffer.concat(chunks);
+    const mono16k = downsamplePcm16ToMono(rawPcm, {
+      inputRate: sampleRate,
+      inputChannels: channels,
+      outputRate: targetSampleRate,
+    });
+    const wavBuf = encodePcm16ToWav(mono16k, { sampleRate: targetSampleRate, channels: 1 });
+    const eosTsMs = Number.isFinite(tsMs) ? Number(tsMs) : nowMs();
+    const event = {
+      type: 'ceo_utterance',
+      userId: uid,
+      turnId: `u-${Math.round(eosTsMs)}`,
+      audioB64: wavBuf.toString('base64'),
+      mimeType: 'audio/wav',
+      sampleRate: targetSampleRate,
+      channels: 1,
+      durationMs: Math.round(totalMs),
+      speechMs: Math.round(speechMs),
+      eosTsMs: Math.round(eosTsMs),
+      eosReason: reason,
+    };
+    // Wipe in-memory audio buffers immediately after creating the emit payload.
+    reset();
+    emit(event);
+    return { emitted: true, event };
+  };
+
+  const pushPcmFrame = (userId, pcmBuffer, { tsMs } = {}) => {
+    if (!isAllowedSpeakerPacket(userId, ceoUserId, knownBotIds)) {
+      emit({ type: 'packet_dropped', reason: 'speaker_not_ceo' });
+      return { accepted: false, emitted: false, reason: 'speaker_not_ceo' };
+    }
+    const buf = Buffer.isBuffer(pcmBuffer) ? pcmBuffer : Buffer.from(pcmBuffer ?? []);
+    if (buf.length < channels * 2) {
+      return { accepted: false, emitted: false, reason: 'empty_frame' };
+    }
+    const frameDurMs = (buf.length / (channels * 2) / sampleRate) * 1000;
+    const rms = computePcm16Rms(buf);
+
+    if (rms >= rmsThreshold) {
+      activeUserId = String(userId).trim();
+      hasSpeech = true;
+      trailingSilenceMs = 0;
+      speechMs += frameDurMs;
+      totalMs += frameDurMs;
+      chunks.push(Buffer.from(buf));
+      if (totalMs >= maxUtteranceMs) {
+        const res = flush({ userId: activeUserId, reason: 'max_utterance', tsMs });
+        return { accepted: true, ...res };
+      }
+      return { accepted: true, emitted: false, rms: Math.round(rms) };
+    }
+
+    if (hasSpeech) {
+      trailingSilenceMs += frameDurMs;
+      totalMs += frameDurMs;
+      chunks.push(Buffer.from(buf));
+      if (trailingSilenceMs >= silenceMs) {
+        const res = flush({ userId: activeUserId, reason: 'end_of_speech', tsMs });
+        return { accepted: true, ...res };
+      }
+      if (totalMs >= maxUtteranceMs) {
+        const res = flush({ userId: activeUserId, reason: 'max_utterance', tsMs });
+        return { accepted: true, ...res };
+      }
+    }
+    return { accepted: true, emitted: false, rms: Math.round(rms) };
+  };
+
+  return {
+    pushPcmFrame,
+    flush,
+    reset,
+    hasActiveSpeech: () => hasSpeech,
+  };
+}

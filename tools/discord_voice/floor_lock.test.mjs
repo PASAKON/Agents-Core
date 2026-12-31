@@ -1,15 +1,24 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { PassThrough, Transform } from 'node:stream';
 import {
   MAX_CONSECUTIVE_AGENT_TURNS,
   assertValidSnowflake,
   buildBotTopology,
+  computePcm16Rms,
+  createCeoAudioCapture,
   createSecurityGuard,
   isAllowedSpeakerPacket,
   verifyPrivateExecutiveChannel,
   FloorLock,
 } from './floor_lock.mjs';
-import { handleControlMessage, joinReadyExecutiveBots } from './sidecar.mjs';
+import {
+  attachCeoAudioReceiver,
+  handleControlMessage,
+  handleVoiceStateChange,
+  joinReadyExecutiveBots,
+} from './sidecar.mjs';
 
 const GUILD_ID = '923456789012345678';
 const VOICE_CH_ID = '823456789012345678';
@@ -434,4 +443,222 @@ test('joinReadyExecutiveBots collects all 5 bot IDs before verifyJoin so sibling
   assert.equal(badRes.reason, 'unauthorized_overwrite_refused');
   assert.deepEqual(exitsBad, [2]);
   assert.equal(joinedBad.length, 0);
+});
+
+function makePcm16StereoFrame({ durationMs = 20, sampleRate = 48000, amplitude = 0, freqHz = 440 } = {}) {
+  const frames = Math.round((sampleRate * durationMs) / 1000);
+  const buf = Buffer.alloc(frames * 4);
+  for (let i = 0; i < frames; i += 1) {
+    const sample = amplitude === 0
+      ? 0
+      : Math.round(amplitude * Math.sin((2 * Math.PI * freqHz * i) / sampleRate));
+    buf.writeInt16LE(sample, i * 4);
+    buf.writeInt16LE(sample, i * 4 + 2);
+  }
+  return buf;
+}
+
+test('Ear createCeoAudioCapture decodes CEO speech PCM + silence into ceo_utterance WAV and drops non-CEO', () => {
+  const events = [];
+  const capture = createCeoAudioCapture({
+    ceoUserId: CEO_ID,
+    knownBotIds: [BOT_COS_ID],
+    silenceMs: 120,
+    minSpeechMs: 60,
+    rmsThreshold: 350,
+    nowMs: () => 1700000000123,
+    emit: (e) => events.push(e),
+  });
+
+  const speechFrame = makePcm16StereoFrame({ durationMs: 20, amplitude: 8000 });
+  const silenceFrame = makePcm16StereoFrame({ durationMs: 20, amplitude: 0 });
+  assert.ok(computePcm16Rms(speechFrame) > 350);
+  assert.equal(computePcm16Rms(silenceFrame), 0);
+
+  // Non-CEO and bot frames are dropped without emitting ceo_utterance.
+  assert.equal(capture.pushPcmFrame(OTHER_USER_ID, speechFrame).accepted, false);
+  assert.equal(capture.pushPcmFrame(BOT_COS_ID, speechFrame).accepted, false);
+  assert.equal(events.filter((e) => e.type === 'ceo_utterance').length, 0);
+  assert.equal(events.filter((e) => e.type === 'packet_dropped').length, 2);
+
+  // Feed real CEO speech PCM frames (100ms) then silence frames (140ms) to trigger EOS emit.
+  for (let i = 0; i < 5; i += 1) {
+    assert.equal(capture.pushPcmFrame(CEO_ID, speechFrame).accepted, true);
+  }
+  for (let i = 0; i < 7; i += 1) {
+    capture.pushPcmFrame(CEO_ID, silenceFrame);
+  }
+
+  const utterances = events.filter((e) => e.type === 'ceo_utterance');
+  assert.equal(utterances.length, 1);
+  const utt = utterances[0];
+  assert.equal(utt.userId, CEO_ID);
+  assert.equal(utt.mimeType, 'audio/wav');
+  assert.equal(utt.sampleRate, 16000);
+  assert.equal(utt.channels, 1);
+  assert.equal(utt.eosTsMs, 1700000000123);
+  assert.ok(utt.speechMs >= 100);
+  assert.ok(utt.durationMs >= 220);
+  const wav = Buffer.from(utt.audioB64, 'base64');
+  assert.equal(wav.subarray(0, 4).toString('ascii'), 'RIFF');
+  assert.equal(wav.subarray(8, 12).toString('ascii'), 'WAVE');
+  assert.ok(wav.length > 44);
+  assert.equal(capture.hasActiveSpeech(), false);
+});
+
+test('Ear attachCeoAudioReceiver routes real decoded frame from receiver stream to ceo_utterance emit', async () => {
+  const events = [];
+  const speaking = new EventEmitter();
+  const subscribed = [];
+  const opusStream = new PassThrough();
+  const conn = {
+    receiver: {
+      speaking,
+      subscribe: (uid) => {
+        subscribed.push(uid);
+        return opusStream;
+      },
+    },
+  };
+  const speechFrame = makePcm16StereoFrame({ durationMs: 20, amplitude: 6500 });
+  const silenceFrame = makePcm16StereoFrame({ durationMs: 20, amplitude: 0 });
+  const capture = createCeoAudioCapture({
+    ceoUserId: CEO_ID,
+    knownBotIds: [BOT_COS_ID],
+    silenceMs: 60,
+    minSpeechMs: 40,
+    rmsThreshold: 350,
+    nowMs: () => 1700000000999,
+    emit: (e) => events.push(e),
+  });
+  // Simulated Opus decoder emitting real decoded 48kHz stereo PCM16LE frames.
+  const opusDecoderFactory = () =>
+    new Transform({
+      transform(chunk, _enc, cb) {
+        if (chunk.toString('ascii') === 'OPUS_SPEECH') {
+          cb(null, speechFrame);
+        } else {
+          cb(null, silenceFrame);
+        }
+      },
+    });
+
+  const handle = attachCeoAudioReceiver(conn, {
+    ceoUserId: CEO_ID,
+    knownBotIds: [BOT_COS_ID],
+    floorLock: new FloorLock(),
+    audioCapture: capture,
+    opusDecoderFactory,
+    emit: (e) => events.push(e),
+  });
+
+  // Non-CEO never triggers subscribe().
+  speaking.emit('start', OTHER_USER_ID);
+  assert.deepEqual(subscribed, []);
+
+  // CEO speaking triggers subscribe -> decode -> ceo_utterance emit.
+  speaking.emit('start', CEO_ID);
+  assert.deepEqual(subscribed, [CEO_ID]);
+  opusStream.write(Buffer.from('OPUS_SPEECH', 'ascii'));
+  opusStream.write(Buffer.from('OPUS_SPEECH', 'ascii'));
+  opusStream.write(Buffer.from('OPUS_SPEECH', 'ascii'));
+  opusStream.write(Buffer.from('OPUS_SIL', 'ascii'));
+  opusStream.end();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+
+  const utterances = events.filter((e) => e.type === 'ceo_utterance');
+  assert.equal(utterances.length, 1);
+  assert.equal(utterances[0].userId, CEO_ID);
+  assert.equal(utterances[0].eosTsMs, 1700000000999);
+  assert.equal(Buffer.from(utterances[0].audioB64, 'base64').subarray(0, 4).toString('ascii'), 'RIFF');
+  assert.equal(handle.activeCount(), 0);
+});
+
+test('Mouth streaming speak_stream_start/chunk/end/cancel and ceo_left voiceStateUpdate', () => {
+  const events = [];
+  const written = [];
+  let cancelled = 0;
+  const floorLock = new FloorLock({
+    stopPlayback: () => {
+      cancelled += 1;
+    },
+  });
+  const ctx = {
+    ceoUserId: CEO_ID,
+    knownBotIds: [BOT_COS_ID],
+    floorLock,
+    emit: (e) => events.push(e),
+    nowMs: () => 5000,
+    startAudioStream: (role, meta) => {
+      written.push({ op: 'start', role, turnId: meta.turnId });
+      return { ok: true, async: true };
+    },
+    writeAudioChunk: (role, turnId, buf) => {
+      written.push({ op: 'chunk', role, turnId, bytes: buf.length });
+      return true;
+    },
+    endAudioStream: (role, turnId) => {
+      written.push({ op: 'end', role, turnId });
+      return true;
+    },
+    cancelAudioStream: (role, turnId) => {
+      written.push({ op: 'cancel', role, turnId });
+      return true;
+    },
+  };
+
+  assert.equal(
+    handleControlMessage({ type: 'speak_stream_start', role: 'cos', turnId: 't-1', text: 'สวัสดี' }, ctx).handled,
+    true,
+  );
+  assert.equal(
+    handleControlMessage(
+      { type: 'speak_stream_chunk', role: 'cos', turnId: 't-1', chunkB64: Buffer.from('mp3chunk').toString('base64') },
+      ctx,
+    ).handled,
+    true,
+  );
+  assert.equal(
+    handleControlMessage({ type: 'speak_stream_end', role: 'cos', turnId: 't-1' }, ctx).handled,
+    true,
+  );
+  assert.deepEqual(written.map((w) => w.op), ['start', 'chunk', 'end']);
+  assert.equal(floorLock.state().holder, 'cos');
+
+  // CEO barge-in cancels active playback immediately and keeps CEO on the floor.
+  handleControlMessage({ type: 'ceo_speaking_start', userId: CEO_ID }, ctx);
+  assert.equal(cancelled, 1);
+  handleControlMessage({ type: 'speak_stream_cancel', role: 'cos', turnId: 't-1' }, ctx);
+  assert.equal(floorLock.state().holder, 'ceo');
+  handleControlMessage({ type: 'ceo_speaking_end', userId: CEO_ID }, ctx);
+  assert.equal(floorLock.state().holder, null);
+
+  // Direct cancel without CEO speaking releases the agent's floor.
+  assert.equal(
+    handleControlMessage({ type: 'speak_stream_start', role: 'cos', turnId: 't-2', text: 'ทดสอบ' }, ctx).handled,
+    true,
+  );
+  assert.equal(floorLock.state().holder, 'cos');
+  handleControlMessage({ type: 'speak_stream_cancel', role: 'cos', turnId: 't-2' }, ctx);
+  assert.equal(floorLock.state().holder, null);
+
+  // ceo_left fires only when CEO exits the executive voice channel.
+  const leftEvents = [];
+  assert.equal(
+    handleVoiceStateChange(
+      { id: OTHER_USER_ID, channelId: VOICE_CH_ID },
+      { id: OTHER_USER_ID, channelId: null },
+      { voiceChannelId: VOICE_CH_ID, ceoUserId: CEO_ID, emit: (e) => leftEvents.push(e) },
+    ).ceoLeft,
+    false,
+  );
+  assert.equal(
+    handleVoiceStateChange(
+      { id: CEO_ID, channelId: VOICE_CH_ID },
+      { id: CEO_ID, channelId: null },
+      { voiceChannelId: VOICE_CH_ID, ceoUserId: CEO_ID, nowMs: () => 9999, emit: (e) => leftEvents.push(e) },
+    ).ceoLeft,
+    true,
+  );
+  assert.deepEqual(leftEvents, [{ type: 'ceo_left', userId: CEO_ID, channelId: VOICE_CH_ID, tsMs: 9999 }]);
 });

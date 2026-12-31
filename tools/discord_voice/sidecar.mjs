@@ -11,14 +11,132 @@
  *   - Never logs or prints Discord bot token values.
  */
 import readline from 'node:readline';
+import { PassThrough } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import {
   assertValidSnowflake,
   buildBotTopology,
+  createCeoAudioCapture,
   createSecurityGuard,
   isAllowedSpeakerPacket,
   FloorLock,
 } from './floor_lock.mjs';
+
+export function handleVoiceStateChange(
+  oldState,
+  newState,
+  { voiceChannelId, ceoUserId, securityGuard = null, emit = () => {}, nowMs = () => Date.now() } = {},
+) {
+  if (securityGuard) {
+    securityGuard.onVoiceStateUpdate(newState);
+  }
+  const targetCh = String(voiceChannelId ?? '').trim();
+  const prevCh = String(oldState?.channelId ?? '').trim();
+  const nextCh = String(newState?.channelId ?? '').trim();
+  const uid = String(oldState?.id ?? newState?.id ?? '').trim();
+  if (targetCh && prevCh === targetCh && nextCh !== targetCh && uid && uid === String(ceoUserId ?? '').trim()) {
+    emit({ type: 'ceo_left', userId: uid, channelId: targetCh, tsMs: nowMs() });
+    return { ceoLeft: true, userId: uid };
+  }
+  return { ceoLeft: false };
+}
+
+export function attachCeoAudioReceiver(
+  conn,
+  {
+    ceoUserId,
+    knownBotIds = [],
+    floorLock,
+    securityGuard = null,
+    audioCapture = null,
+    opusDecoderFactory = null,
+    afterSilenceBehavior = null,
+    silenceMs = 700,
+    emit = () => {},
+  } = {},
+) {
+  const activeStreams = new Map();
+  const cleanupUserStream = (uid) => {
+    const entry = activeStreams.get(uid);
+    if (!entry) return;
+    activeStreams.delete(uid);
+    try {
+      entry.decoder?.destroy?.();
+    } catch {
+      // ignore close errors
+    }
+    try {
+      entry.opusStream?.destroy?.();
+    } catch {
+      // ignore close errors
+    }
+  };
+
+  const cleanupAll = () => {
+    for (const uid of [...activeStreams.keys()]) {
+      cleanupUserStream(uid);
+    }
+    audioCapture?.reset?.();
+  };
+
+  conn.receiver.speaking.on('start', (userId) => {
+    const res = handleControlMessage(
+      { type: 'ceo_speaking_start', userId },
+      { ceoUserId, knownBotIds, floorLock, securityGuard, emit },
+    );
+    if (!res.handled || !audioCapture || typeof conn.receiver.subscribe !== 'function') {
+      return;
+    }
+    const uid = String(userId).trim();
+    if (activeStreams.has(uid) || typeof opusDecoderFactory !== 'function') {
+      return;
+    }
+    const subscribeOpts =
+      afterSilenceBehavior !== null
+        ? { end: { behavior: afterSilenceBehavior, duration: silenceMs } }
+        : undefined;
+    const opusStream = conn.receiver.subscribe(uid, subscribeOpts);
+    const decoder = opusDecoderFactory();
+    activeStreams.set(uid, { opusStream, decoder });
+
+    let finalized = false;
+    const finalize = (reason) => {
+      if (finalized) return;
+      finalized = true;
+      cleanupUserStream(uid);
+      audioCapture.flush({ userId: uid, reason });
+    };
+
+    decoder.on('data', (pcmBuf) => {
+      audioCapture.pushPcmFrame(uid, pcmBuf);
+    });
+    decoder.on('error', () => finalize('decoder_error'));
+    opusStream.on('error', () => finalize('stream_error'));
+    opusStream.on('end', () => {
+      if (typeof decoder.end === 'function') {
+        decoder.end();
+      } else {
+        finalize('receiver_end');
+      }
+    });
+    decoder.on('end', () => finalize('decoder_end'));
+    opusStream.pipe(decoder);
+  });
+
+  conn.receiver.speaking.on('end', (userId) => {
+    const res = handleControlMessage(
+      { type: 'ceo_speaking_end', userId },
+      { ceoUserId, knownBotIds, floorLock, securityGuard, emit },
+    );
+    if (res.handled && audioCapture) {
+      const uid = String(userId).trim();
+      cleanupUserStream(uid);
+      audioCapture.flush({ userId: uid, reason: 'speaking_end' });
+    }
+  });
+
+  return { cleanupAll, activeCount: () => activeStreams.size };
+}
 
 export function handleControlMessage(
   msg,
@@ -31,7 +149,13 @@ export function handleControlMessage(
     emit = () => {},
     sendText = () => {},
     playAudio = () => {},
+    startAudioStream = () => ({ async: false }),
+    writeAudioChunk = () => false,
+    endAudioStream = () => false,
+    cancelAudioStream = () => false,
     stopAll = () => {},
+    onShutdown = () => {},
+    nowMs = () => Date.now(),
   } = {},
 ) {
   if (!msg || typeof msg !== 'object') {
@@ -79,6 +203,55 @@ export function handleControlMessage(
       emit({ type: 'spoke', role, consecutiveAgentTurns: grant.consecutiveAgentTurns, async: asyncStarted });
       return { handled: true, role, consecutiveAgentTurns: grant.consecutiveAgentTurns, async: asyncStarted };
     }
+    case 'speak_stream_start': {
+      if (securityGuard && securityGuard.isLocked()) {
+        emit({ type: 'floor_denied', role: String(msg.role ?? ''), reason: 'intruder_locked' });
+        return { handled: false, reason: 'intruder_locked' };
+      }
+      const role = String(msg.role ?? '').trim().toLowerCase();
+      const turnId = String(msg.turnId ?? '').trim();
+      const grant = floorLock.requestAgentFloor(role);
+      if (!grant.granted) {
+        emit({ type: 'floor_denied', role, turnId, reason: grant.reason });
+        return { handled: false, reason: grant.reason };
+      }
+      const res = startAudioStream(role, { turnId, text: String(msg.text ?? '') });
+      if (!res || res.ok === false) {
+        floorLock.releaseAgentFloor(role);
+        return { handled: false, reason: res?.reason ?? 'stream_start_failed' };
+      }
+      emit({ type: 'stream_started', role, turnId, tsMs: nowMs() });
+      return { handled: true, role, turnId, async: Boolean(res.async) };
+    }
+    case 'speak_stream_chunk': {
+      if (securityGuard && securityGuard.isLocked()) {
+        return { handled: false, reason: 'intruder_locked' };
+      }
+      const role = String(msg.role ?? '').trim().toLowerCase();
+      const turnId = String(msg.turnId ?? '').trim();
+      const chunkB64 = String(msg.chunkB64 ?? '');
+      if (!chunkB64) return { handled: false, reason: 'empty_chunk' };
+      const buf = Buffer.from(chunkB64, 'base64');
+      const ok = writeAudioChunk(role, turnId, buf);
+      if (!ok) return { handled: false, reason: 'no_active_stream' };
+      return { handled: true, role, turnId, bytes: buf.length };
+    }
+    case 'speak_stream_end': {
+      const role = String(msg.role ?? '').trim().toLowerCase();
+      const turnId = String(msg.turnId ?? '').trim();
+      const ok = endAudioStream(role, turnId);
+      if (!ok) return { handled: false, reason: 'no_active_stream' };
+      emit({ type: 'stream_ended', role, turnId, tsMs: nowMs() });
+      return { handled: true, role, turnId };
+    }
+    case 'speak_stream_cancel': {
+      const role = String(msg.role ?? '').trim().toLowerCase();
+      const turnId = String(msg.turnId ?? '').trim();
+      cancelAudioStream(role, turnId);
+      floorLock.releaseAgentFloor(role);
+      emit({ type: 'stream_cancelled', role, turnId, tsMs: nowMs() });
+      return { handled: true, role, turnId };
+    }
     case 'post_text': {
       if (securityGuard && securityGuard.isLocked()) {
         emit({ type: 'security_blocked', reason: 'intruder_locked' });
@@ -100,6 +273,13 @@ export function handleControlMessage(
     case 'stop_all': {
       stopAll();
       floorLock.onCeoSpeakingEnd();
+      return { handled: true };
+    }
+    case 'shutdown': {
+      stopAll();
+      floorLock.onCeoSpeakingEnd();
+      emit({ type: 'shutting_down', tsMs: nowMs() });
+      onShutdown();
       return { handled: true };
     }
     default:
@@ -126,6 +306,10 @@ export function joinReadyExecutiveBots({
   channelId,
   securityGuard,
   floorLock,
+  audioCapture = null,
+  opusDecoderFactory = null,
+  afterSilenceBehavior = null,
+  silenceMs = 700,
   snapshotChannel,
   joinVoiceChannel,
   emit,
@@ -157,6 +341,7 @@ export function joinReadyExecutiveBots({
     onFatalExit(2);
   };
 
+  let earReceiverHandle = null;
   for (const bot of topology.bots) {
     const client = clients.get(bot.role);
     const player = players.get(bot.role);
@@ -187,24 +372,28 @@ export function joinReadyExecutiveBots({
     connections.set(bot.role, conn);
 
     if (bot.receiverEnabled) {
-      client.on('voiceStateUpdate', (_oldState, newState) => {
-        securityGuard.onVoiceStateUpdate(newState);
+      client.on('voiceStateUpdate', (oldState, newState) => {
+        handleVoiceStateChange(oldState, newState, {
+          voiceChannelId: channelId,
+          ceoUserId: topology.ceoUserId,
+          securityGuard,
+          emit,
+        });
       });
-      conn.receiver.speaking.on('start', (userId) => {
-        handleControlMessage(
-          { type: 'ceo_speaking_start', userId },
-          { ceoUserId: topology.ceoUserId, knownBotIds, floorLock, securityGuard, emit },
-        );
-      });
-      conn.receiver.speaking.on('end', (userId) => {
-        handleControlMessage(
-          { type: 'ceo_speaking_end', userId },
-          { ceoUserId: topology.ceoUserId, knownBotIds, floorLock, securityGuard, emit },
-        );
+      earReceiverHandle = attachCeoAudioReceiver(conn, {
+        ceoUserId: topology.ceoUserId,
+        knownBotIds,
+        floorLock,
+        securityGuard,
+        audioCapture,
+        opusDecoderFactory,
+        afterSilenceBehavior,
+        silenceMs,
+        emit,
       });
     }
   }
-  return { ok: true, knownBotIds: [...knownBotIds] };
+  return { ok: true, knownBotIds: [...knownBotIds], earReceiverHandle };
 }
 
 export async function startSidecar(env = process.env) {
@@ -222,22 +411,49 @@ export async function startSidecar(env = process.env) {
     createAudioResource,
     NoSubscriberBehavior,
     AudioPlayerStatus,
+    EndBehaviorType,
   } = voiceMod;
+  let prism = null;
+  try {
+    const prismMod = await import('prism-media');
+    prism = prismMod.default ?? prismMod;
+  } catch {
+    emitJsonl(process.stderr, { type: 'ear_decoder_unavailable', reason: 'prism-media_missing' });
+  }
 
   const players = new Map();
   const clients = new Map();
   const connections = new Map();
+  const activeStreams = new Map();
+  const activeTurnMeta = new Map();
   const knownBotIds = [];
 
   const emit = (payload) => emitJsonl(process.stdout, payload);
+  const destroyRoleStream = (role) => {
+    const entry = activeStreams.get(role);
+    if (!entry) return;
+    activeStreams.delete(role);
+    try {
+      entry.stream.destroy();
+    } catch {
+      // ignore stream teardown errors
+    }
+  };
+
   const floorLock = new FloorLock({
     stopPlayback: (role) => {
+      destroyRoleStream(role);
+      activeTurnMeta.delete(role);
       const player = players.get(role);
       if (player) player.stop(true);
     },
   });
 
   const stopAll = () => {
+    for (const role of [...activeStreams.keys()]) {
+      destroyRoleStream(role);
+    }
+    activeTurnMeta.clear();
     for (const player of players.values()) {
       player.stop(true);
     }
@@ -291,10 +507,25 @@ export async function startSidecar(env = process.env) {
     const player = createAudioPlayer({
       behaviors: { noSubscriber: NoSubscriberBehavior.Pause },
     });
+    player.on(AudioPlayerStatus.Playing, () => {
+      const meta = activeTurnMeta.get(bot.role);
+      if (meta && !meta.playedEmitted) {
+        meta.playedEmitted = true;
+        emit({ type: 'played', role: bot.role, turnId: meta.turnId, tsMs: Date.now() });
+      }
+    });
     player.on(AudioPlayerStatus.Idle, () => {
+      const meta = activeTurnMeta.get(bot.role);
+      if (meta) {
+        emit({ type: 'playback_idle', role: bot.role, turnId: meta.turnId, tsMs: Date.now() });
+        activeTurnMeta.delete(bot.role);
+      }
+      activeStreams.delete(bot.role);
       floorLock.releaseAgentFloor(bot.role);
     });
     player.on('error', () => {
+      destroyRoleStream(bot.role);
+      activeTurnMeta.delete(bot.role);
       floorLock.releaseAgentFloor(bot.role);
     });
     clients.set(bot.role, client);
@@ -309,6 +540,17 @@ export async function startSidecar(env = process.env) {
 
   await Promise.all(readyPromises);
 
+  const silenceMs = Math.max(300, Math.min(2500, Number(env.DISCORD_VOICE_SILENCE_MS || 700)));
+  const audioCapture = createCeoAudioCapture({
+    ceoUserId: topology.ceoUserId,
+    knownBotIds,
+    silenceMs,
+    emit,
+  });
+  const opusDecoderFactory = prism?.opus?.Decoder
+    ? () => new prism.opus.Decoder({ rate: 48000, channels: 2, frameSize: 960 })
+    : null;
+
   const joinRes = joinReadyExecutiveBots({
     topology,
     clients,
@@ -319,6 +561,10 @@ export async function startSidecar(env = process.env) {
     channelId,
     securityGuard,
     floorLock,
+    audioCapture,
+    opusDecoderFactory,
+    afterSilenceBehavior: EndBehaviorType?.AfterSilence ?? null,
+    silenceMs,
     snapshotChannel,
     joinVoiceChannel,
     emit,
@@ -353,6 +599,47 @@ export async function startSidecar(env = process.env) {
     return { async: true };
   };
 
+  const startAudioStream = (role, { turnId }) => {
+    if (securityGuard.isLocked()) return { ok: false, reason: 'intruder_locked' };
+    const player = players.get(role);
+    if (!player) return { ok: false, reason: 'missing_player' };
+    destroyRoleStream(role);
+    const stream = new PassThrough();
+    activeStreams.set(role, { turnId, stream, firstChunkEmitted: false });
+    activeTurnMeta.set(role, { turnId, playedEmitted: false });
+    player.play(createAudioResource(stream));
+    return { ok: true, async: true };
+  };
+
+  const writeAudioChunk = (role, turnId, buf) => {
+    const entry = activeStreams.get(role);
+    if (!entry || (turnId && entry.turnId !== turnId) || entry.stream.destroyed) return false;
+    entry.stream.write(buf);
+    if (!entry.firstChunkEmitted && buf.length > 0) {
+      entry.firstChunkEmitted = true;
+      emit({ type: 'first_audio', role, turnId: entry.turnId, tsMs: Date.now() });
+    }
+    return true;
+  };
+
+  const endAudioStream = (role, turnId) => {
+    const entry = activeStreams.get(role);
+    if (!entry || (turnId && entry.turnId !== turnId) || entry.stream.destroyed) return false;
+    entry.stream.end();
+    return true;
+  };
+
+  const cancelAudioStream = (role, turnId) => {
+    const entry = activeStreams.get(role);
+    if (entry && (!turnId || entry.turnId === turnId)) {
+      destroyRoleStream(role);
+    }
+    activeTurnMeta.delete(role);
+    const player = players.get(role);
+    if (player) player.stop(true);
+    return true;
+  };
+
   emit({
     type: 'ready',
     roles: topology.bots.map((b) => b.role),
@@ -360,6 +647,17 @@ export async function startSidecar(env = process.env) {
     guildId,
     voiceChannelId: channelId,
   });
+
+  let closed = false;
+  const shutdown = () => {
+    if (closed) return;
+    closed = true;
+    joinRes.earReceiverHandle?.cleanupAll?.();
+    stopAll();
+    destroyConnections();
+    for (const client of clients.values()) client.destroy();
+    rl.close();
+  };
 
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   rl.on('line', (line) => {
@@ -380,16 +678,15 @@ export async function startSidecar(env = process.env) {
       emit,
       sendText,
       playAudio,
+      startAudioStream,
+      writeAudioChunk,
+      endAudioStream,
+      cancelAudioStream,
       stopAll,
+      onShutdown: shutdown,
     });
   });
 
-  const shutdown = () => {
-    stopAll();
-    destroyConnections();
-    for (const client of clients.values()) client.destroy();
-    rl.close();
-  };
   process.once('SIGTERM', shutdown);
   process.once('SIGINT', shutdown);
 }

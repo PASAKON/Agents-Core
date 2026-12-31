@@ -25,11 +25,12 @@ import errno
 import hmac
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import re
 import time
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,6 +41,19 @@ PRIMARY_KEY_ENV = "GEMINI_DISCORD_VOICE_API_KEY"
 ALIAS_KEY_ENV = "DISCORD_VOICE_GEMINI_KEY"
 FORBIDDEN_KEY_ENVS = ("CARE_GEMINI_API_KEY", "GEMINI_API_KEY")
 ALLOWED_MODELS = ("gemini-2.5-flash-lite", "gemini-3-flash-preview", "gemini-3-flash")
+GEMINI_API_HOST = "generativelanguage.googleapis.com"
+GEMINI_LIST_RATES_USD_PER_1M: dict[str, dict[str, float]] = {
+    "gemini-2.5-flash-lite": {"input": 0.10, "output": 0.40, "audio_input": 0.30},
+    "gemini-3-flash-preview": {"input": 0.50, "output": 3.00, "audio_input": 1.00},
+    "gemini-3-flash": {"input": 0.50, "output": 3.00, "audio_input": 1.00},
+}
+STT_PROVIDER_POLICY: dict[str, str] = {
+    "provider": "google-gemini-generateContent",
+    "endpoint_host": GEMINI_API_HOST,
+    "key_env": PRIMARY_KEY_ENV,
+    "cost_policy": "list_credit_cap_10_usd_monthly_0_real_cash",
+    "audio_retention": "in_memory_only_zero_disk_after_turn",
+}
 MAX_CONTEXT_TURNS = 12
 MAX_SUMMARY_CHARS = 1200
 MONTHLY_LIST_CREDIT_CAP_USD = 10.0
@@ -53,6 +67,24 @@ BANNED_PROVIDER_MARKERS = (
     "fal.ai",
     "texttospeech.googleapis.com",
     "api.openai.com/v1/realtime",
+)
+
+# --- On-demand room & HumanVoice Rule 8 constants ---
+DEFAULT_MAX_SESSION_S = 1800
+MAX_ALLOWED_SESSION_S = 7200
+DEFAULT_AUTO_LEAVE_GRACE_S = 30
+LATENCY_STAGES = ("stt_ms", "llm_first_token_ms", "first_audio_ms", "played_ms", "total_ms")
+_SAFE_TURN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_BANNED_AI_CHARS_RE = re.compile(r"[—–…“”‘’«»·→←×]")
+_MARKDOWN_NOISE_RE = re.compile(r"[*_`#>|]+")
+VOICE_SYSTEM_PROMPT = (
+    "คุณคือเลขาผู้บริหาร MoonieX ในห้องเสียงอ่านอย่างเดียว (read-only) "
+    "ตอบจาก status snapshot ที่ให้เท่านั้น ห้ามบอกว่าสั่ง merge deploy จ่ายเงิน "
+    "ส่งข้อความหาลูกค้า หรือแก้ระบบได้ ถ้ามีคำสั่งให้ทำจริงให้แนะนำส่ง /run card. "
+    "กฎภาษาพูด HumanVoice Rule 8: พูดสั้น ตรง ภาษาไทยธรรมดาแบบคนคุยกัน 1-2 ประโยคสั้นๆ "
+    "ห้ามใช้ markdown, เครื่องหมายดอกจัน, หัวข้อ, ลิสต์, อีโมจิ, URL, โค้ด หรืออักขระ AI "
+    "ถ้าโพสต์ข้อความให้เขียนสั้น กระชับ แยกบรรทัดอ่านง่าย."
 )
 
 # --- Breaker 2 constants ---
@@ -240,6 +272,166 @@ def read_private_json(path: Path) -> dict[str, Any] | None:
     if not isinstance(data, dict):
         raise VoiceCircuitBreakerError(f"invalid_json_object: {path.name}")
     return data
+
+
+def append_private_jsonl(path: Path, payload: Mapping[str, Any]) -> None:
+    """Append one JSONL line with 0600 perms and refuse symlinks (O_NOFOLLOW)."""
+    path = Path(path)
+    if path.is_symlink():
+        raise VoiceCircuitBreakerError(f"symlink_refused: {path.name}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.parent.is_symlink():
+        raise VoiceCircuitBreakerError(f"symlink_dir_refused: {path.parent.name}")
+    raw = (json.dumps(dict(payload), ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise VoiceCircuitBreakerError(f"symlink_refused: {path.name}") from None
+        raise
+    with os.fdopen(fd, "ab") as fh:
+        fh.write(raw)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def sanitize_spoken_thai(text: str, *, max_chars: int = 260) -> str:
+    """Enforce HumanVoice Rule 8 for spoken output: plain short Thai, zero markdown/URLs/AI chars."""
+    clean = _URL_RE.sub("", str(text or ""))
+    clean = _BANNED_AI_CHARS_RE.sub(" ", clean)
+    clean = _MARKDOWN_NOISE_RE.sub(" ", clean)
+    clean = re.sub(r"^\s*[-•]\s+", "", clean, flags=re.MULTILINE)
+    clean = " ".join(clean.split())
+    if len(clean) > max_chars:
+        cut = clean[:max_chars].rsplit(" ", 1)[0].strip()
+        clean = cut if len(cut) >= max_chars // 2 else clean[:max_chars].strip()
+    return clean
+
+
+def estimate_gemini_cost_usd(
+    model: str,
+    *,
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+    audio_tokens: int = 0,
+    audio_seconds: float = 0.0,
+    output_chars: int = 0,
+) -> float:
+    """Conservative list-credit cost estimate for allow-listed Gemini voice models."""
+    clean_model = validate_model(model)
+    rates = GEMINI_LIST_RATES_USD_PER_1M[clean_model]
+    in_tok = max(0, int(input_tokens))
+    out_tok = max(0, int(output_tokens))
+    aud_tok = max(0, int(audio_tokens))
+    if aud_tok == 0 and audio_seconds > 0:
+        aud_tok = math.ceil(float(audio_seconds) * 32.0)
+    if out_tok == 0 and output_chars > 0:
+        out_tok = math.ceil(int(output_chars) / 3.0)
+    usd = (
+        (in_tok * rates["input"])
+        + (aud_tok * rates["audio_input"])
+        + (out_tok * rates["output"])
+    ) / 1_000_000.0
+    return round(max(0.000001 if (in_tok or aud_tok or out_tok) else 0.0, usd), 6)
+
+
+def _percentile(sorted_vals: Sequence[float], pct: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return round(float(sorted_vals[0]), 2)
+    pos = (len(sorted_vals) - 1) * (pct / 100.0)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return round(float(sorted_vals[lo]), 2)
+    frac = pos - lo
+    return round(float(sorted_vals[lo]) * (1.0 - frac) + float(sorted_vals[hi]) * frac, 2)
+
+
+def record_latency_turn(path: Path, record: Mapping[str, Any]) -> dict[str, Any]:
+    """Write numeric-only per-stage latency record (zero chat text, audio, or tokens)."""
+    turn_id = str(record.get("turn_id") or "").strip()
+    if not _SAFE_TURN_ID_RE.fullmatch(turn_id):
+        raise VoiceCircuitBreakerError(f"invalid_turn_id: {turn_id!r}")
+    role = normalize_voice_cxo_role(str(record.get("role") or "cos"))
+    if role not in CXO_ROLES:
+        role = "cos"
+    model = str(record.get("model") or "").strip()
+    if model:
+        model = validate_model(model)
+    safe: dict[str, Any] = {
+        "turn_id": turn_id,
+        "ts": _utc_now_iso(),
+        "role": role,
+    }
+    if model:
+        safe["model"] = model
+    eos_ts = record.get("eos_ts_ms")
+    if isinstance(eos_ts, (int, float)) and not isinstance(eos_ts, bool) and eos_ts >= 0:
+        safe["eos_ts_ms"] = round(float(eos_ts), 2)
+    for stage in LATENCY_STAGES:
+        val = record.get(stage)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+            safe[stage] = round(float(val), 2)
+    append_private_jsonl(path, safe)
+    return safe
+
+
+def read_latency_records(path: Path) -> list[dict[str, Any]]:
+    """Read numeric latency JSONL records refusing symlinks."""
+    path = Path(path)
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise VoiceCircuitBreakerError(f"symlink_refused: {path.name}") from None
+        raise
+    out: list[dict[str, Any]] = []
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        for line in fh:
+            raw = line.strip()
+            if not raw:
+                continue
+            try:
+                obj = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                out.append(obj)
+    return out
+
+
+def summarize_latency(records: Sequence[Mapping[str, Any]], *, min_turns_target: int = 20) -> dict[str, Any]:
+    """Compute count, median, and p95 per latency stage across recorded turns."""
+    stages: dict[str, dict[str, Any]] = {}
+    for stage in LATENCY_STAGES:
+        vals = sorted(
+            float(r[stage])
+            for r in records
+            if isinstance(r.get(stage), (int, float)) and not isinstance(r.get(stage), bool) and float(r[stage]) >= 0
+        )
+        stages[stage] = {
+            "count": len(vals),
+            "median_ms": _percentile(vals, 50.0) if vals else None,
+            "p95_ms": _percentile(vals, 95.0) if vals else None,
+        }
+    count = len(records)
+    return {
+        "count": count,
+        "meets_target_20_turns": count >= int(min_turns_target),
+        "stages": stages,
+    }
 
 
 # --- Breaker 1: Isolated key, model allowlist, paid-provider ban, 12-turn window, $10 list cap ---

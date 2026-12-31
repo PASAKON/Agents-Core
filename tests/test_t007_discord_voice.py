@@ -20,6 +20,9 @@ from lib.discord_voice_guard import (  # noqa: E402
     BOT_PROFILES,
     COLAB_VOICE_ENABLED,
     DISCORD_EXEC_DENY_MASK,
+    GEMINI_API_HOST,
+    STT_PROVIDER_POLICY,
+    VOICE_SYSTEM_PROMPT,
     ConversationWindow,
     HourlyCallLimiter,
     MonthlyBudgetTracker,
@@ -28,9 +31,14 @@ from lib.discord_voice_guard import (  # noqa: E402
     check_colab_voice_allowed,
     check_host_fill_for_voice,
     check_voice_action_boundary,
+    estimate_gemini_cost_usd,
     load_bot_roster,
+    read_latency_records,
     read_private_json,
+    record_latency_turn,
     resolve_voice_gemini_key,
+    sanitize_spoken_thai,
+    summarize_latency,
     validate_ceo_user_id,
     validate_guild_and_channel_ids,
     validate_model,
@@ -282,6 +290,15 @@ def test_breaker5_host_fill_and_systemd_template():
     assert "NoNewPrivileges=yes" in unit
     assert "--path /discord-voice" in unit
     assert "discord_voice_bridge.py serve" in unit
+    assert "Restart=no" in unit
+    assert "RuntimeMaxSec=7200" in unit
+    assert "[Install]" not in unit
+    assert "WantedBy=multi-user.target" not in unit
+
+    runbook = (ROOT / "docs" / "ops" / "t007-discord-voice-phase1.md").read_text(encoding="utf-8")
+    assert "enable --now" not in runbook
+    assert "generativelanguage.googleapis.com" in runbook
+    assert "in-memory only" in runbook.lower()
 
 
 def test_breaker6_transport_allowlist():
@@ -533,3 +550,311 @@ def test_community_admin_audit_and_run_gate():
     assert res["ok"] is True
     assert called[0][0] == "PATCH" and called[0][1] == f"/channels/{VOICE_CH_ID}"
     assert called[0][2]["permission_overwrites"][0]["deny"] == str(0x100400)
+
+
+# --- T007 Conversation Loop Tests (Ear STT, Brain SSE, Streamed Mouth, On-Demand Stop/Timer, Latency) ---
+
+def _make_wav_bytes(duration_ms: int = 200, sample_rate: int = 16000) -> bytes:
+    import io
+    import wave
+
+    nframes = int(sample_rate * duration_ms / 1000)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(b"\x10\x00" * nframes)
+    return buf.getvalue()
+
+
+def test_stt_uses_isolated_key_records_cost_and_keeps_zero_audio_on_disk(tmp_path: Path):
+    usage_path = tmp_path / "usage.json"
+    budget = MonthlyBudgetTracker(usage_path)
+    limiter = HourlyCallLimiter()
+    captured: list[dict] = []
+
+    def _fake_post(url: str, headers: dict, body: dict, timeout_s: float) -> dict:
+        captured.append({"url": url, "headers": dict(headers), "body": body})
+        return {
+            "candidates": [{"content": {"parts": [{"text": "เช็คสถานะวันนี้หน่อย"}]}}],
+            "usageMetadata": {
+                "promptTokenCount": 50,
+                "candidatesTokenCount": 12,
+                "promptTokensDetails": [{"modality": "AUDIO", "tokenCount": 32}],
+            },
+        }
+
+    wav = _make_wav_bytes(250)
+    res = bridge_mod.transcribe_ceo_audio(
+        wav,
+        environ=_minimal_env(CARE_GEMINI_API_KEY="other-care-key"),
+        budget=budget,
+        limiter=limiter,
+        post_json_fn=_fake_post,
+        now_ts=1735689600.0,
+    )
+    assert res["text"] == "เช็คสถานะวันนี้หน่อย"
+    assert res["provider"] == STT_PROVIDER_POLICY["provider"]
+    assert res["destination"] == GEMINI_API_HOST
+    assert res["audio_retained"] is False
+    assert res["cost_usd"] > 0
+    assert captured[0]["url"].startswith(f"https://{GEMINI_API_HOST}/v1beta/models/")
+    assert TEST_VOICE_VAL not in captured[0]["url"]
+    assert captured[0]["headers"]["x-goog-api-key"] == TEST_VOICE_VAL
+    # Zero audio files written to disk; only usage.json exists.
+    files = sorted(p.name for p in tmp_path.rglob("*") if p.is_file())
+    assert files == ["usage.json"]
+    saved_usage = read_private_json(usage_path)
+    assert saved_usage is not None and saved_usage["calls"] == 1 and saved_usage["real_cash_usd"] == 0.0
+
+
+def test_brain_sse_rule8_prompt_action_block_and_end_to_end_turn(tmp_path: Path):
+    import base64
+    import io
+
+    bdir = tmp_path / "voice-bridge"
+    budget = MonthlyBudgetTracker(bdir / "usage.json")
+    limiter = HourlyCallLimiter()
+    win = ConversationWindow()
+    bridge = bridge_mod.AdvisoryBridge(bdir)
+    out = io.StringIO()
+    seen_bodies: list[dict] = []
+
+    def _fake_stream(_url: str, headers: dict, body: dict, _timeout_s: float):
+        assert headers["x-goog-api-key"] == TEST_VOICE_VAL
+        seen_bodies.append(body)
+        yield {"candidates": [{"content": {"parts": [{"text": "**สถานะ** ปกติดีครับ — "}]}}]}
+        yield {
+            "candidates": [{"content": {"parts": [{"text": "ดิสก์อยู่ที่ 80% https://example.com"}]}}],
+            "usageMetadata": {"promptTokenCount": 120, "candidatesTokenCount": 20},
+        }
+
+    # Action boundary refuses merge before calling LLM.
+    blocked = bridge_mod.stream_voice_answer(
+        "merge PR 1433 right now",
+        {"read_only": True},
+        context_window=win,
+        environ=_minimal_env(),
+        budget=budget,
+        limiter=limiter,
+        stream_post_fn=_fake_stream,
+    )
+    assert blocked["blocked_action"] is True
+    assert seen_bodies == []
+
+    # Normal utterance flows through STT -> Brain SSE -> streamed edge-tts -> latency log.
+    def _fake_stt(_audio_bytes: bytes, **_kwargs) -> dict:
+        return {"text": "สรุปสถานะหน่อยครับ", "stt_ms": 115.0}
+
+    def _fake_tts_chunks(_text: str, _role: str):
+        yield b"chunk1"
+        yield b"chunk2"
+
+    res = bridge_mod.process_ceo_utterance(
+        {
+            "type": "ceo_utterance",
+            "turnId": "t-e2e-1",
+            "eosTsMs": 1700000001000,
+            "mimeType": "audio/wav",
+            "audioB64": base64.b64encode(_make_wav_bytes(200)).decode("ascii"),
+        },
+        out_stream=out,
+        bridge=bridge,
+        context_window=win,
+        budget=budget,
+        limiter=limiter,
+        latency_path=bdir / "latency.jsonl",
+        snapshot={"read_only": True, "host_fill": {"disk_pct": 80.0}},
+        environ=_minimal_env(),
+        stt_fn=_fake_stt,
+        llm_fn=lambda text, snap, **kw: bridge_mod.stream_voice_answer(
+            text, snap, stream_post_fn=_fake_stream, **kw
+        ),
+        tts_stream_fn=lambda text, role, turn_id, stream, **kw: bridge_mod.stream_edge_tts_to_sidecar(
+            text, role, turn_id, stream, chunk_iter_fn=_fake_tts_chunks, **kw
+        ),
+        finalize_immediately=True,
+    )
+    assert res["ok"] is True
+    assert len(seen_bodies) == 1
+    assert seen_bodies[0]["system_instruction"]["parts"][0]["text"] == VOICE_SYSTEM_PROMPT
+    assert "*" not in res["spoken_text"] and "—" not in res["spoken_text"] and "https://" not in res["spoken_text"]
+    assert sanitize_spoken_thai("• **โอเค** — ดูที่ https://x.invalid ครับ") == "โอเค ดูที่ ครับ"
+    assert estimate_gemini_cost_usd("gemini-2.5-flash-lite", audio_seconds=2.0, output_chars=60) > 0
+
+    msgs = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
+    assert [m["type"] for m in msgs] == [
+        "post_text",
+        "speak_stream_start",
+        "speak_stream_chunk",
+        "speak_stream_chunk",
+        "speak_stream_end",
+    ]
+    # Zero audio files left on disk.
+    assert [p.suffix for p in bdir.rglob("*") if p.is_file() and p.suffix in (".wav", ".mp3")] == []
+
+
+def test_crash_safe_stop_works_when_sidecar_already_crashed(tmp_path: Path):
+    bdir = tmp_path / "voice-bridge"
+    tts_dir = bdir / "tts"
+    tts_dir.mkdir(parents=True)
+    stale_mp3 = tts_dir / "old.mp3"
+    stale_mp3.write_bytes(b"tmp")
+    mgr = bridge_mod.VoiceSessionManager(bdir)
+    mgr.mark_active(pid=999001, sidecar_pid=999002, max_session_s=600, auto_leave_grace_s=30)
+
+    alive_set = {999001}  # sidecar 999002 already crashed/dead!
+    killed: list[tuple[int, int]] = []
+
+    def _fake_alive(pid: int | None) -> bool:
+        return pid in alive_set
+
+    def _fake_kill(pid: int, sig: int) -> None:
+        killed.append((pid, sig))
+        if pid == 999002:
+            raise ProcessLookupError("sidecar crashed")
+        alive_set.discard(pid)
+
+    res = mgr.stop_session(reason="sidecar_crashed_stop", kill_fn=_fake_kill, alive_fn=_fake_alive, sleep_fn=lambda _s: None)
+    assert res["ok"] is True
+    assert res["state"] == "stopped"
+    assert res["sidecar_was_alive"] is False
+    assert res["bridge_was_alive"] is True
+    assert res["ram_returned"] is True
+    assert not stale_mp3.exists()
+    assert mgr.status(alive_fn=_fake_alive)["state"] == "stopped"
+
+
+def test_independent_max_session_timer_and_ceo_left_auto_stop(tmp_path: Path):
+    import io
+    import threading
+    import time
+
+    class _HungSidecar:
+        pid = 888001
+
+        def __init__(self) -> None:
+            self.stdin = io.StringIO()
+            self._closed = threading.Event()
+            self.returncode: int | None = None
+            self.terminated = False
+
+            class _SilentStdout:
+                def __init__(self, evt: threading.Event) -> None:
+                    self._evt = evt
+
+                def __iter__(self):
+                    return self
+
+                def __next__(self):
+                    self._evt.wait(timeout=5.0)
+                    raise StopIteration
+
+            self.stdout = _SilentStdout(self._closed)
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.terminated = True
+            self.returncode = -15
+            self._closed.set()
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+        def kill(self):
+            self.terminate()
+
+    # 1. Hung sidecar emitting zero bytes is stopped by independent Python max-session timer.
+    bdir1 = tmp_path / "b1"
+    hung = _HungSidecar()
+    t0 = time.monotonic()
+    res1 = bridge_mod.supervise_sidecar(
+        hung,
+        bridge_dir=bdir1,
+        max_session_s=0.15,
+        auto_leave_grace_s=10.0,
+        poll_interval_s=0.02,
+    )
+    elapsed = time.monotonic() - t0
+    assert res1["stop_reason"] == "max_session_reached"
+    assert hung.terminated is True
+    assert elapsed < 2.0
+    st1 = read_private_json(bdir1 / "session.json")
+    assert st1 is not None and st1["state"] == "stopped" and st1["stop_reason"] == "max_session_reached"
+
+    # 2. ceo_left triggers auto-stop after grace window.
+    class _CeoLeftSidecar:
+        pid = 888002
+
+        def __init__(self) -> None:
+            self.stdin = io.StringIO()
+            self.stdout = io.StringIO(json.dumps({"type": "ceo_left", "userId": CEO_ID}) + "\n")
+            self.returncode: int | None = None
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            self.returncode = -9
+
+    bdir2 = tmp_path / "b2"
+    left_proc = _CeoLeftSidecar()
+    res2 = bridge_mod.supervise_sidecar(
+        left_proc,
+        bridge_dir=bdir2,
+        max_session_s=5.0,
+        auto_leave_grace_s=0.08,
+        poll_interval_s=0.02,
+    )
+    assert res2["stop_reason"] == "ceo_left_auto_stop"
+    assert "shutdown" in left_proc.stdin.getvalue()
+
+
+def test_latency_log_numeric_only_and_median_p95_over_25_turns(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    lpath = tmp_path / "latency.jsonl"
+    for i in range(25):
+        record_latency_turn(
+            lpath,
+            {
+                "turn_id": f"turn-{i:02d}",
+                "role": "cos",
+                "model": "gemini-2.5-flash-lite",
+                "eos_ts_ms": 1700000000000 + i * 1000,
+                "stt_ms": 100 + i * 10,
+                "llm_first_token_ms": 200 + i * 5,
+                "first_audio_ms": 270 + i * 3,
+                "played_ms": 600 + i * 20,
+                "total_ms": 600 + i * 20,
+                # Attempted private fields must be stripped and never persisted.
+                "text": "SECRET_TRANSCRIPT_DO_NOT_LOG",
+                "audioB64": "U0VDUkVUX0FVRElP",
+                "api_key": "SECRET_TOKEN",
+            },
+        )
+    raw = lpath.read_text(encoding="utf-8")
+    assert "SECRET_TRANSCRIPT_DO_NOT_LOG" not in raw
+    assert "U0VDUkVUX0FVRElP" not in raw
+    assert "SECRET_TOKEN" not in raw
+    assert stat.S_IMODE(lpath.stat().st_mode) == 0o600
+
+    summary = summarize_latency(read_latency_records(lpath))
+    assert summary["count"] == 25
+    assert summary["meets_target_20_turns"] is True
+    assert summary["stages"]["stt_ms"]["median_ms"] == 220.0
+    assert summary["stages"]["first_audio_ms"]["median_ms"] == 306.0
+    assert summary["stages"]["played_ms"]["p95_ms"] == 1056.0
+
+    rc = bridge_mod.main(["latency-report", "--bridge-dir", str(tmp_path), "--json"])
+    assert rc == 0
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["count"] == 25
+    assert cli_out["stages"]["stt_ms"]["p95_ms"] == 328.0
