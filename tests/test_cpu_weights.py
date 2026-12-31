@@ -42,7 +42,7 @@ def _load_manifest() -> list[tuple[str, str, str, str]]:
 
 def test_manifest_and_dropins_match_and_exclude_customer_units():
     rows = _load_manifest()
-    assert len(rows) == 34
+    assert len(rows) == 31
     seen = set()
     by_unit = {}
     for unit, nice, weight, cls in rows:

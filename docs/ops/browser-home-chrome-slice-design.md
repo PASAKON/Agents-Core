@@ -21,15 +21,13 @@ reports `persistent:repo`, `persistent:control`, `runtime-only`, or `none` befor
 
 ## 2. Batch Timer Drop-Ins (`Nice=15`, `CPUWeight=25`)
 
-All 30 units below are internal batch, report, snapshot, sweep, or check timers (none answer a
+All 27 units below are internal batch, report, snapshot, sweep, or check timers (none answer a
 customer):
 
 - `care-counts.service` (read-only LINE counts for COO)
 - `ceo-deadline-feed.service` (LungNote 24h deadline feed)
 - `contabo-invoice-reminder.service` (internal invoice mail to CEO)
-- `escalation-watch.service` (session/blocker stall sweep)
 - `exness-group-check.service` (daily read-only Exness group check)
-- `lunar-watch.service` (read-only LuNar error/silence/token report)
 - `node-probe.service` (node health probe sweep)
 - `org-bl-multi-drip.service` (scheduled YT/FB drip upload batch, not chat reply)
 - `org-care-drive-drain.service` (background Drive filing queue drain, not customer reply)
@@ -51,7 +49,6 @@ customer):
 - `org-snapshot.service` (hub ledger snapshot export)
 - `org-worktree-reap.service` (stale worktree sweep)
 - `quota-snapshot.service` (AI provider quota snapshot)
-- `spend-guard.service` (OpenRouter + fal spend check)
 - `tool-value-collect.service` (weekly tool-value collect)
 - `tool-value-report.service` (weekly tool-value report)
 

@@ -6,9 +6,7 @@ bl-flow-daemon.service	-	30	priority	RUN-20261231-2224-974f background BL flow w
 care-counts.service	15	25	batch	read-only LINE counts report for COO
 ceo-deadline-feed.service	15	25	batch	LungNote 24h deadline feed digest
 contabo-invoice-reminder.service	15	25	batch	internal invoice reminder mail to CEO
-escalation-watch.service	15	25	batch	internal session and blocker stall sweep
 exness-group-check.service	15	25	batch	daily read-only Exness rebate group check
-lunar-watch.service	15	25	batch	read-only LuNar error/silence/token report
 node-probe.service	15	25	batch	node health probe sweep
 org-bl-multi-drip.service	15	25	batch	scheduled YT/FB drip upload batch
 org-care-drive-drain.service	15	25	batch	background Drive filing queue drain
@@ -30,6 +28,5 @@ org-room-lifecycle-map.service	15	25	batch	Paseo room-lifecycle policy map refre
 org-snapshot.service	15	25	batch	hub ledger snapshot export
 org-worktree-reap.service	15	25	batch	stale worktree sweep
 quota-snapshot.service	15	25	batch	AI provider quota snapshot
-spend-guard.service	15	25	batch	OpenRouter and fal spend check
 tool-value-collect.service	15	25	batch	weekly tool-value metrics collect
 tool-value-report.service	15	25	batch	weekly tool-value report
