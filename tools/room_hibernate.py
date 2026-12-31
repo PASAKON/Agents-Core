@@ -28,6 +28,7 @@ from pathlib import Path
 import re
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Mapping
 
@@ -273,15 +274,24 @@ def refresh_policy_map_quiet(
     config_path: Path = DEFAULT_CONFIG_PATH,
     paseo_home: Path | None = None,
     locks_dir: Path | None = None,
+    timeout_s: float = 2.0,
 ) -> bool:
-    """Best-effort refresh called when a room opens. Never raises or blocks launch."""
-    try:
-        eff_home = Path(paseo_home) if paseo_home is not None else paseo_ph.home()
-        payload = build_policy_map(config_path=config_path, paseo_home=eff_home, locks_dir=locks_dir)
-        write_policy_atomic(eff_home / "room-lifecycle.json", payload)
-        return True
-    except Exception:
-        return False
+    """Best-effort bounded refresh called when a room opens. Never raises or hangs launch()."""
+    outcome: list[bool] = []
+
+    def _run() -> None:
+        try:
+            eff_home = Path(paseo_home) if paseo_home is not None else paseo_ph.home()
+            payload = build_policy_map(config_path=config_path, paseo_home=eff_home, locks_dir=locks_dir)
+            write_policy_atomic(eff_home / "room-lifecycle.json", payload)
+            outcome.append(True)
+        except Exception:
+            outcome.append(False)
+
+    worker = threading.Thread(target=_run, daemon=True)
+    worker.start()
+    worker.join(timeout=max(0.0, float(timeout_s)))
+    return bool(outcome and outcome[0])
 
 
 def _daemon_log_files(paseo_home: Path) -> list[Path]:
