@@ -182,6 +182,11 @@ print(display, model, effort, name, sep='\t')   # C-level name last: empty for a
 [ -n "$DISPLAY" ] || exit 2
 
 ROLE_PROMPT="$(cat "$ROLE_DOC")"
+LESSONS_PY="$ROOT/.venv/bin/python"; [ -x "$LESSONS_PY" ] || LESSONS_PY=python3
+LESSONS_BLOCK="$(cd "$ROOT" && "$LESSONS_PY" -m lib.lessons "$ROLE" 2>/dev/null || true)"
+if [ -n "$LESSONS_BLOCK" ]; then
+  ROLE_PROMPT="${ROLE_PROMPT}"$'\n\n'"${LESSONS_BLOCK}"
+fi
 
 MCP_CONFIG="$(mktemp "${TMPDIR:-/tmp}/cxo-mcp-XXXXXX")"
 mv "$MCP_CONFIG" "$MCP_CONFIG.json"

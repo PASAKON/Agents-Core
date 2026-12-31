@@ -365,8 +365,14 @@ def first_prompt(sid: str, lane: str, project: str, owner: str) -> str:
     """The one-line first prompt a Project Head starts with (the Windows
     launcher asks for it too, so both hosts say the same thing)."""
     brief_path = BRIEFS_DIR / f"{roles.PH_ROLE}-{sid}.md"
-    return (f"You are {roles.ph_display(lane)} #{sid} for project {project}; you report to "
+    base = (f"You are {roles.ph_display(lane)} #{sid} for project {project}; you report to "
             f"{lane}-{owner}. Your brief is {brief_path}. Read it, run /session-open, then start.")
+    try:
+        from lib.lessons import safe_lessons_prompt
+        block = safe_lessons_prompt(roles.PH_ROLE)
+    except Exception:  # noqa: BLE001 — missing/unreadable lessons must never block startup
+        block = ""
+    return f"{base} {block.replace(chr(10), ' ')}" if block else base
 
 
 def windows_launcher_args(sid: str, lane: str, project: str) -> list[str]:

@@ -11,8 +11,22 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 import agy_permit  # noqa: E402
+try:
+    from lib import lessons  # noqa: E402
+except Exception:  # noqa: BLE001 — missing lessons module must never stop room startup
+    lessons = None
+
+
+def _safe_lessons(role: str) -> str:
+    if lessons is None:
+        return ""
+    try:
+        return lessons.safe_lessons_prompt(role)
+    except Exception:  # noqa: BLE001
+        return ""
 
 SID = re.compile(r"[0-9a-f]{8}")
 UUID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -43,6 +57,9 @@ def _text(env, agy) -> str:
                     "--subject \"<subject>\" <target> \"<message>\". To read your mailbox: "
                     "bash scripts/hub/org-python.sh -m tools.letters list. "
                     "For CEO cards/questions: bash scripts/hub/org-python.sh tools/ask_run.py ask|create ...")
+        block = _safe_lessons(role)
+        if block:
+            out += "\n\n" + block
         return out
     out = (f"You are a Project Head #{sid} of lane {lane} for project {env.get('ORG_PH_PROJECT', '')}; "
            f"you report to {lane}-{env.get('ORG_PH_OWNER', '')}. Before anything else, "
@@ -54,6 +71,9 @@ def _text(env, agy) -> str:
                 f"{ROOT}: bash scripts/hub/org-python.sh -m tools.send_to_cxo --kind report --prio normal "
                 f"--subject \"<subject>\" {lane} \"<message>\". To read your mailbox, run: "
                 "bash scripts/hub/org-python.sh -m tools.letters list")
+    block = _safe_lessons("project_head")
+    if block:
+        out += "\n\n" + block
     return out
 
 

@@ -1,0 +1,6 @@
+role: project_head
+entries:
+  - date: "2026-12-31"
+    miss: "T007 PR #1439 and #1441 shipped recycled-PID signaling, SpeakingMap 100ms split utterances, and pre-boot /run status resolution bugs"
+    rule: "verify PID starttime and cmdline before signaling, test real dependency timing and error paths, and never require a systemd RuntimeDirectory to exist before unit start"
+    evidence: "PR-1441"
