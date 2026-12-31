@@ -967,14 +967,24 @@ class BlDmBrowser:
 
     _close_timeout_s: float = 4.0
 
+    @staticmethod
+    def _extract_playwright_driver_proc(pw: Any) -> Any:
+        impl = getattr(pw, "_impl_obj", None)
+        conn = getattr(impl, "_connection", None)
+        transport = getattr(conn, "_transport", None)
+        return getattr(transport, "_proc", None)
+
     def close(self) -> None:
         # A tab we opened ourselves is closed again, so a probe leaves the Browser Home as it found
         # it; a tab we reused is left alone, because it is the human's — EXCEPT after a live send on
         # a real CDP connection, where reloading `MESSAGES_URL` deselects the active chat pane so
         # TikTok does not silently clear unread badges on split-second incoming replies while idle.
         # NEVER call `browser.close()` on a shared `connect_over_cdp` Browser Home daemon.
-        # Run teardown inside a daemon thread with a bounded join so a wedged CDP teardown cannot
-        # hold the home lock or stall exit; `_release_home_lock()` ALWAYS runs immediately in finally.
+        # Real Playwright `SyncPlaywright` uses `greenlet` bound to the calling thread (calling
+        # `pw.stop()` from another thread raises `greenlet.error` and leaks `node run-driver`), so
+        # when a real Playwright driver process is present we run `_teardown()` on the calling thread
+        # guarded by a `threading.Timer` watchdog that kills only the ephemeral `node run-driver`
+        # child pipe helper on timeout; `_release_home_lock()` ALWAYS runs immediately in `finally`.
         pw = self._pw
         page = self.page
         own_page = self._own_page
@@ -1011,7 +1021,32 @@ class BlDmBrowser:
                     pass
 
         try:
-            if pw is not None or own_page or (did_live_send and not dry_run):
+            driver_proc = self._extract_playwright_driver_proc(pw) if pw is not None else None
+            if driver_proc is not None:
+                timed_out = False
+
+                def _kill_wedged_driver() -> None:
+                    nonlocal timed_out
+                    timed_out = True
+                    try:
+                        if getattr(driver_proc, "returncode", None) is None:
+                            driver_proc.kill()
+                    except Exception:
+                        pass
+
+                wd = threading.Timer(timeout_s, _kill_wedged_driver)
+                wd.daemon = True
+                wd.start()
+                try:
+                    _teardown()
+                finally:
+                    wd.cancel()
+                if timed_out:
+                    print(
+                        f"bl_dm: CDP teardown timed out after {timeout_s:.1f}s; terminated driver helper and releasing lock",
+                        file=sys.stderr,
+                    )
+            elif pw is not None or own_page or (did_live_send and not dry_run):
                 t = threading.Thread(target=_teardown, name="bl-dm-cdp-close", daemon=True)
                 t.start()
                 t.join(timeout=timeout_s)

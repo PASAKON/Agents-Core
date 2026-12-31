@@ -200,3 +200,50 @@ def test_close_bounds_blocking_cdp_teardown_and_releases_lock() -> None:
     finally:
         b._release_home_lock = orig_release  # type: ignore[method-assign]
         unblock.set()
+
+
+def test_close_real_sync_playwright_greenlet_and_wedged_driver_watchdog() -> None:
+    import os
+    import signal
+    import sys
+    import time
+
+    import pytest
+
+    pw_mod = pytest.importorskip("playwright.sync_api")
+
+    class _DummyPage:
+        pass
+
+    # 1. Normal stop on calling greenlet thread must exit driver cleanly (returncode == 0, no greenlet.error).
+    pw1 = pw_mod.sync_playwright().start()
+    proc1 = BlDmBrowser._extract_playwright_driver_proc(pw1)
+    assert proc1 is not None
+    b1 = BlDmBrowser(page=_DummyPage(), dry_run=True)
+    b1._pw = pw1
+    b1.close()
+    assert proc1.returncode == 0
+
+    # 2. Wedged Playwright node driver (SIGSTOP on POSIX) must be terminated by watchdog within budget.
+    if sys.platform == "win32" or not hasattr(signal, "SIGSTOP"):
+        return
+    pw2 = pw_mod.sync_playwright().start()
+    proc2 = BlDmBrowser._extract_playwright_driver_proc(pw2)
+    assert proc2 is not None
+    released2 = False
+    b2 = BlDmBrowser(page=_DummyPage(), dry_run=True)
+    b2._pw = pw2
+    b2._close_timeout_s = 0.35
+
+    def _track_rel2() -> None:
+        nonlocal released2
+        released2 = True
+
+    b2._release_home_lock = _track_rel2  # type: ignore[method-assign]
+    os.kill(proc2.pid, signal.SIGSTOP)
+    t0 = time.monotonic()
+    b2.close()
+    dt = time.monotonic() - t0
+    assert dt < 2.0, f"wedged Playwright driver hung close() for {dt:.2f}s"
+    assert released2 is True
+    assert proc2.returncode is not None
