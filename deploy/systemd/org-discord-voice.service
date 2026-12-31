@@ -1,0 +1,31 @@
+# Template unit for T007 Discord Voice Meeting Room Phase 1 ("Option B-Lite — $0 Fast-Path").
+# DO NOT auto-enable until the CEO populates Infisical Agents-Core/prod folder /discord-voice
+# and `tools/discord_voice_bridge.py preflight --json` exits 0.
+# Ops runbook: docs/ops/t007-discord-voice-phase1.md
+[Unit]
+Description=MoonieX Discord Voice Meeting Room Sidecar (T007 Phase 1, Read-Only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/MoonieXHQ/Agents/Core
+Environment=HOME=/root
+Environment=PYTHONUNBUFFERED=1
+Environment=ORG_HOST=contabo
+Environment=PYTHONDONTWRITEBYTECODE=1
+UMask=0077
+MemoryHigh=300M
+MemoryMax=384M
+CPUQuota=40%
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/MoonieXHQ/Agents/Core/state/voice-bridge
+ExecStart=/usr/bin/python3 /opt/MoonieXHQ/Agents/Core/tools/infisical_setup.py run Agents-Core prod --path /discord-voice --as contabo -- /opt/MoonieXHQ/Agents/Core/.venv/bin/python /opt/MoonieXHQ/Agents/Core/tools/discord_voice_bridge.py serve
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
