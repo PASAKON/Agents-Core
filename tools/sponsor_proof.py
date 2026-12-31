@@ -122,17 +122,42 @@ def validate_approved_proof_card(card: Mapping[str, Any], *, expected_card_id: s
     slip_sha256 = str(confirm.get("slip_sha256") or "").strip().lower()
     if not SHA256_RE.fullmatch(slip_sha256):
         raise ValueError("invalid_slip_sha256")
+    raw_answered_at = str(ans.get("answered_at") or "").strip()
+    if not raw_answered_at:
+        raise ValueError("missing_answered_at")
+    try:
+        confirmed_at = datetime.fromisoformat(raw_answered_at.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError("invalid_answered_at") from exc
+    if confirmed_at.tzinfo is None:
+        raise ValueError("invalid_answered_at")
+    confirmed_at = confirmed_at.astimezone(timezone.utc)
+    pp = card.get("payment_proof")
+    if not isinstance(pp, Mapping):
+        raise ValueError("missing_card_payment_proof")
+    card_quote_no = str(pp.get("quote_no") or "").strip()
+    if not card_quote_no:
+        raise ValueError("missing_card_quote_no")
+    card_expected_amount = _parse_money(pp.get("expected_amount"), allow_zero=False)
+    card_expected_currency = str(pp.get("expected_currency") or "").strip().upper()
+    if card_expected_currency not in VALID_CURRENCIES:
+        raise ValueError("invalid_card_currency")
     return {
+        "card_quote_no": card_quote_no,
+        "card_expected_amount": card_expected_amount,
+        "card_expected_currency": card_expected_currency,
         "confirmed_amount": confirmed_amount,
         "wht_amount": wht_amount,
         "confirmed_currency": currency,
         "slip_sha256": slip_sha256,
-        "confirmed_at": str(ans.get("answered_at") or ""),
+        "confirmed_at": confirmed_at,
     }
 
 
 class SponsorStore(Protocol):
     def get_deal(self, quote_no: str) -> dict[str, Any] | None: ...
+    def find_by_proof_card(self, card_id: str) -> dict[str, Any] | None: ...
+    def find_by_slip_sha256(self, slip_sha256: str) -> dict[str, Any] | None: ...
     def create_quote(self, quote_no: str, sponsor_label: str, quoted_amount: Decimal, currency: str, now_utc: datetime) -> dict[str, Any]: ...
     def record_proof(
         self,
@@ -176,6 +201,20 @@ class PostgresSponsorStore:
         with self._conn() as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT * FROM public.sponsor_deals WHERE quote_no=%s", (quote_no.strip(),))
+                row = cur.fetchone()
+                return dict(row) if row else None
+
+    def find_by_proof_card(self, card_id: str) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT * FROM public.sponsor_deals WHERE proof_card_id=%s", (card_id.strip(),))
+                row = cur.fetchone()
+                return dict(row) if row else None
+
+    def find_by_slip_sha256(self, slip_sha256: str) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT * FROM public.sponsor_deals WHERE slip_sha256=%s", (slip_sha256.strip().lower(),))
                 row = cur.fetchone()
                 return dict(row) if row else None
 
@@ -396,6 +435,23 @@ def archive_proof(
     if actual_sha256 != approved["slip_sha256"]:
         raise ValueError("slip_sha256_mismatch")
 
+    eff_store = store or PostgresSponsorStore()
+    deal = eff_store.get_deal(quote_no)
+    if deal is None:
+        raise ValueError("deal_not_found")
+    if deal["status"] != "QUOTED_UNPAID":
+        raise ValueError("deal_not_quoted_unpaid")
+    if approved["card_quote_no"] != quote_no.strip():
+        raise ValueError("card_quote_mismatch")
+    if approved["card_expected_amount"] != _parse_money(deal["quoted_amount"]):
+        raise ValueError("card_expected_amount_mismatch")
+    if approved["card_expected_currency"] != str(deal["quoted_currency"] or "").strip().upper():
+        raise ValueError("card_expected_currency_mismatch")
+    if eff_store.find_by_proof_card(card_id) is not None:
+        raise ValueError("duplicate_proof_card")
+    if eff_store.find_by_slip_sha256(actual_sha256) is not None:
+        raise ValueError("duplicate_slip_sha256")
+
     eff_drive = drive_ops or cdf.RestDriveOps()
     eff_now = datetime.now(timezone.utc) if now_utc is None else now_utc.astimezone(timezone.utc)
     slip_fid, slip_md5 = _upload_private_and_verify(
@@ -408,15 +464,7 @@ def archive_proof(
             eff_drive, folder_id, Path(wht50_file), f"WHT50_{quote_no}_{Path(wht50_file).name}",
         )
 
-    confirmed_dt = eff_now
-    raw_cat = approved["confirmed_at"]
-    if raw_cat:
-        try:
-            confirmed_dt = datetime.fromisoformat(raw_cat.replace("Z", "+00:00")).astimezone(timezone.utc)
-        except ValueError:
-            confirmed_dt = eff_now
-
-    eff_store = store or PostgresSponsorStore()
+    confirmed_dt = approved["confirmed_at"]
     row = eff_store.record_proof(
         quote_no,
         card_id=card_id,
