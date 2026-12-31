@@ -1,0 +1,12 @@
+# NOT installed automatically — CTO installs with the Paseo restart Run card (#186 Part A).
+[Unit]
+Description=Run org-room-lifecycle-map.service every 5 minutes (Asia/Bangkok)
+
+[Timer]
+OnCalendar=*-*-* *:00/5:00 Asia/Bangkok
+RandomizedDelaySec=15s
+Persistent=true
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

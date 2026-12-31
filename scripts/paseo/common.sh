@@ -110,6 +110,17 @@ set_daemon_password() {
   fi
 }
 
+# Patch Paseo's idle-runtime-cleanup/index.js to read room-lifecycle.json (#186 Part A).
+# Verifies pinned stock SHA-256 first and refuses if a Paseo upgrade changed the file.
+apply_idle_cleanup_patch() {
+  local rel target
+  rel="$(conf IDLE_CLEANUP_PATH)"
+  [ -n "$rel" ] || die "IDLE_CLEANUP_PATH missing from scripts/paseo/versions.conf"
+  target="$BASE/$rel"
+  [ -f "$target" ] || die "idle cleanup file missing: $target"
+  "$NODE" "$KIT_DIR/apply-idle-patch.mjs" "$target" --versions "$KIT_DIR/versions.conf"
+}
+
 # Install scripts are switched off for npm; the three packages that have one are handled here.
 # msgpackr-extract (optional) loads a prebuilt platform package and needs nothing.
 install_app() {
@@ -117,6 +128,7 @@ install_app() {
   stamp="$(cksum <"$KIT_DIR/app/package-lock.json")"
   if [ "$(cat "$app/.installed" 2>/dev/null)" = "$stamp" ]; then
     say "app: Paseo $PASEO_VERSION already installed"
+    apply_idle_cleanup_patch
     return 0
   fi
   mkdir -p "$app"
@@ -131,6 +143,7 @@ install_app() {
     die "node-pty cannot start a terminal"
   printf '%s\n' "$stamp" >"$app/.installed"
   rm -rf "$BASE/npm-cache" # a few hundred MB nothing needs after a good install
+  apply_idle_cleanup_patch
 }
 
 refuse_if_problems() {
@@ -165,6 +178,7 @@ cmd_plan() {
   say "  create $BASE (mode 700) with manifest.json, kit.mjs, app/, home/"
   host_plan_changes
   say "  npm ci --ignore-scripts in $BASE/app, then run the node-pty and esbuild install scripts"
+  say "  verify sha256 and patch idle-runtime-cleanup/index.js (refuses on upgrade mismatch)"
   if [ -n "$HASH" ]; then
     say "  write the given password hash to config.json (no plain password on this machine)"
   elif has_password; then

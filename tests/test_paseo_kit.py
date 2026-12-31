@@ -36,9 +36,10 @@ FAKE_NPM = r"""#!/bin/sh
 echo "npm $*" >> "$HOME/npm.log"
 while [ $# -gt 0 ]; do [ "$1" = --cache ] && mkdir -p "$2" && echo x > "$2/blob"; shift; done
 n=node_modules
-mkdir -p $n/@getpaseo/server $n/@getpaseo/cli/bin $n/node-pty/scripts $n/esbuild
+mkdir -p $n/@getpaseo/server/dist/server/server/agent/idle-runtime-cleanup $n/@getpaseo/cli/bin $n/node-pty/scripts $n/esbuild
 printf '{"type":"module","exports":{"./auth":"./auth.js"}}' > $n/@getpaseo/server/package.json
 printf 'import {createHash} from "node:crypto";\nexport const hashDaemonPassword = (p) => "$2b$12$" + createHash("sha256").update(p).digest("hex").slice(0, 53);\n' > $n/@getpaseo/server/auth.js
+if [ -n "${FAKE_IDLE_INDEX_SRC:-}" ]; then cp "$FAKE_IDLE_INDEX_SRC" $n/@getpaseo/server/dist/server/server/agent/idle-runtime-cleanup/index.js; fi
 : > $n/@getpaseo/cli/bin/paseo
 : > $n/node-pty/scripts/prebuild.js
 : > $n/node-pty/scripts/post-install.js
@@ -70,11 +71,61 @@ else:
 '''
 
 
+FAKE_IDLE_JS = (
+    'import { withTimeout } from "../../../utils/promise-timeout.js";\n'
+    'const IDLE_PERIOD_MS = 60 * 60000;\n'
+    'export function createIdleRuntimeCleanup(options) {\n'
+    '    const isProtected = options.isProtected ?? (() => false);\n'
+    '    const now = options.now ?? Date.now;\n'
+    '    function baselineAllows(family) {\n'
+    '        return family.every((runtime) => runtime.isEligible() && !isProtected(runtime.agentId));\n'
+    '    }\n'
+    '    async function collect() {\n'
+    '        const runtimes = options.runtimes();\n'
+    '        const blocks = new Map();\n'
+    '        for (const runtime of runtimes) {\n'
+    '            const family = [runtime];\n'
+    '            try {\n'
+    '                const { veto, failure } = baselineAllows(family)\n'
+    '                    ? { veto: false, failure: undefined }\n'
+    '                    : { veto: true, failure: undefined };\n'
+    '                if (veto || failure) continue;\n'
+    '                const timestamp = now();\n'
+    '                const idleSince = runtime.lastActivityAt;\n'
+    '                if (timestamp - idleSince < IDLE_PERIOD_MS)\n'
+    '                    continue;\n'
+    '                const revalidate = () => (\n'
+    '                        baselineAllows(family));\n'
+    '                await runtime.closeIfEligible(revalidate);\n'
+    '            } catch {}\n'
+    '        }\n'
+    '    }\n'
+    '    return { collect, withTimeout };\n'
+    '}\n'
+)
+
+
 class Sandbox:
     def __init__(self, tmp: Path):
         self.tmp = tmp
         self.repo = tmp / "repo"
         shutil.copytree(KIT, self.repo / "scripts" / "paseo")
+        self.fake_idle_js = tmp / "fake-idle-index.js"
+        self.fake_idle_js.write_text(FAKE_IDLE_JS, encoding="utf-8")
+        stock_sha = hashlib.sha256(self.fake_idle_js.read_bytes()).hexdigest()
+        vconf = self.repo / "scripts" / "paseo" / "versions.conf"
+        vtext = re.sub(r"^IDLE_CLEANUP_SHA256_STOCK=.*$", f"IDLE_CLEANUP_SHA256_STOCK={stock_sha}", vconf.read_text(encoding="utf-8"), flags=re.M)
+        vtext = re.sub(r"^IDLE_CLEANUP_SHA256_PATCHED=.*$", "IDLE_CLEANUP_SHA256_PATCHED=", vtext, flags=re.M)
+        vconf.write_text(vtext, encoding="utf-8")
+        if NODE:
+            patched_sha = subprocess.run(
+                [NODE, str(self.repo / "scripts" / "paseo" / "apply-idle-patch.mjs"), str(self.fake_idle_js), "--versions", str(vconf), "--print-patched-sha"],
+                capture_output=True, text=True, check=True, timeout=15,
+            ).stdout.strip()
+            vconf.write_text(
+                re.sub(r"^IDLE_CLEANUP_SHA256_PATCHED=.*$", f"IDLE_CLEANUP_SHA256_PATCHED={patched_sha}", vtext, flags=re.M),
+                encoding="utf-8",
+            )
         (self.repo / "config").mkdir()
         (self.repo / "config" / "hosts.yaml").write_text(
             f"hosts:\n  mac:\n    mesh_ssh: u@{MAC_IP}\n  contabo:\n    mesh_ssh: root@{VPS_IP}\n"
@@ -100,6 +151,7 @@ class Sandbox:
             "PASEO_KIT_BASE": str(self.base),
             "PASEO_KIT_SYSTEMD_DIR": str(self.units),
             "PASEO_KIT_MEMINFO": str(self.meminfo),
+            "FAKE_IDLE_INDEX_SRC": str(self.fake_idle_js),
         }
         self.fake("tailscale", f"echo {MAC_IP}")
         self.df(used=50, free_gb=40)

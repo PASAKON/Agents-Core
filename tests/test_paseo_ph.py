@@ -138,10 +138,37 @@ def test_launch_timeout_retries_label_lookup_and_writes_claim(monkeypatch, locks
 
     monkeypatch.setattr(paseo_ph, "_run", fake_run)
     monkeypatch.setattr(paseo_ph, "LABEL_RETRY_DELAY_S", 0.0)
+    from tools import room_hibernate
+    monkeypatch.setattr(room_hibernate, "refresh_policy_map_quiet", lambda **_k: True)
     assert launch(locks) == AID
     assert (locks / f"{PH}-{SID}.paseo").read_text(encoding="utf-8") == AID
     assert sum(1 for c in calls if c[0] == "run") == 1
     assert sum(1 for c in calls if c[:2] == ("agent", "ls")) == 2
+
+
+def test_launch_survives_refresh_failure_and_hang(fake, locks, monkeypatch):
+    import time
+    from tools import room_hibernate
+
+    fake.answers.update(run=(0, json.dumps({"agentId": AID}), ""))
+
+    def _boom(**_k):
+        raise RuntimeError("refresh failed")
+
+    orig_refresh = room_hibernate.refresh_policy_map_quiet
+    monkeypatch.setattr(room_hibernate, "refresh_policy_map_quiet", _boom)
+    assert launch(locks) == AID
+
+    # Hung build_policy_map inside real refresh_policy_map_quiet returns False within timeout_s.
+    monkeypatch.setattr(room_hibernate, "refresh_policy_map_quiet", orig_refresh)
+    def _hang(**_k):
+        time.sleep(5.0)
+        return {}
+
+    monkeypatch.setattr(room_hibernate, "build_policy_map", _hang)
+    t0 = time.monotonic()
+    assert room_hibernate.refresh_policy_map_quiet(locks_dir=locks, timeout_s=0.1) is False
+    assert (time.monotonic() - t0) < 0.8
 
 
 def test_spawn_from_mesh_retry_recovers_pending_claim_without_second_launch(monkeypatch, locks, tmp_path):

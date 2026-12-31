@@ -91,6 +91,7 @@ host_plan_changes() {
   say "  write $ANCHOR_UNIT: shared org tmux anchor session outside Paseo cgroup"
   say "  write $WAKE_UNIT: after each start, tells the org sessions they were cut"
   say "  write $UNIT (MemoryMax=$MEMORY_MAX MemorySwapMax=$SWAP_MAX OOMScoreAdjust=500), then systemctl daemon-reload"
+  say "  verify sha256 and patch idle-runtime-cleanup/index.js via apply-idle-patch.mjs (#186 Part A)"
 }
 
 host_prepare_node() {
@@ -180,6 +181,7 @@ Type=simple
 User=root
 WorkingDirectory=/root
 Environment=HOME=/root
+Environment=ORG_PASEO_HOME=$BASE/home
 Environment=PATH=$path
 Environment=GIT_TERMINAL_PROMPT=0
 Environment=GIT_ASKPASS=/bin/false
