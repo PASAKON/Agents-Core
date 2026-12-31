@@ -1,0 +1,10 @@
+[Unit]
+Description=Check scheduled pre-approved LINE OpenChat posts every minute (Asia/Bangkok)
+
+[Timer]
+OnCalendar=*-*-* *:*:05 Asia/Bangkok
+AccuracySec=5s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

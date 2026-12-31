@@ -1,0 +1,20 @@
+[Unit]
+Description=CMO 2027 Zero-Token Festival and Market Holiday Prep Wake (08:00 TH)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+UMask=0027
+WorkingDirectory=/opt/MoonieXHQ/Agents/Core
+Environment=HOME=/root
+Environment=PYTHONUNBUFFERED=1
+Environment=ORG_HOST=contabo
+Environment=PYTHONPATH=/opt/MoonieXHQ/Agents/Core
+Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/bin/flock -n /run/org-cmo-festival-wake.lock /bin/bash /opt/MoonieXHQ/Agents/Core/scripts/hub/with-org-db-env.sh /opt/MoonieXHQ/Agents/Core/.venv/bin/python tools/festival_cron.py tick
+TimeoutStartSec=5min
+Nice=10
+CPUQuota=20%
+MemoryMax=192M

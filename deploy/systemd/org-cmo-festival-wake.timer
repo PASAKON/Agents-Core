@@ -1,0 +1,10 @@
+[Unit]
+Description=Run CMO 2027 Festival Calendar check daily at 08:00 Asia/Bangkok
+
+[Timer]
+OnCalendar=*-*-* 08:00:00 Asia/Bangkok
+Persistent=true
+RandomizedDelaySec=20s
+
+[Install]
+WantedBy=timers.target

@@ -18,18 +18,22 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import errno
 import grp
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shlex
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
 from typing import Any, Callable
+from zoneinfo import ZoneInfo
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -52,6 +56,10 @@ RELAY_URL = "https://terminal.mooniex.com/relay"
 WORK_ROOT = Path("/opt/MoonieXHQ/Work/line-group-post")
 QUEUE_DB_PATH = WORK_ROOT / "queue.sqlite3"
 POSTS_DIR = WORK_ROOT / "posts"
+SCHEDULED_DIR = WORK_ROOT / "scheduled"
+TH_TZ = ZoneInfo("Asia/Bangkok")
+SCHEDULED_DUE_GRACE_S = 15.0
+DEFAULT_INTER_POST_GAP_S = 45.0
 
 WIN_REPO = r"C:\Users\passg\MoonieXHQ\Projects\MoonieX\LineAutomation"
 WIN_HELPER_DIR = WIN_REPO + r"\state\pipe_helpers"
@@ -83,6 +91,91 @@ _REBATE_PCT_RE = re.compile(r"(?:รีเบต|rebate|ค่าคอม|เ�
 _PROFIT_100_RE = re.compile(r"(?:buy|sell|กำไร|การันตี|แม่น)[^\n]{0,20}100%", re.IGNORECASE)
 _HIDDEN_CHAR_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\u061c]")
 _POST_KEY_RE = re.compile(r"^[0-9a-f]{16}$")
+_SCHED_SPACE_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?$")
+_SCHED_ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})?$")
+
+
+def parse_scheduled_at(raw: str) -> tuple[str, str]:
+    """Parse `<WHEN>` in Asia/Bangkok or ISO-8601 into `(scheduled_at_utc, scheduled_at_th)`."""
+    txt = str(raw or "").strip()
+    if not txt:
+        raise PipeError("scheduled --at timestamp cannot be empty", EXIT_REFUSED)
+    try:
+        if _SCHED_SPACE_RE.fullmatch(txt):
+            fmt = "%Y-%m-%d %H:%M:%S" if txt.count(":") == 2 else "%Y-%m-%d %H:%M"
+            dt_th = datetime.strptime(txt, fmt).replace(tzinfo=TH_TZ)
+        elif _SCHED_ISO_RE.fullmatch(txt):
+            norm = txt[:-1] + "+00:00" if txt.endswith("Z") else txt
+            dt = datetime.fromisoformat(norm)
+            dt_th = dt.replace(tzinfo=TH_TZ) if dt.tzinfo is None else dt.astimezone(TH_TZ)
+        else:
+            raise ValueError(f"unsupported format: {txt}")
+    except ValueError as exc:
+        raise PipeError(
+            f"invalid --at timestamp {raw!r} (use 'YYYY-MM-DD HH:MM', 'YYYY-MM-DD HH:MM:SS', or ISO-8601)",
+            EXIT_REFUSED,
+        ) from exc
+    dt_utc = dt_th.astimezone(timezone.utc)
+    return (
+        dt_utc.isoformat(timespec="seconds").replace("+00:00", "Z"),
+        dt_th.isoformat(timespec="seconds"),
+    )
+
+
+def _parse_iso_utc(raw: str) -> datetime:
+    txt = str(raw or "").strip()
+    if txt.endswith("Z"):
+        txt = txt[:-1] + "+00:00"
+    dt = datetime.fromisoformat(txt)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _write_bytes_atomic_private(path: Path, data: bytes, *, mode: int = 0o600) -> None:
+    parent = path.parent
+    if parent.is_symlink():
+        raise PipeError(f"refusing symlink directory: {parent}", EXIT_PAUSED_OR_HASH)
+    parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise PipeError(f"refusing symlink target: {path}", EXIT_PAUSED_OR_HASH)
+    tmp = parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tmp), flags, mode)
+    try:
+        view = memoryview(data)
+        sent = 0
+        while sent < len(view):
+            sent += os.write(fd, view[sent:])
+        os.fsync(fd)
+    except Exception:
+        os.close(fd)
+        tmp.unlink(missing_ok=True)
+        raise
+    os.close(fd)
+    try:
+        os.chmod(tmp, mode)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def _read_regular_bytes_nofollow(path: Path) -> bytes:
+    if path.is_symlink():
+        raise PipeError(f"refusing symlink file: {path}", EXIT_PAUSED_OR_HASH)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PipeError(f"refusing symlink file: {path}", EXIT_PAUSED_OR_HASH) from exc
+        raise PipeError(f"cannot read file {path}: {exc}", EXIT_REFUSED) from exc
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        os.close(fd)
+        raise PipeError(f"refusing non-regular file: {path}", EXIT_PAUSED_OR_HASH)
+    with os.fdopen(fd, "rb") as fh:
+        return fh.read()
 
 
 class PipeError(RuntimeError):
@@ -439,9 +532,11 @@ class PreflightResult:
     post_key: str
     adhoc: bool
     duplicate_skipped_perm: bool = False
+    scheduled_at_utc: str | None = None
+    scheduled_at_th: str | None = None
 
     def to_summary(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "ok": True,
             "pipe_id": PIPE_ID,
             "group_alias": self.alias,
@@ -458,6 +553,11 @@ class PreflightResult:
             "adhoc": self.adhoc,
             "duplicate_skipped_perm": self.duplicate_skipped_perm,
         }
+        if self.scheduled_at_utc:
+            out["scheduled_at_utc"] = self.scheduled_at_utc
+        if self.scheduled_at_th:
+            out["scheduled_at_th"] = self.scheduled_at_th
+        return out
 
 
 def run_preflight(
@@ -473,9 +573,14 @@ def run_preflight(
     check_text_fn: Callable[[Path], None] = run_check_post_text,
     expect_text_sha256: str = "",
     expect_image_sha256s: list[str] | None = None,
+    at: str | None = None,
 ) -> PreflightResult:
     alias, canonical, slug = resolve_group(group)
     acct = assert_account_mentor_g(account)
+    sched_utc: str | None = None
+    sched_th: str | None = None
+    if at is not None and str(at).strip():
+        sched_utc, sched_th = parse_scheduled_at(at)
 
     if send_incidents.is_pipe_paused(PIPE_ID, state_dir=incidents_dir):
         raise PipeError(f"pipe {PIPE_ID} is PAUSED by send_incidents; inspect and clear before posting", EXIT_PAUSED_OR_HASH)
@@ -535,6 +640,8 @@ def run_preflight(
         post_key=post_key,
         adhoc=adhoc,
         duplicate_skipped_perm=dup_skipped_perm,
+        scheduled_at_utc=sched_utc,
+        scheduled_at_th=sched_th,
     )
 
 
@@ -551,6 +658,8 @@ def card_command(pf: PreflightResult) -> str:
     for img in pf.images:
         parts.append(f"--image={img['path']}")
         parts.append(f"--expect-image-sha256={img['sha256']}")
+    if pf.scheduled_at_th:
+        parts.append(f"--at={pf.scheduled_at_th}")
     if pf.adhoc:
         parts.append("--adhoc")
     return f"cd {REPO_ROOT} && " + " ".join(shlex.quote(p) for p in parts)
@@ -560,11 +669,19 @@ def build_ask_run_argv(pf: PreflightResult, *, why: str, quiet: bool = False) ->
     cmd = card_command(pf)
     what = _fit(f"โพสต์ LINE {pf.alias}", 40)
     does = _fit(f"{len(pf.bubbles)} ข้อความ + {len(pf.images)} รูป (Mentor.G)", 70)
-    impact = _fit(f"สมาชิกกลุ่ม {pf.alias} เห็นทันที", 70)
+    if pf.scheduled_at_th:
+        when_disp = pf.scheduled_at_th[:16]
+        impact = _fit(f"ตั้งคิวส่งเข้า {pf.alias} เวลา {when_disp} TH", 70)
+        when_field = f"ตั้งเวลาส่งอัตโนมัติ: {when_disp} TH"
+        expected = "ล็อกไฟล์ SHA-256 เข้าคิวตั้งเวลาส่งอัตโนมัติสำเร็จ"
+    else:
+        impact = _fit(f"สมาชิกกลุ่ม {pf.alias} เห็นทันที", 70)
+        when_field = "ทันทีเมื่อกดอนุมัติ"
+        expected = "Keep Memo ผ่าน + ห้องตรง + ส่งครบ"
     fields = {
         "title": what,
         "channel": f"LINE OpenChat {pf.canonical_group}",
-        "when": "ทันทีเมื่อกดอนุมัติ",
+        "when": when_field,
         "hashtags": "Mentor.G (G.)",
     }
     argv = [
@@ -581,7 +698,7 @@ def build_ask_run_argv(pf: PreflightResult, *, why: str, quiet: bool = False) ->
         "--does", does,
         "--impact", impact,
         "--why", _fit(why, 200),
-        "--expected", "Keep Memo ผ่าน + ห้องตรง + ส่งครบ",
+        "--expected", expected,
         "--command", cmd,
     ]
     if quiet:
@@ -1331,6 +1448,268 @@ def list_posts(posts_dir: Path = POSTS_DIR, *, limit: int = 20) -> list[dict[str
     return rows[: max(1, min(200, int(limit)))]
 
 
+def _default_notify_scheduled(kind: str, subject: str, body: str) -> None:
+    """Best-effort report/blocker letter to cmo and coo (zero C-level spoofing)."""
+    try:
+        from lib import mailbox
+        from tools import agent_transport, mail_wake
+    except Exception:
+        return
+    locks_dir = REPO_ROOT / "state" / "locks"
+    prio = "urgent" if kind == "blocker" else "normal"
+    for role in ("cmo", "coo"):
+        try:
+            active_file = locks_dir / f"{role}-active"
+            if not active_file.is_file():
+                continue
+            sid = active_file.read_text(encoding="utf-8", errors="ignore").strip()
+            if not sid:
+                continue
+            mailbox.send(role, sid, body, "system", PIPE_ID, kind=kind, prio=prio, subject=subject)
+            woke = agent_transport.paseo_wake(role, sid, "LINE-SCHED", "line_group_post")
+            if woke is None:
+                try:
+                    mail_wake.wake(f"{role}-{sid}", "LINE-SCHED")
+                except Exception:
+                    pass
+        except Exception:
+            continue
+
+
+def stage_scheduled_post(
+    pf: PreflightResult,
+    *,
+    from_run_card: bool,
+    scheduled_dir: Path = SCHEDULED_DIR,
+    run_card_id: str | None = None,
+    by_session: str = "coo-pipe",
+) -> dict[str, Any]:
+    """Snapshot approved bytes into an immutable root-only folder (0700/0600, O_NOFOLLOW)."""
+    if not from_run_card:
+        raise PipeError("scheduled send requires --from-run-card (run only from an approved /run card)", EXIT_REFUSED)
+    if not pf.scheduled_at_utc or not pf.scheduled_at_th:
+        raise PipeError("scheduled_at timestamp missing on preflight result", EXIT_REFUSED)
+    if not _POST_KEY_RE.fullmatch(pf.post_key):
+        raise PipeError(f"invalid post_key {pf.post_key!r}", EXIT_REFUSED)
+
+    if scheduled_dir.is_symlink():
+        raise PipeError(f"refusing symlink scheduled dir: {scheduled_dir}", EXIT_PAUSED_OR_HASH)
+    scheduled_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(scheduled_dir, 0o700)
+    except OSError:
+        pass
+
+    payload_dir = scheduled_dir / f"payload-{pf.post_key}"
+    if payload_dir.is_symlink():
+        raise PipeError(f"refusing symlink payload dir: {payload_dir}", EXIT_PAUSED_OR_HASH)
+    payload_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(payload_dir, 0o700)
+    except OSError:
+        pass
+
+    msg_snap = payload_dir / "message.txt"
+    if hashlib.sha256(pf.text_bytes).hexdigest().lower() != pf.text_sha256.lower():
+        raise PipeError("approved text bytes do not match SHA-256", EXIT_PAUSED_OR_HASH)
+    _write_bytes_atomic_private(msg_snap, pf.text_bytes, mode=0o600)
+
+    snap_images: list[dict[str, Any]] = []
+    for idx, img in enumerate(pf.images):
+        src_path = Path(img["path"])
+        raw = _read_regular_bytes_nofollow(src_path)
+        got_sha = hashlib.sha256(raw).hexdigest()
+        if got_sha.lower() != str(img["sha256"]).lower():
+            raise PipeError(f"image[{idx}] changed during staging (TOCTOU SHA-256 mismatch)", EXIT_PAUSED_OR_HASH)
+        ext = Path(img["name"]).suffix.lower()
+        dest = payload_dir / f"img_{idx}{ext}"
+        _write_bytes_atomic_private(dest, raw, mode=0o600)
+        snap_images.append({
+            "path": str(dest.resolve()),
+            "sha256": got_sha,
+            "md5": hashlib.md5(raw).hexdigest().upper(),
+            "name": img["name"],
+            "bytes": len(raw),
+        })
+
+    eff_card = (run_card_id if run_card_id is not None else os.environ.get("RUN_CARD_ID") or "").strip()
+    rec = {
+        "post_key": pf.post_key,
+        "group_alias": pf.alias,
+        "canonical_group": pf.canonical_group,
+        "group_slug": pf.slug,
+        "account": pf.account,
+        "adhoc": bool(pf.adhoc),
+        "scheduled_at_utc": pf.scheduled_at_utc,
+        "scheduled_at_th": pf.scheduled_at_th,
+        "run_card_id": eff_card,
+        "text_path": str(msg_snap.resolve()),
+        "expect_text_sha256": pf.text_sha256,
+        "expect_md5": pf.text_md5,
+        "images": snap_images,
+        "state": "scheduled",
+        "queued_at": _utc_now_iso(),
+        "by_session": str(by_session or "coo-pipe"),
+    }
+    rec_path = scheduled_dir / f"{pf.post_key}.json"
+    _write_bytes_atomic_private(
+        rec_path,
+        (json.dumps(rec, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+        mode=0o600,
+    )
+    return {
+        "ok": True,
+        "scheduled": True,
+        "post_key": pf.post_key,
+        "group_alias": pf.alias,
+        "scheduled_at_th": pf.scheduled_at_th,
+        "run_card_id": eff_card,
+    }
+
+
+def list_scheduled(scheduled_dir: Path = SCHEDULED_DIR) -> list[dict[str, Any]]:
+    if not scheduled_dir.is_dir() or scheduled_dir.is_symlink():
+        return []
+    rows: list[dict[str, Any]] = []
+    for entry in sorted(scheduled_dir.iterdir()):
+        if entry.name.startswith(".") or entry.suffix != ".json" or entry.is_symlink() or not entry.is_file():
+            continue
+        try:
+            rec = json.loads(_read_regular_bytes_nofollow(entry).decode("utf-8-sig"))
+        except (OSError, ValueError, PipeError):
+            continue
+        if isinstance(rec, dict) and rec.get("post_key") and rec.get("scheduled_at_utc"):
+            rows.append(rec)
+    rows.sort(key=lambda r: (str(r.get("scheduled_at_utc") or ""), str(r.get("queued_at") or ""), str(r.get("post_key") or "")))
+    return rows
+
+
+def drain_scheduled(
+    *,
+    scheduled_dir: Path = SCHEDULED_DIR,
+    posts_dir: Path = POSTS_DIR,
+    queue_db: Path = QUEUE_DB_PATH,
+    incidents_dir: Path | None = None,
+    ops: WinboxOps | None = None,
+    home_lock_fn: Callable[[str], dict[str, Any]] | None = None,
+    check_text_fn: Callable[[Path], None] = run_check_post_text,
+    now: datetime | None = None,
+    dry_run: bool = False,
+    offline_test: bool = False,
+    inter_post_gap_s: float = DEFAULT_INTER_POST_GAP_S,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    notify_fn: Callable[[str, str, str], None] | None = None,
+) -> dict[str, Any]:
+    """Drain all due `state == 'scheduled'` posts strictly in FIFO `(scheduled_at_utc, queued_at, post_key)` order."""
+    ref_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    recs = list_scheduled(scheduled_dir)
+    due: list[dict[str, Any]] = []
+    for rec in recs:
+        if rec.get("state") != "scheduled":
+            continue
+        try:
+            sched_dt = _parse_iso_utc(str(rec["scheduled_at_utc"]))
+        except (KeyError, ValueError):
+            continue
+        if sched_dt <= ref_utc:
+            due.append(rec)
+
+    if not due:
+        return {"ok": True, "due": 0, "failed": 0, "processed": []}
+
+    notify = notify_fn or _default_notify_scheduled
+    processed: list[dict[str, Any]] = []
+    failed_count = 0
+
+    for idx, rec in enumerate(due):
+        pk = str(rec.get("post_key") or "")
+        alias = str(rec.get("group_alias") or "")
+        rec_path = scheduled_dir / f"{pk}.json"
+        if dry_run:
+            processed.append({"post_key": pk, "group_alias": alias, "scheduled_at_th": rec.get("scheduled_at_th"), "action": "would_send"})
+            continue
+
+        if idx > 0 and inter_post_gap_s > 0:
+            sleep_fn(inter_post_gap_s)
+
+        prev_card_env = os.environ.get("RUN_CARD_ID")
+        try:
+            payload_dir = (scheduled_dir / f"payload-{pk}").resolve()
+            if not _POST_KEY_RE.fullmatch(pk) or (scheduled_dir / f"payload-{pk}").is_symlink():
+                raise PipeError(f"invalid or symlinked payload dir for {pk}", EXIT_PAUSED_OR_HASH)
+            text_path = Path(str(rec.get("text_path") or ""))
+            if text_path.is_symlink() or not text_path.resolve().is_relative_to(payload_dir):
+                raise PipeError(f"scheduled text_path escapes payload dir for {pk}", EXIT_PAUSED_OR_HASH)
+            img_paths: list[Path] = []
+            img_shas: list[str] = []
+            for img in rec.get("images") or ():
+                ip = Path(str(img.get("path") or ""))
+                if ip.is_symlink() or not ip.resolve().is_relative_to(payload_dir):
+                    raise PipeError(f"scheduled image path escapes payload dir for {pk}", EXIT_PAUSED_OR_HASH)
+                img_paths.append(ip)
+                img_shas.append(str(img.get("sha256") or ""))
+
+            pf = run_preflight(
+                group=alias,
+                text_file=text_path,
+                images=img_paths,
+                account=str(rec.get("account") or ACCOUNT_SENTINEL),
+                adhoc=bool(rec.get("adhoc")),
+                dry_run=False,
+                incidents_dir=incidents_dir,
+                queue_db=queue_db,
+                check_text_fn=check_text_fn,
+                expect_text_sha256=str(rec.get("expect_text_sha256") or ""),
+                expect_image_sha256s=img_shas,
+                at=str(rec.get("scheduled_at_th") or ""),
+            )
+            os.environ["RUN_CARD_ID"] = str(rec.get("run_card_id") or "")
+            send_res = execute_send(
+                pf,
+                from_run_card=True,
+                offline_test=offline_test,
+                posts_dir=posts_dir,
+                queue_db=queue_db,
+                incidents_dir=incidents_dir,
+                ops=ops,
+                home_lock_fn=home_lock_fn,
+                sleep_fn=sleep_fn,
+                by_session=str(rec.get("by_session") or "coo-pipe"),
+            )
+            rec["state"] = "done"
+            rec["finished_at"] = _utc_now_iso()
+            rec["error"] = ""
+            _write_bytes_atomic_private(rec_path, (json.dumps(rec, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600)
+            processed.append({"post_key": pk, "group_alias": alias, "state": "done", "result": send_res})
+            notify(
+                "report",
+                f"Scheduled LINE post sent: {alias} ({pk})",
+                f"post_key={pk} group={alias} scheduled_at_th={rec.get('scheduled_at_th')} run_card_id={rec.get('run_card_id')} status=done",
+            )
+        except Exception as exc:  # noqa: BLE001 -- mark failed & notify once; never infinite-retry
+            failed_count += 1
+            rec["state"] = "failed"
+            rec["finished_at"] = _utc_now_iso()
+            rec["error"] = str(exc)[:400]
+            try:
+                _write_bytes_atomic_private(rec_path, (json.dumps(rec, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600)
+            except PipeError:
+                pass
+            processed.append({"post_key": pk, "group_alias": alias, "state": "failed", "error": rec["error"]})
+            notify(
+                "blocker",
+                f"Scheduled LINE post FAILED: {alias} ({pk})",
+                f"post_key={pk} group={alias} scheduled_at_th={rec.get('scheduled_at_th')} run_card_id={rec.get('run_card_id')} error={rec['error']}",
+            )
+        finally:
+            if prev_card_env is None:
+                os.environ.pop("RUN_CARD_ID", None)
+            else:
+                os.environ["RUN_CARD_ID"] = prev_card_env
+
+    return {"ok": failed_count == 0, "due": len(due), "failed": failed_count, "processed": processed}
+
+
 # ---- CLI ------------------------------------------------------------------------------------
 
 def _add_post_args(p: argparse.ArgumentParser) -> None:
@@ -1339,6 +1718,7 @@ def _add_post_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--image", action="append", default=[], help="Optional image (.jpg/.jpeg/.png/.webp)")
     p.add_argument("--account", default=ACCOUNT_SENTINEL, help="Locked to G. (Mentor.G); Gob is refused")
     p.add_argument("--adhoc", action="store_true")
+    p.add_argument("--at", default=None, help="Schedule in Asia/Bangkok ('YYYY-MM-DD HH:MM', 'YYYY-MM-DD HH:MM:SS', or ISO-8601)")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1390,9 +1770,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_posts.add_argument("--limit", type=int, default=20)
     p_posts.add_argument("--json", action="store_true")
 
-    p_q = sub.add_parser("queue", help="Show FIFO post queue rows")
+    p_q = sub.add_parser("queue", help="Show FIFO post queue rows and scheduled posts")
     p_q.add_argument("--limit", type=int, default=25)
     p_q.add_argument("--json", action="store_true")
+
+    p_ds = sub.add_parser("drain-scheduled", help="Drain due scheduled pre-approved LINE OpenChat posts")
+    p_ds.add_argument("--now", default=None, help="Override reference timestamp (Asia/Bangkok or ISO-8601)")
+    p_ds.add_argument("--dry-run", action="store_true")
+    p_ds.add_argument("--offline-test", action="store_true")
+    p_ds.add_argument("--inter-post-gap-s", type=float, default=DEFAULT_INTER_POST_GAP_S)
+    p_ds.add_argument("--json", action="store_true")
     return ap
 
 
@@ -1407,12 +1794,14 @@ def main(argv: list[str] | None = None) -> int:
                 account=args.account,
                 adhoc=args.adhoc,
                 dry_run=args.dry_run,
+                at=args.at,
             )
             if args.json:
                 print(json.dumps(pf.to_summary(), ensure_ascii=False, indent=2))
             else:
                 s = pf.to_summary()
-                print(f"OK key={s['post_key']} group={s['group_alias']} bubbles={s['bubble_count']} images={s['image_count']} sha256={s['text_sha256']} md5={s['text_md5']}")
+                at_part = f" at={s['scheduled_at_th']}" if s.get("scheduled_at_th") else ""
+                print(f"OK key={s['post_key']} group={s['group_alias']} bubbles={s['bubble_count']} images={s['image_count']}{at_part} sha256={s['text_sha256']} md5={s['text_md5']}")
             return EXIT_OK
 
         if args.cmd == "card":
@@ -1423,6 +1812,7 @@ def main(argv: list[str] | None = None) -> int:
                 account=args.account,
                 adhoc=args.adhoc,
                 dry_run=True,
+                at=args.at,
             )
             print(card_command(pf))
             return EXIT_OK
@@ -1435,6 +1825,7 @@ def main(argv: list[str] | None = None) -> int:
                 account=args.account,
                 adhoc=args.adhoc,
                 dry_run=True,
+                at=args.at,
             )
             cp = subprocess.run(build_ask_run_argv(pf, why=args.why, quiet=args.quiet), capture_output=True, text=True, timeout=60, check=False)
             if cp.returncode != 0:
@@ -1452,7 +1843,19 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=False,
                 expect_text_sha256=args.expect_text_sha256,
                 expect_image_sha256s=args.expect_image_sha256 or ([] if not args.image else None),
+                at=args.at,
             )
+            if pf.scheduled_at_utc:
+                now_utc = datetime.now(timezone.utc)
+                sched_dt = _parse_iso_utc(pf.scheduled_at_utc)
+                if sched_dt > now_utc + timedelta(seconds=SCHEDULED_DUE_GRACE_S):
+                    staged_res = stage_scheduled_post(
+                        pf,
+                        from_run_card=args.from_run_card,
+                        by_session=args.by_session,
+                    )
+                    print(json.dumps(staged_res, ensure_ascii=False))
+                    return EXIT_OK
             res = execute_send(
                 pf,
                 from_run_card=args.from_run_card,
@@ -1505,14 +1908,38 @@ def main(argv: list[str] | None = None) -> int:
                 rows = PostQueue().list_rows(limit=args.limit)
             except (PermissionError, sqlite3.OperationalError):
                 rows = []
+            try:
+                sched = list_scheduled()
+            except (PermissionError, OSError):
+                sched = []
             if args.json:
-                print(json.dumps(rows, ensure_ascii=False, indent=2))
+                print(json.dumps({"rows": rows, "scheduled": sched}, ensure_ascii=False, indent=2))
             else:
+                for s in sched:
+                    if s.get("state") == "scheduled":
+                        print(f"SCHEDULED {s['scheduled_at_th']} {s['post_key']} {s['group_alias']}")
                 for r in rows:
                     print(f"#{r['ticket_id']}  {r['state']}  {r['post_key']}  {r['group_slug']}  {r['created_at']}")
-                if not rows:
+                if not rows and not any(s.get("state") == "scheduled" for s in sched):
                     print("queue empty")
             return EXIT_OK
+
+        if args.cmd == "drain-scheduled":
+            now_dt: datetime | None = None
+            if args.now:
+                now_utc_iso, _ = parse_scheduled_at(args.now)
+                now_dt = _parse_iso_utc(now_utc_iso)
+            res = drain_scheduled(
+                now=now_dt,
+                dry_run=args.dry_run,
+                offline_test=args.offline_test,
+                inter_post_gap_s=args.inter_post_gap_s,
+            )
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False))
+            elif res["due"]:
+                print(json.dumps(res, ensure_ascii=False))
+            return EXIT_OK if res["ok"] else 1
     except PipeError as exc:
         print(f"REFUSED: {exc}", file=sys.stderr)
         return exc.exit_code
