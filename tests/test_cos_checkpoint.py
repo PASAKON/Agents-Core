@@ -140,6 +140,13 @@ def test_symlink_refused(tmp_path: Path) -> None:
     with pytest.raises(cp.CheckpointForbidden, match="symlink"):
         cp.list_checkpoints(store_path=link_file)
 
+    if hasattr(os, "mkfifo"):
+        fifo_dir = tmp_path / "fifo-case"
+        fifo_dir.mkdir()
+        os.mkfifo(fifo_dir / "checkpoints.json.lock")
+        with pytest.raises(cp.CheckpointForbidden):
+            cp.list_checkpoints(store_path=fifo_dir / "checkpoints.json")
+
 
 def test_tick_delivers_daily_once_and_expires_stale(tmp_path: Path) -> None:
     store = tmp_path / "checkpoints.json"

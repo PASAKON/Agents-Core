@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import errno
 import fcntl
 import json
 import os
@@ -190,31 +191,36 @@ def _sompong_gid() -> int | None:
         return None
 
 
-def _ensure_store_dir(store_path: Path) -> Path:
+def _open_store_dir_fd(store_path: Path) -> int | None:
     parent = store_path.parent
     if parent.is_symlink():
         raise CheckpointForbidden(f"checkpoint directory is a symlink: {parent}")
     parent.mkdir(parents=True, exist_ok=True)
+    if os.open not in getattr(os, "supports_dir_fd", set()):  # pragma: no cover - non-POSIX fallback
+        return None
     o_dir = getattr(os, "O_DIRECTORY", 0)
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | o_dir | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(str(parent), flags)
+        dfd = os.open(str(parent), flags)
     except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise CheckpointForbidden(f"checkpoint directory is a symlink or not a directory: {parent}") from exc
         raise CheckpointForbidden(f"cannot safely open checkpoint directory {parent}: {exc}") from exc
     try:
-        st = os.fstat(fd)
+        st = os.fstat(dfd)
         if not stat.S_ISDIR(st.st_mode):
             raise CheckpointForbidden(f"checkpoint parent is not a directory: {parent}")
         gid = _sompong_gid()
         if gid is not None and hasattr(os, "fchown") and hasattr(os, "fchmod"):
             try:
-                os.fchown(fd, -1, gid)
-                os.fchmod(fd, 0o2770)
+                os.fchown(dfd, -1, gid)
+                os.fchmod(dfd, 0o2770)
             except OSError:
                 pass
-    finally:
-        os.close(fd)
-    return parent
+        return dfd
+    except Exception:
+        os.close(dfd)
+        raise
 
 
 def _chmod_group_rw_fd(fd: int) -> None:
@@ -230,16 +236,18 @@ def _chmod_group_rw_fd(fd: int) -> None:
 
 @contextmanager
 def _store_lock(store_path: Path) -> Iterator[None]:
-    _ensure_store_dir(store_path)
+    dfd = _open_store_dir_fd(store_path)
     lock_path = store_path.with_suffix(store_path.suffix + ".lock")
-    if lock_path.is_symlink():
-        raise CheckpointForbidden(f"checkpoint lockfile is a symlink: {lock_path}")
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    lock_target = f"{store_path.name}.lock" if dfd is not None else str(lock_path)
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd: int | None = None
     try:
-        fd = os.open(str(lock_path), flags, 0o660)
-    except OSError as exc:
-        raise CheckpointForbidden(f"cannot open checkpoint lockfile {lock_path}: {exc}") from exc
-    try:
+        try:
+            fd = os.open(lock_target, flags, 0o660, dir_fd=dfd) if dfd is not None else os.open(lock_target, flags, 0o660)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise CheckpointForbidden(f"checkpoint lockfile is a symlink: {lock_path}") from exc
+            raise CheckpointForbidden(f"cannot open checkpoint lockfile {lock_path}: {exc}") from exc
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
             raise CheckpointForbidden(f"checkpoint lockfile is not a single-link regular file: {lock_path}")
@@ -250,27 +258,36 @@ def _store_lock(store_path: Path) -> Iterator[None]:
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
+        if dfd is not None:
+            os.close(dfd)
 
 
 def _read_store_unlocked(store_path: Path) -> list[dict[str, Any]]:
-    if store_path.is_symlink():
-        raise CheckpointForbidden(f"checkpoint store is a symlink: {store_path}")
-    if not store_path.exists():
-        return []
+    dfd = _open_store_dir_fd(store_path)
+    target = store_path.name if dfd is not None else str(store_path)
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd: int | None = None
     try:
-        fd = os.open(str(store_path), flags)
-    except OSError as exc:
-        raise CheckpointForbidden(f"cannot read checkpoint store {store_path}: {exc}") from exc
-    try:
+        try:
+            fd = os.open(target, flags, dir_fd=dfd) if dfd is not None else os.open(target, flags)
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise CheckpointForbidden(f"checkpoint store is a symlink: {store_path}") from exc
+            raise CheckpointForbidden(f"cannot read checkpoint store {store_path}: {exc}") from exc
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
             raise CheckpointForbidden(f"checkpoint store is not a single-link regular file: {store_path}")
         with os.fdopen(os.dup(fd), "r", encoding="utf-8") as fh:
             raw = fh.read()
     finally:
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
+        if dfd is not None:
+            os.close(dfd)
     if not raw.strip():
         return []
     data = json.loads(raw)
@@ -280,31 +297,60 @@ def _read_store_unlocked(store_path: Path) -> list[dict[str, Any]]:
 
 
 def _write_store_unlocked(store_path: Path, items: list[dict[str, Any]]) -> None:
-    _ensure_store_dir(store_path)
-    if store_path.is_symlink():
-        raise CheckpointForbidden(f"checkpoint store is a symlink: {store_path}")
+    dfd = _open_store_dir_fd(store_path)
     payload = json.dumps({"schema_version": SCHEMA_VERSION, "items": items}, ensure_ascii=False, indent=2) + "\n"
     tmp_name = f".{store_path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
-    tmp_path = store_path.parent / tmp_name
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(tmp_path), flags, 0o660)
+    tmp_target = tmp_name if dfd is not None else str(store_path.parent / tmp_name)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        _chmod_group_rw_fd(fd)
-        data = payload.encode("utf-8")
-        view = memoryview(data)
-        sent = 0
-        while sent < len(view):
-            sent += os.write(fd, view[sent:])
-        os.fsync(fd)
-    except Exception:
-        os.close(fd)
         try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
+            existing_st = (
+                os.stat(store_path.name, dir_fd=dfd, follow_symlinks=False)
+                if dfd is not None
+                else os.lstat(store_path)
+            )
+            if stat.S_ISLNK(existing_st.st_mode) or not stat.S_ISREG(existing_st.st_mode):
+                raise CheckpointForbidden(f"checkpoint store is a symlink or non-regular file: {store_path}")
+        except FileNotFoundError:
             pass
-        raise
-    os.close(fd)
-    os.replace(tmp_path, store_path)
+        fd = (
+            os.open(tmp_target, flags, 0o660, dir_fd=dfd)
+            if dfd is not None
+            else os.open(tmp_target, flags, 0o660)
+        )
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise CheckpointForbidden(f"checkpoint temp file is not a single-link regular file: {tmp_name}")
+            _chmod_group_rw_fd(fd)
+            data = payload.encode("utf-8")
+            view = memoryview(data)
+            sent = 0
+            while sent < len(view):
+                sent += os.write(fd, view[sent:])
+            os.fsync(fd)
+        except Exception:
+            os.close(fd)
+            try:
+                if dfd is not None:
+                    os.unlink(tmp_name, dir_fd=dfd)
+                else:
+                    (store_path.parent / tmp_name).unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        os.close(fd)
+        if dfd is not None:
+            os.replace(tmp_name, store_path.name, src_dir_fd=dfd, dst_dir_fd=dfd)
+            try:
+                os.fsync(dfd)
+            except OSError:
+                pass
+        else:
+            os.replace(store_path.parent / tmp_name, store_path)
+    finally:
+        if dfd is not None:
+            os.close(dfd)
 
 
 def add_checkpoint(
