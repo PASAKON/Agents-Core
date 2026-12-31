@@ -168,3 +168,156 @@ def test_systemd_timer_and_service_and_cto_role_doc() -> None:
 
     role_txt = (ROOT / "roles" / "cto.md").read_text(encoding="utf-8")
     assert "tools/runcard_friction_audit.py" in role_txt
+
+
+def test_load_hub_letters_db_pg_cursor_without_description(monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import contextmanager
+    from lib import db as hub_db
+
+    class _PgLikeRow:
+        def __init__(self, cols: tuple[str, ...], vals: tuple) -> None:
+            self._cols = cols
+            self._vals = vals
+            self._map = dict(zip(cols, vals))
+
+        def __getitem__(self, key):
+            return self._vals[key] if isinstance(key, int) else self._map[key]
+
+        def __iter__(self):
+            return iter(self._vals)
+
+    class _PgLikeCursor:
+        # Intentionally NO .description attribute (matches lib.db_pg.Cursor).
+        def __init__(self, rows: list) -> None:
+            self._rows = rows
+
+        def fetchall(self) -> list:
+            return self._rows
+
+    captured: list[tuple[str, tuple]] = []
+
+    class _PgLikeConn:
+        def execute(self, sql: str, params=()) -> _PgLikeCursor:
+            captured.append((sql, tuple(params)))
+            cols = ("id", "from_role", "from_session", "to_role", "to_session", "body", "created_at")
+            return _PgLikeCursor([
+                _PgLikeRow(cols, (101, "coo", "4da7cfa6", "cto", "c93d9ff5", "g2_queue add", "2026-12-30T22:00:00Z")),
+                (102, "cmo", "abc12345", "cto", "c93d9ff5", "relay-home 9281 down", "2026-12-30T21:00:00Z"),
+            ])
+
+    @contextmanager
+    def _fake_get_conn(*, readonly: bool = False):
+        assert readonly is True
+        yield _PgLikeConn()
+
+    monkeypatch.setattr(hub_db, "get_conn", _fake_get_conn)
+
+    rows, missing = audit.load_hub_letters(since_iso="2026-12-23T23:20:05Z")
+    assert missing == []
+    assert len(rows) == 2
+    assert "?" in captured[0][0] and "%s" not in captured[0][0]
+    assert rows[0]["id"] == 101 and rows[0]["from_role"] == "coo"
+    assert rows[1]["id"] == 102 and rows[1]["body"] == "relay-home 9281 down"
+
+
+def test_precision_filters_questions_readonly_and_cto_deploys(tmp_path: Path) -> None:
+    now = datetime(2026, 12, 30, 23, 20, tzinfo=timezone.utc)
+    t_recent = (now - timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+
+    db = _make_console_db(
+        tmp_path / "precision.db",
+        asks=[
+            # True positives: non-CTO ACL + :9281 browser relaunch run_asks.
+            ("RUN-TP-1", json.dumps({"role": "coo"}), "command", "setfacl -R -m u:sompong:rx Work/cases", "เปิดสิทธิ์อ่านรูปแคปแชท", "done", t_recent),
+            ("RUN-TP-2", json.dumps({"role": "cmo"}), "command", "bash scripts/pc-lease.sh", "ECONNREFUSED :9281 เพราะ browser home fb-dorsine ปิด", "done", t_recent),
+            ("RUN-TP-3", json.dumps({"role": "coo"}), "command", "python3 check.py", "permission denied on state/inbox", "done", t_recent),
+            # False positives to suppress:
+            ("RUN-FP-RO", json.dumps({"role": "cmo"}), "command", "python3 collect.py", "เก็บข้อมูลโพสต์ facebook 2026 แบบ read-only 10 เพจ (0 USD)", "done", t_recent),
+            ("RUN-FP-MODE", json.dumps({"role": "cmo"}), "command", "python3 script.py", "write report chmod 0640 note inside prose", "done", t_recent),
+            ("RUN-FP-DEPLOY1", json.dumps({"role": "cto"}), "command", "echo 'abc' | sha256sum -c && bash deploy.sh", "deploy 6 PR + probe :9292", "done", t_recent),
+            ("RUN-FP-DEPLOY2", json.dumps({"role": "cto"}), "command", "gh pr merge 1411 --merge", "merge #1411 + g2_queue note", "done", t_recent),
+        ],
+        questions=[
+            ("Q-FP-1", json.dumps({"role": "cmo"}), "ตรวจภาพปก", "คีย์เวิร์ด ชีททอง1 creative review", "answered", t_recent),
+            ("Q-FP-2", json.dumps({"role": "cfo"}), "Wave-1 GO?", "wave1-indicator-mpk-go-20261231 ชีททอง1", "answered", t_recent),
+            ("Q-FP-3", json.dumps({"role": "cmo"}), "copy_post 1", "แตะ เปิดดูรายละเอียด เพื่อกดปุ่ม คัดลอกข้อความโพสต์", "answered", t_recent),
+            ("Q-FP-4", json.dumps({"role": "cmo"}), "copy_post 2", "แตะ เปิดดูรายละเอียด เพื่อกดปุ่ม คัดลอกข้อความโพสต์", "answered", t_recent),
+            ("Q-FP-5", json.dumps({"role": "cmo"}), "copy_post 3", "แตะ เปิดดูรายละเอียด เพื่อกดปุ่ม คัดลอกข้อความโพสต์", "answered", t_recent),
+        ],
+    )
+
+    rep = audit.run_audit(console_db=db, out_path=None, letter_rows=[], now=now)
+    assert rep["total_cards_7d"] == 12
+    assert rep["routine_plumbing_cards_7d"] == 3
+    assert rep["ceo_noise_ratio"] == pytest.approx(3 / 12, rel=1e-4)
+    sample_ids = {cid for c in rep["candidates"] for cid in c["sample_ids"]}
+    assert sample_ids == {"RUN-TP-1", "RUN-TP-2", "RUN-TP-3"}
+
+
+def test_wake_gate_silent_when_only_older_7d_candidates_and_active_first(tmp_path: Path) -> None:
+    now = datetime(2026, 12, 30, 23, 20, tzinfo=timezone.utc)
+    t_recent = (now - timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+    t_day4 = (now - timedelta(days=4)).isoformat().replace("+00:00", "Z")
+    dedupe = tmp_path / "last-woke.json"
+    calls: list[tuple[str, str]] = []
+
+    db_old_only = _make_console_db(
+        tmp_path / "old.db",
+        asks=[("RUN-OLD7", json.dumps({"role": "coo"}), "command", "setfacl -m u:sompong:rx a", "Grant read", "done", t_day4)],
+        questions=[],
+    )
+    rep_old = audit.run_audit(console_db=db_old_only, out_path=tmp_path / "old.json", letter_rows=[], now=now)
+    assert rep_old["candidates_count"] == 1
+    assert rep_old["candidates"][0]["count_24h"] == 0
+
+    w_silent = audit.maybe_wake_on_findings(
+        rep_old,
+        dedupe_path=dedupe,
+        sender_fn=lambda s, b: calls.append((s, b)) or True,
+        now=now,
+    )
+    assert w_silent == {"woken": False, "action": "silent_no_24h_findings"}
+    assert calls == [] and not dedupe.exists()
+
+    # Mix older 7d + 1 active 24h candidate -> wakes, lists active 24h first, dedupes on active_24h only.
+    db_mixed = _make_console_db(
+        tmp_path / "mixed.db",
+        asks=[
+            ("RUN-A-OLD", json.dumps({"role": "cgo"}), "command", "node relay-home.mjs", "Old 9282 stop", "done", t_day4),
+            ("RUN-Z-NEW", json.dumps({"role": "coo"}), "command", "setfacl -m u:sompong:rx b", "Fresh ACL fix", "done", t_recent),
+        ],
+        questions=[],
+    )
+    rep_mixed = audit.run_audit(console_db=db_mixed, out_path=tmp_path / "mixed.json", letter_rows=[], now=now)
+    assert rep_mixed["candidates_count"] == 2
+    w_live = audit.maybe_wake_on_findings(
+        rep_mixed,
+        dedupe_path=dedupe,
+        sender_fn=lambda s, b: calls.append((s, b)) or True,
+        now=now,
+    )
+    assert w_live["woken"] is True and w_live["action"] == "woke_cto"
+    assert len(calls) == 1
+    subj, body = calls[0]
+    assert "1 active 24h (2 in 7d)" in subj
+    assert body.index("fresh acl fix") < body.index("old 9282 stop")
+
+    # Adding another older 7d-only candidate must NOT bust active_24h dedupe fingerprint.
+    db_mixed2 = _make_console_db(
+        tmp_path / "mixed2.db",
+        asks=[
+            ("RUN-A-OLD", json.dumps({"role": "cgo"}), "command", "node relay-home.mjs", "Old 9282 stop", "done", t_day4),
+            ("RUN-B-OLD", json.dumps({"role": "cmo"}), "command", "node relay-home.mjs", "Old 9281 stop", "done", t_day4),
+            ("RUN-Z-NEW", json.dumps({"role": "coo"}), "command", "setfacl -m u:sompong:rx b", "Fresh ACL fix", "done", t_recent),
+        ],
+        questions=[],
+    )
+    rep_mixed2 = audit.run_audit(console_db=db_mixed2, out_path=None, letter_rows=[], now=now)
+    w_dedupe = audit.maybe_wake_on_findings(
+        rep_mixed2,
+        dedupe_path=dedupe,
+        sender_fn=lambda s, b: calls.append((s, b)) or True,
+        now=now + timedelta(hours=1),
+    )
+    assert w_dedupe["woken"] is False and w_dedupe["action"] == "skipped_dedupe"
+    assert len(calls) == 1
