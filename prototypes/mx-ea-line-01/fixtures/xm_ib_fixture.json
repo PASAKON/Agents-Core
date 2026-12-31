@@ -1,0 +1,51 @@
+{
+  "fixture_note": "Synthetic offline XM IB verification fixture for MX-EA-LINE-01 Stage A tests. Zero real client accounts or credentials.",
+  "broker": "XM",
+  "records": [
+    {
+      "broker_server": "XMGlobal-MT5-Demo1",
+      "account_number": "90001234",
+      "env": "DEMO",
+      "ib_status": "verified",
+      "campaign": "Mooniex (Fixture-A)",
+      "estimated_rebate_usd": 12.40,
+      "confirmed_rebate_usd": 8.20
+    },
+    {
+      "broker_server": "XMGlobal-MT5-Demo2",
+      "account_number": "90001234",
+      "env": "DEMO",
+      "ib_status": "pending",
+      "campaign": "Mooniex (Fixture-B)",
+      "estimated_rebate_usd": 3.50,
+      "confirmed_rebate_usd": 0.00
+    },
+    {
+      "broker_server": "XMGlobal-MT5-Demo1",
+      "account_number": "90005678",
+      "env": "DEMO",
+      "ib_status": "denied",
+      "campaign": null,
+      "estimated_rebate_usd": null,
+      "confirmed_rebate_usd": null
+    },
+    {
+      "broker_server": "XMGlobal-MT5-Live1",
+      "account_number": "90009999",
+      "env": "LIVE",
+      "ib_status": "verified",
+      "campaign": "Mooniex (Fixture-Live)",
+      "estimated_rebate_usd": 25.00,
+      "confirmed_rebate_usd": 15.00
+    },
+    {
+      "broker_server": "XMGlobal-MT5-Demo1",
+      "account_number": "90007777",
+      "env": "DEMO",
+      "ib_status": "unavailable",
+      "campaign": "Mooniex (Fixture-Unavailable)",
+      "estimated_rebate_usd": null,
+      "confirmed_rebate_usd": null
+    }
+  ]
+}

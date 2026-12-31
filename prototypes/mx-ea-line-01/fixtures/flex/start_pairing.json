@@ -1,0 +1,65 @@
+{
+  "type": "flex",
+  "template": "start_pairing",
+  "altText": "[DEMO] เริ่มจับคู่บัญชี ****1234 รหัส MX-DEMO-0001 (หมดอายุ 30 ธ.ค. 2569 16:45:00 น. (TH)) ห้ามส่งรหัสผ่าน MT5 ในแชท",
+  "transport": "replyToken_only",
+  "push_allowed": false,
+  "meta": {
+    "env": "DEMO",
+    "masked_account": "****1234",
+    "timestamp_th": "30 ธ.ค. 2569 16:40:00 น. (TH)",
+    "command_buttons_enabled": false
+  },
+  "contents": {
+    "type": "bubble",
+    "styles": {
+      "header": { "backgroundColor": "#0C1C2B" },
+      "body": { "backgroundColor": "#112438" },
+      "footer": { "backgroundColor": "#0A1622", "separator": true, "separatorColor": "#CDAC65" }
+    },
+    "header": {
+      "type": "box",
+      "layout": "horizontal",
+      "contents": [
+        { "type": "text", "text": "เริ่มจับคู่บัญชี EA", "weight": "bold", "size": "md", "color": "#E6D0A3", "flex": 1 },
+        {
+          "type": "box",
+          "layout": "vertical",
+          "backgroundColor": "#CDAC65",
+          "cornerRadius": "4px",
+          "paddingStart": "8px",
+          "paddingEnd": "8px",
+          "paddingTop": "2px",
+          "paddingBottom": "2px",
+          "flex": 0,
+          "contents": [{ "type": "text", "text": "DEMO", "color": "#0C1C2B", "size": "xxs", "weight": "bold", "align": "center" }]
+        }
+      ]
+    },
+    "body": {
+      "type": "box",
+      "layout": "vertical",
+      "spacing": "sm",
+      "contents": [
+        { "type": "box", "layout": "baseline", "spacing": "sm", "contents": [{ "type": "text", "text": "บัญชี", "color": "#CBD5E1", "size": "xs", "flex": 4 }, { "type": "text", "text": "****1234", "color": "#FFFFFF", "size": "xs", "weight": "bold", "flex": 6, "wrap": true, "align": "end" }] },
+        { "type": "box", "layout": "baseline", "spacing": "sm", "contents": [{ "type": "text", "text": "เซิร์ฟเวอร์", "color": "#CBD5E1", "size": "xs", "flex": 4 }, { "type": "text", "text": "XMGlobal-MT5-Demo1", "color": "#FFFFFF", "size": "xs", "weight": "bold", "flex": 6, "wrap": true, "align": "end" }] },
+        { "type": "box", "layout": "baseline", "spacing": "sm", "contents": [{ "type": "text", "text": "รหัสจับคู่ (ใช้ครั้งเดียว)", "color": "#CBD5E1", "size": "xs", "flex": 4 }, { "type": "text", "text": "MX-DEMO-0001", "color": "#E6D0A3", "size": "xs", "weight": "bold", "flex": 6, "wrap": true, "align": "end" }] },
+        { "type": "box", "layout": "baseline", "spacing": "sm", "contents": [{ "type": "text", "text": "หมดอายุ (5 นาที)", "color": "#CBD5E1", "size": "xs", "flex": 4 }, { "type": "text", "text": "30 ธ.ค. 2569 16:45:00 น. (TH)", "color": "#FFFFFF", "size": "xs", "weight": "bold", "flex": 6, "wrap": true, "align": "end" }] },
+        { "type": "box", "layout": "baseline", "spacing": "sm", "contents": [{ "type": "text", "text": "เวลาที่ส่ง", "color": "#CBD5E1", "size": "xs", "flex": 4 }, { "type": "text", "text": "30 ธ.ค. 2569 16:40:00 น. (TH)", "color": "#FFFFFF", "size": "xs", "weight": "bold", "flex": 6, "wrap": true, "align": "end" }] },
+        { "type": "text", "text": "สำคัญ: ห้ามส่งรหัสผ่าน MT5 ในแชทเด็ดขาด ระบบไม่ขอรหัสผ่านบัญชีเทรด", "color": "#EF4444", "size": "xs", "weight": "bold", "wrap": true, "margin": "md" }
+      ]
+    },
+    "footer": {
+      "type": "box",
+      "layout": "vertical",
+      "contents": [
+        {
+          "type": "button",
+          "style": "primary",
+          "color": "#CDAC65",
+          "action": { "type": "postback", "label": "ตรวจสอบการจับคู่", "data": "ns=mxea.v1&action=check_verification&code=MX-DEMO-0001" }
+        }
+      ]
+    }
+  }
+}

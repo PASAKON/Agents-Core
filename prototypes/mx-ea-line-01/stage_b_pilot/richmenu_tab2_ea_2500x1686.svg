@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="2500" height="1686" viewBox="0 0 2500 1686" font-family="Prompt, Noto Sans Thai, Thonburi, Leelawadee UI, sans-serif">
+  <defs>
+    <linearGradient id="mx-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0c1c2b"/>
+      <stop offset="100%" stop-color="#0a1622"/>
+    </linearGradient>
+    <linearGradient id="mx-gold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#e6d0a3"/>
+      <stop offset="55%" stop-color="#cdac65"/>
+      <stop offset="100%" stop-color="#766540"/>
+    </linearGradient>
+  </defs>
+  <rect width="2500" height="1686" fill="url(#mx-bg)"/>
+  <rect x="0" y="0" width="1250" height="234" fill="#112438"/>
+  <rect x="1250" y="0" width="1250" height="234" fill="url(#mx-gold)"/>
+  <rect x="0" y="234" width="2500" height="6" fill="#cdac65"/>
+  <text x="625" y="142" font-size="68" font-weight="bold" fill="#e6d0a3" text-anchor="middle">บริการ</text>
+  <text x="1875" y="142" font-size="68" font-weight="bold" fill="#0c1c2b" text-anchor="middle">EA · DEMO (Active)</text>
+  <rect x="18" y="258" width="797" height="687" rx="20" fill="#112438" stroke="#cdac65" stroke-opacity="0.28" stroke-width="4"/>
+  <rect x="851" y="258" width="798" height="687" rx="20" fill="#112438" stroke="#cdac65" stroke-opacity="0.28" stroke-width="4"/>
+  <rect x="1685" y="258" width="797" height="687" rx="20" fill="#112438" stroke="#cdac65" stroke-opacity="0.28" stroke-width="4"/>
+  <rect x="18" y="981" width="797" height="687" rx="20" fill="#112438" stroke="#cdac65" stroke-opacity="0.28" stroke-width="4"/>
+  <rect x="851" y="981" width="798" height="687" rx="20" fill="#112438" stroke="#cdac65" stroke-opacity="0.28" stroke-width="4"/>
+  <rect x="1685" y="981" width="797" height="687" rx="20" fill="#112438" stroke="#cdac65" stroke-opacity="0.28" stroke-width="4"/>
+  <text x="416" y="610" font-size="64" font-weight="bold" fill="#e6d0a3" text-anchor="middle">ภาพรวม</text>
+  <text x="416" y="688" font-size="38" fill="#cdac65" text-anchor="middle">LIFF DEMO</text>
+  <text x="1250" y="610" font-size="64" font-weight="bold" fill="#e6d0a3" text-anchor="middle">บัญชีของฉัน</text>
+  <text x="1250" y="688" font-size="38" fill="#cbd5e1" text-anchor="middle">สลับ A/B</text>
+  <text x="2083" y="610" font-size="64" font-weight="bold" fill="#e6d0a3" text-anchor="middle">สถานะ EA</text>
+  <text x="2083" y="688" font-size="38" fill="#22c55e" text-anchor="middle">mxea.v1</text>
+  <text x="416" y="1310" font-size="56" font-weight="bold" fill="#e6d0a3" text-anchor="middle">พักเปิดไม้ใหม่/</text>
+  <text x="416" y="1384" font-size="56" font-weight="bold" fill="#e6d0a3" text-anchor="middle">ทำงานต่อ</text>
+  <text x="1250" y="1340" font-size="64" font-weight="bold" fill="#e6d0a3" text-anchor="middle">ความเสี่ยง</text>
+  <text x="2083" y="1340" font-size="64" font-weight="bold" fill="#cdac65" text-anchor="middle">ติดต่อแอดมิน</text>
+</svg>

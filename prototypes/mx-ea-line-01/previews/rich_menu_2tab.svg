@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="420" viewBox="0 0 1100 420" font-family="Prompt, Noto Sans Thai, Thonburi, Leelawadee UI, sans-serif">
+  <defs>
+    <linearGradient id="mx-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0c1c2b"/>
+      <stop offset="100%" stop-color="#0a1622"/>
+    </linearGradient>
+    <linearGradient id="mx-gold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#e6d0a3"/>
+      <stop offset="55%" stop-color="#cdac65"/>
+      <stop offset="100%" stop-color="#766540"/>
+    </linearGradient>
+  </defs>
+  <rect width="1100" height="420" fill="url(#mx-bg)"/>
+  <text x="30" y="36" font-size="19" font-weight="bold" fill="#e6d0a3">MX-EA-LINE-01 — 2-Tab Per-User Rich Menu (never overrides channel default)</text>
+
+  <!-- Tab 1: Services -->
+  <text x="30" y="68" font-size="14" font-weight="bold" fill="#cbd5e1">Tab 1: บริการเดิม + ทางสลับ (per_user_only)</text>
+  <rect x="30" y="80" width="500" height="300" rx="8" fill="#112438" stroke="#cdac65" stroke-width="2"/>
+  <rect x="30" y="80" width="250" height="48" fill="url(#mx-gold)"/>
+  <text x="155" y="110" font-size="14" font-weight="bold" fill="#0c1c2b" text-anchor="middle">บริการ (Active)</text>
+  <rect x="280" y="80" width="250" height="48" fill="#0c1c2b"/>
+  <text x="405" y="110" font-size="14" font-weight="bold" fill="#e6d0a3" text-anchor="middle">EA (Switch)</text>
+  <line x1="280" y1="128" x2="280" y2="380" stroke="#cdac65" stroke-opacity="0.28"/>
+  <line x1="30" y1="254" x2="530" y2="254" stroke="#cdac65" stroke-opacity="0.28"/>
+  <text x="155" y="196" font-size="14" fill="#ffffff" text-anchor="middle">รีเบตของฉัน</text>
+  <text x="405" y="196" font-size="14" fill="#ffffff" text-anchor="middle">คู่มือใช้งาน</text>
+  <text x="155" y="322" font-size="14" fill="#ffffff" text-anchor="middle">โปรโมชั่น/ข่าวสาร</text>
+  <text x="405" y="322" font-size="14" fill="#cdac65" text-anchor="middle">ติดต่อแอดมิน</text>
+
+  <!-- Tab 2: EA -->
+  <text x="570" y="68" font-size="14" font-weight="bold" fill="#cbd5e1">Tab 2: EA 6 ปุ่ม (unlink คืนเมนูเดิมรายคน)</text>
+  <rect x="570" y="80" width="500" height="300" rx="8" fill="#112438" stroke="#cdac65" stroke-width="2"/>
+  <rect x="570" y="80" width="250" height="48" fill="#0c1c2b"/>
+  <text x="695" y="110" font-size="14" font-weight="bold" fill="#e6d0a3" text-anchor="middle">บริการ (Switch)</text>
+  <rect x="820" y="80" width="250" height="48" fill="url(#mx-gold)"/>
+  <text x="945" y="110" font-size="14" font-weight="bold" fill="#0c1c2b" text-anchor="middle">EA (Active)</text>
+  <line x1="736" y1="128" x2="736" y2="380" stroke="#cdac65" stroke-opacity="0.28"/>
+  <line x1="903" y1="128" x2="903" y2="380" stroke="#cdac65" stroke-opacity="0.28"/>
+  <line x1="570" y1="254" x2="1070" y2="254" stroke="#cdac65" stroke-opacity="0.28"/>
+  <text x="653" y="196" font-size="13" font-weight="bold" fill="#e6d0a3" text-anchor="middle">1. ภาพรวม</text>
+  <text x="820" y="196" font-size="13" font-weight="bold" fill="#e6d0a3" text-anchor="middle">2. บัญชีของฉัน</text>
+  <text x="986" y="196" font-size="13" font-weight="bold" fill="#22c55e" text-anchor="middle">3. สถานะ EA</text>
+  <text x="653" y="316" font-size="12" font-weight="bold" fill="#ffffff" text-anchor="middle">4. พักเปิดไม้ใหม่/</text>
+  <text x="653" y="334" font-size="12" font-weight="bold" fill="#ffffff" text-anchor="middle">ทำงานต่อ</text>
+  <text x="820" y="322" font-size="13" font-weight="bold" fill="#ffffff" text-anchor="middle">5. ความเสี่ยง</text>
+  <text x="986" y="322" font-size="13" font-weight="bold" fill="#cdac65" text-anchor="middle">6. ติดต่อแอดมิน</text>
+</svg>

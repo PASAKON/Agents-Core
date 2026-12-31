@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="2500" height="843" viewBox="0 0 2500 843" font-family="Prompt, Noto Sans Thai, Thonburi, Leelawadee UI, sans-serif">
+  <defs>
+    <linearGradient id="mxNavy" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0c1c2b"/>
+      <stop offset="100%" stop-color="#0a1622"/>
+    </linearGradient>
+    <linearGradient id="mxGold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#e6d0a3"/>
+      <stop offset="55%" stop-color="#cdac65"/>
+      <stop offset="100%" stop-color="#766540"/>
+    </linearGradient>
+  </defs>
+  <rect width="2500" height="843" fill="url(#mxNavy)"/>
+  <rect x="36" y="36" width="2428" height="771" rx="44" fill="#112438" stroke="#cdac65" stroke-opacity="0.55" stroke-width="6"/>
+  <rect x="110" y="95" width="560" height="80" rx="40" fill="url(#mxGold)"/>
+  <text x="390" y="148" font-size="42" font-weight="bold" fill="#0c1c2b" text-anchor="middle">DEMO · ข้อมูลจำลอง</text>
+  <text x="2360" y="148" font-size="48" font-weight="bold" fill="#e6d0a3" text-anchor="end" letter-spacing="4">MOONIEX</text>
+  <text x="110" y="325" font-size="108" font-weight="bold" fill="#e6d0a3">เปิดแดชบอร์ด MoonieX EA</text>
+  <text x="110" y="438" font-size="52" fill="#e2e8f0">ข้อมูลจำลองเท่านั้น · ไม่มีคำสั่งเทรดจริง · ไม่ขอรหัสผ่าน MT5</text>
+  <rect x="110" y="540" width="2280" height="185" rx="36" fill="url(#mxGold)" stroke="#766540" stroke-width="4"/>
+  <text x="1250" y="655" font-size="62" font-weight="bold" fill="#0c1c2b" text-anchor="middle">แตะเพื่อเปิดเดโม HTTPS</text>
+</svg>

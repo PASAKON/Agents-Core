@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta http-equiv="Cache-Control" content="no-store, no-cache, must-revalidate, private" />
+  <meta name="referrer" content="no-referrer" />
+  <title>MoonieX EA Dashboard (DEMO Prototype)</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand-row">
+        <h1>MoonieX EA</h1>
+        <span id="env-badge" class="badge badge-demo">DEMO</span>
+      </div>
+      <div class="meta-row">
+        <span id="masked-account">บัญชี: ****1234</span>
+        <span id="clock-th">เวลาไทย (TH): กำลังโหลด...</span>
+      </div>
+    </header>
+
+    <nav class="nav-tabs" aria-label="หน้าจัดการ EA">
+      <button type="button" class="nav-btn active" data-view="overview">ภาพรวม</button>
+      <button type="button" class="nav-btn" data-view="history">ประวัติคำสั่ง</button>
+      <button type="button" class="nav-btn" data-view="accounts">สลับบัญชี</button>
+      <button type="button" class="nav-btn" data-view="vps">VPS</button>
+      <button type="button" class="nav-btn" data-view="unlink">ยกเลิกเชื่อมต่อ</button>
+      <button type="button" class="nav-btn" data-view="support">ติดต่อแอดมิน</button>
+    </nav>
+
+    <main id="view-root" class="content">
+      <section id="view-overview" class="view active">
+        <div class="status-split">
+          <div class="status-card">
+            <span class="label">สถานะ EA</span>
+            <strong id="ea-status" class="status-pill">ยังไม่มีข้อมูล</strong>
+          </div>
+          <div class="status-card">
+            <span class="label">สถานะ VPS</span>
+            <strong id="vps-status" class="status-pill">ยังไม่มีข้อมูล</strong>
+          </div>
+        </div>
+
+        <div id="stale-banner" class="banner banner-warn hidden">
+          ⚠️ EA ออฟไลน์ / ข้อมูลเก่าเกิน 180 วินาที ปิดปุ่มคำสั่งชั่วคราวเพื่อความปลอดภัย
+        </div>
+
+        <div class="metrics-grid">
+          <div class="metric-card"><span class="label">Equity</span><strong id="m-equity">ยังไม่มีข้อมูล</strong></div>
+          <div class="metric-card"><span class="label">Floating P&amp;L</span><strong id="m-floating">ยังไม่มีข้อมูล</strong></div>
+          <div class="metric-card"><span class="label">Drawdown</span><strong id="m-dd">ยังไม่มีข้อมูล</strong></div>
+          <div class="metric-card"><span class="label">Open Orders</span><strong id="m-orders">ยังไม่มีข้อมูล</strong></div>
+          <div class="metric-card"><span class="label">Closed Lots</span><strong id="m-lots">ยังไม่มีข้อมูล</strong></div>
+          <div class="metric-card"><span class="label">Net P&amp;L</span><strong id="m-netpnl">ยังไม่มีข้อมูล</strong></div>
+        </div>
+
+        <section class="panel rebate-panel">
+          <h2>รีเบต (แยกแสดงชัดเจน ห้ามบวกซ้ำ)</h2>
+          <div class="rebate-grid">
+            <div class="metric-card">
+              <span class="label">รีเบตประมาณการ (Estimated)</span>
+              <strong id="r-estimated">ยังไม่มีข้อมูล</strong>
+            </div>
+            <div class="metric-card">
+              <span class="label">รีเบตยืนยันแล้ว (Confirmed)</span>
+              <strong id="r-confirmed">ยังไม่มีข้อมูล</strong>
+            </div>
+          </div>
+          <p class="hint">ตัวเลขประมาณการและยืนยันแล้วเป็นคนละสถานะ ระบบจะไม่นำมารวมกัน</p>
+          <p id="meta-source" class="hint">ช่วงเวลา/สกุลเงิน/ที่มา: ยังไม่มีข้อมูล</p>
+          <p class="hint">หมายเหตุ: ไม่แสดงข้อมูล VIP 18 หรือราคา VPS ที่ยังไม่ยืนยัน · พักเปิดไม้ใหม่/IB หมดอายุ/LINE ล่ม ยังต้องจัดการความเสี่ยงไม้เดิม</p>
+        </section>
+
+        <div class="actions-bar">
+          <button type="button" id="btn-toggle-empty" class="btn-secondary">สลับดูตัวอย่างข้อมูลว่าง</button>
+          <button type="button" id="btn-toggle-stale" class="btn-secondary">จำลอง Heartbeat &gt; 180 วิ</button>
+        </div>
+      </section>
+
+      <section id="view-history" class="view">
+        <div class="panel">
+          <h2>ประวัติคำสั่ง EA</h2>
+          <p class="hint">ลำดับสถานะ: pending → acknowledged | rejected | expired | cancelled (ไม่แสดงสำเร็จก่อน ACK)</p>
+          <ul id="history-list" class="list"></ul>
+        </div>
+      </section>
+
+      <section id="view-accounts" class="view">
+        <div class="panel">
+          <h2>สลับบัญชีเทรด</h2>
+          <p class="hint">แยกเซิร์ฟเวอร์และ DEMO/LIVE ชัดเจน เมื่อสลับบัญชี คำสั่ง pending ของบัญชีเดิมจะถูกยกเลิกอัตโนมัติ</p>
+          <div id="account-list" class="list"></div>
+        </div>
+      </section>
+
+      <section id="view-vps" class="view">
+        <div class="panel">
+          <h2>สถานะ VPS (แยกจากสถานะ EA)</h2>
+          <dl class="kv-list">
+            <div><dt>สถานะ VPS</dt><dd id="v-status">ยังไม่มีข้อมูล</dd></div>
+            <div><dt>ประเภท VPS (ตัวเอง/ทีม)</dt><dd id="v-owner">ยังไม่มีข้อมูล</dd></div>
+            <div><dt>Heartbeat ล่าสุด (TH)</dt><dd id="v-heartbeat">ยังไม่มีข้อมูล</dd></div>
+            <div><dt>อายุสัญญาณ</dt><dd id="v-age">ยังไม่มีข้อมูล</dd></div>
+            <div><dt>Uptime</dt><dd id="v-uptime">ยังไม่มีข้อมูล</dd></div>
+            <div><dt>Latency</dt><dd id="v-latency">ยังไม่มีข้อมูล</dd></div>
+          </dl>
+          <p class="hint">ความปลอดภัย: ไม่แสดงรหัสผ่าน VPS หรือ Remote link ถาวร</p>
+        </div>
+      </section>
+
+      <section id="view-unlink" class="view">
+        <div class="panel">
+          <h2>ยกเลิกการเชื่อมต่อบัญชี</h2>
+          <p class="hint">การยกเลิกจะคืน Rich Menu เดิมเฉพาะของคุณเท่านั้น (ไม่กระทบเมนูหลักของช่องหรือผู้ใช้คนอื่น)</p>
+          <p class="warn-box">สำคัญ: ระบบไม่เคยขอรหัสผ่าน MT5 ในแชท</p>
+          <button type="button" id="btn-unlink-preview" class="btn-danger">จำลองคำขอยืนยันยกเลิกเชื่อมต่อ</button>
+          <p id="unlink-feedback" class="hint"></p>
+        </div>
+      </section>
+
+      <section id="view-support" class="view">
+        <div class="panel">
+          <h2>ติดต่อแอดมิน</h2>
+          <p class="hint">ข้อความพิมพ์แชททั้งหมด รวมถึง <code>#ติดต่อแอดมิน</code> จะส่งตรงไปยังทีม Care/Support 100% โดยไม่เรียกคำสั่ง EA</p>
+          <div class="support-card">
+            <strong>ช่องทางดูแลลูกค้า</strong>
+            <p>พิมพ์ <code>#ติดต่อแอดมิน</code> ในแชท LINE OA ได้ตลอดเวลา</p>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>

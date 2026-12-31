@@ -1,0 +1,1460 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta http-equiv="Cache-Control" content="no-store, no-cache, must-revalidate, private" />
+  <meta name="referrer" content="no-referrer" />
+  <title>MX-EA-LINE-01 — Clickable Mobile MVP Demo (DEMO · Fake Data)</title>
+  <style>
+    :root {
+      /* MoonieX Brand-Truth Tokens (knowledge/brand-knowledge/brands/mooniex/BRAND.md) */
+      --bg-top: #0c1c2b;
+      --bg-bot: #0a1622;
+      --panel: #112438;
+      --panel-border: rgba(205, 172, 101, 0.28);
+      --text: #f8fafc;
+      --text-dark: #0c1c2b;
+      --muted: #cbd5e1;
+      --gold-light: #e6d0a3;
+      --gold: #cdac65;
+      --gold-dark: #766540;
+      --gold-grad: linear-gradient(135deg, #e6d0a3 0%, #cdac65 55%, #766540 100%);
+      --line-chat-bg: #0e2032;
+      --ok-green: #22c55e;
+      --warn-amber: #f59e0b;
+      --danger-red: #ef4444;
+      --white: #ffffff;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Prompt", "Noto Sans Thai", "Thonburi", "Leelawadee UI", system-ui, sans-serif;
+      background: linear-gradient(180deg, var(--bg-top) 0%, var(--bg-bot) 100%);
+      color: var(--text);
+      min-height: 100vh;
+    }
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 16px;
+      background: var(--bg-top);
+      border-bottom: 1px solid var(--panel-border);
+    }
+    .topbar-left { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .topbar h1 { margin: 0; font-size: 15px; color: var(--gold-light); letter-spacing: 0.3px; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+    .pill-demo { background: var(--gold-grad); color: var(--text-dark); }
+    .pill-ok { background: rgba(34, 197, 94, 0.18); color: #22c55e; border: 1px solid rgba(34, 197, 94, 0.45); }
+    .pill-warn { background: rgba(245, 158, 11, 0.18); color: #f59e0b; border: 1px solid rgba(245, 158, 11, 0.45); }
+    .pill-danger { background: rgba(239, 68, 68, 0.18); color: #ef4444; border: 1px solid rgba(239, 68, 68, 0.45); }
+    .controls { display: flex; flex-wrap: wrap; gap: 6px; }
+    .ctrl-btn {
+      border: 1px solid var(--panel-border);
+      background: var(--panel);
+      color: var(--text);
+      padding: 5px 10px;
+      border-radius: 8px;
+      font-size: 11px;
+      cursor: pointer;
+      font-weight: 600;
+    }
+    .ctrl-btn.active-warn { background: #f59e0b; border-color: #f59e0b; color: var(--text-dark); }
+    .ctrl-btn.active-danger { background: #ef4444; border-color: #ef4444; color: #fff; }
+    .ctrl-btn.active-blue { background: var(--gold-grad); border-color: var(--gold); color: var(--text-dark); }
+
+    .workspace {
+      display: grid;
+      grid-template-columns: 400px 1fr;
+      gap: 16px;
+      max-width: 1220px;
+      margin: 0 auto;
+      padding: 16px;
+      align-items: start;
+    }
+    @media (max-width: 880px) {
+      .workspace { grid-template-columns: 1fr; padding: 10px; }
+      .phone { margin: 0 auto; width: 100%; max-width: 400px; }
+    }
+    @media (max-width: 440px) {
+      .workspace { padding: 0; gap: 8px; }
+      .phone { width: 100%; max-width: 100%; height: 100dvh; border-radius: 0; padding: 0; border: none; box-shadow: none; }
+      .screen { border-radius: 0; }
+      .inspector { padding: 0 10px 16px; }
+    }
+
+    /* Mobile LINE Frame */
+    .phone {
+      position: relative;
+      width: 390px;
+      height: 760px;
+      background: #060f18;
+      border-radius: 34px;
+      padding: 10px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+      border: 2px solid var(--panel-border);
+    }
+    .screen {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      border-radius: 26px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      background: var(--line-chat-bg);
+      color: var(--text);
+    }
+    .line-header {
+      background: var(--bg-top);
+      color: #fff;
+      padding: 10px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-shrink: 0;
+      border-bottom: 1px solid var(--panel-border);
+    }
+    .line-header-title { font-size: 14px; font-weight: 700; color: var(--gold-light); display: flex; align-items: center; gap: 6px; }
+    .line-header-sub { font-size: 10px; color: var(--muted); margin-top: 2px; font-variant-numeric: tabular-nums; }
+
+    .chat-stream {
+      flex: 1;
+      overflow-y: auto;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .msg-row { display: flex; flex-direction: column; gap: 3px; }
+    .msg-row.user { align-items: flex-end; }
+    .msg-row.bot { align-items: flex-start; }
+    .msg-meta { font-size: 9px; color: #cbd5e1; opacity: 0.85; padding: 0 4px; }
+    .bubble-user {
+      background: var(--gold-grad);
+      color: var(--text-dark);
+      padding: 7px 10px;
+      border-radius: 14px 4px 14px 14px;
+      max-width: 82%;
+      font-size: 12px;
+      font-weight: 600;
+      word-break: break-word;
+    }
+    .bubble-care {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--panel-border);
+      border-left: 4px solid var(--ok-green);
+      padding: 8px 10px;
+      border-radius: 4px 14px 14px 14px;
+      max-width: 88%;
+      font-size: 12px;
+      box-shadow: 0 2px 6px rgba(0,0,0,0.28);
+    }
+    .bubble-system {
+      align-self: center;
+      background: rgba(12, 28, 43, 0.9);
+      color: var(--gold-light);
+      border: 1px solid var(--panel-border);
+      font-size: 10px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      text-align: center;
+      max-width: 94%;
+    }
+
+    /* Flex Card (MoonieX Navy + Gold Surface) */
+    .flex-card {
+      width: 94%;
+      background: var(--panel);
+      color: var(--text);
+      border-radius: 14px;
+      overflow: hidden;
+      box-shadow: 0 4px 14px rgba(0,0,0,0.35);
+      border: 1px solid var(--panel-border);
+      font-size: 11.5px;
+    }
+    .flex-hdr {
+      padding: 8px 10px;
+      color: var(--gold-light);
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 12px;
+      border-bottom: 1px solid var(--panel-border);
+    }
+    .hdr-dark { background: var(--bg-top); }
+    .hdr-slate { background: #162b42; }
+    .hdr-green { background: #0f2b22; color: #22c55e; }
+    .hdr-amber { background: #2b2210; color: #f59e0b; }
+    .hdr-red { background: #2e1318; color: #ef4444; }
+    .flex-body { padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; }
+    .kv { display: flex; justify-content: space-between; gap: 8px; font-size: 11px; }
+    .kv span:first-child { color: var(--muted); }
+    .kv span:last-child { color: #ffffff; font-weight: 700; text-align: right; font-variant-numeric: tabular-nums; }
+    .flex-warn {
+      margin-top: 4px;
+      padding: 5px 7px;
+      background: rgba(239, 68, 68, 0.14);
+      border: 1px solid rgba(239, 68, 68, 0.4);
+      color: #fca5a5;
+      border-radius: 6px;
+      font-size: 10px;
+      font-weight: 700;
+    }
+    .flex-note { font-size: 9.5px; color: var(--gold-light); opacity: 0.85; margin-top: 2px; }
+    .flex-ftr { padding: 6px 8px 8px; display: flex; flex-direction: column; gap: 5px; background: var(--bg-bot); border-top: 1px solid var(--panel-border); }
+    .flex-ftr-row { display: flex; gap: 5px; }
+    .flex-btn {
+      flex: 1;
+      border: 1px solid var(--panel-border);
+      border-radius: 7px;
+      padding: 6px 8px;
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+      background: var(--panel);
+      color: var(--text);
+    }
+    .flex-btn-primary { background: var(--gold-grad); border-color: var(--gold); color: var(--text-dark); }
+    .flex-btn-ok { background: var(--ok-green); border-color: var(--ok-green); color: var(--text-dark); }
+    .flex-btn-danger { background: var(--danger-red); border-color: var(--danger-red); color: #fff; }
+    .flex-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+    /* Typed Chat Bar */
+    .quick-chips {
+      display: flex;
+      gap: 4px;
+      padding: 4px 8px;
+      background: var(--bg-top);
+      border-top: 1px solid var(--panel-border);
+      overflow-x: auto;
+      flex-shrink: 0;
+    }
+    .chip {
+      flex: 0 0 auto;
+      border: 1px solid var(--panel-border);
+      background: var(--panel);
+      color: var(--gold-light);
+      border-radius: 999px;
+      padding: 2px 8px;
+      font-size: 10px;
+      cursor: pointer;
+    }
+    .composer {
+      display: flex;
+      gap: 6px;
+      padding: 6px 8px;
+      background: var(--bg-bot);
+      border-top: 1px solid var(--panel-border);
+      flex-shrink: 0;
+    }
+    .composer input {
+      flex: 1;
+      border: 1px solid var(--panel-border);
+      background: var(--panel);
+      color: var(--text);
+      border-radius: 999px;
+      padding: 6px 10px;
+      font-size: 12px;
+      outline: none;
+    }
+    .send-btn {
+      border: none;
+      background: var(--gold-grad);
+      color: var(--text-dark);
+      border-radius: 999px;
+      padding: 6px 12px;
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    /* 2-Tab Rich Menu */
+    .rich-menu { background: var(--bg-bot); border-top: 2px solid var(--gold); flex-shrink: 0; }
+    .rm-banner {
+      background: var(--bg-top);
+      color: var(--gold-light);
+      font-size: 9px;
+      padding: 2px 8px;
+      display: flex;
+      justify-content: space-between;
+    }
+    .rm-tabs { display: grid; grid-template-columns: 1fr 1fr; }
+    .rm-tab {
+      border: none;
+      padding: 6px;
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+      background: #0f2133;
+      color: var(--muted);
+      border-bottom: 2px solid transparent;
+    }
+    .rm-tab.active-services { background: var(--panel); color: var(--gold-light); border-bottom-color: var(--gold); }
+    .rm-tab.active-ea { background: var(--gold-grad); color: var(--text-dark); }
+    .rm-grid-2 { display: grid; grid-template-columns: 1fr 1fr; }
+    .rm-grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); }
+    .rm-cell {
+      border: 0.5px solid var(--panel-border);
+      background: var(--panel);
+      color: var(--text);
+      padding: 12px 4px;
+      font-size: 10.5px;
+      font-weight: 700;
+      cursor: pointer;
+      text-align: center;
+      min-height: 54px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 2px;
+    }
+    .rm-cell:hover { background: #17304a; }
+    .rm-cell span.ico { font-size: 14px; }
+    .rm-cell.care-cell { color: var(--gold-light); }
+
+    /* LIFF Overlay inside Phone */
+    .liff-overlay {
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(180deg, var(--bg-top) 0%, var(--bg-bot) 100%);
+      display: none;
+      flex-direction: column;
+      z-index: 20;
+    }
+    .liff-overlay.open { display: flex; }
+    .liff-hdr {
+      background: var(--bg-top);
+      color: var(--gold-light);
+      padding: 10px 12px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-shrink: 0;
+      border-bottom: 1px solid var(--panel-border);
+    }
+    .liff-close {
+      border: 1px solid var(--panel-border);
+      background: var(--panel);
+      color: var(--gold-light);
+      border-radius: 6px;
+      padding: 3px 8px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .liff-nav {
+      display: flex;
+      overflow-x: auto;
+      gap: 5px;
+      padding: 7px 8px;
+      background: var(--bg-bot);
+      border-bottom: 1px solid var(--panel-border);
+      flex-shrink: 0;
+    }
+    .liff-nav button {
+      flex: 0 0 auto;
+      border: 1px solid var(--panel-border);
+      background: var(--panel);
+      color: var(--text);
+      border-radius: 999px;
+      padding: 4px 10px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .liff-nav button.active { background: var(--gold-grad); border-color: var(--gold); color: var(--text-dark); font-weight: 700; }
+    .liff-body { flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+    .liff-card {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--panel-border);
+      border-radius: 10px;
+      padding: 10px;
+      font-size: 11.5px;
+    }
+    .liff-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+    .liff-lbl { font-size: 10px; color: var(--muted); }
+    .liff-val { font-size: 13px; font-weight: 700; color: var(--gold-light); margin-top: 2px; font-variant-numeric: tabular-nums; }
+    .liff-banner-warn {
+      background: rgba(245, 158, 11, 0.16);
+      border: 1px solid #f59e0b;
+      color: #fde68a;
+      padding: 7px 9px;
+      border-radius: 8px;
+      font-size: 11px;
+      font-weight: 700;
+    }
+
+    /* Right Inspector Panel */
+    .inspector { display: flex; flex-direction: column; gap: 12px; }
+    .insp-card {
+      background: var(--panel);
+      border: 1px solid var(--panel-border);
+      border-radius: 14px;
+      padding: 12px 14px;
+    }
+    .insp-card h2 { margin: 0 0 8px; font-size: 13px; color: var(--gold-light); }
+    .stats-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+    .stat-box { background: var(--bg-bot); border: 1px solid var(--panel-border); border-radius: 8px; padding: 8px; }
+    .stat-lbl { font-size: 10px; color: var(--muted); }
+    .stat-val { font-size: 16px; font-weight: 700; color: #f8fafc; margin-top: 2px; font-variant-numeric: tabular-nums; }
+    .steps-list { margin: 0; padding-left: 18px; font-size: 12px; color: #e2e8f0; line-height: 1.65; }
+    .log-box {
+      background: var(--bg-bot);
+      border: 1px solid var(--panel-border);
+      border-radius: 8px;
+      padding: 8px;
+      max-height: 290px;
+      overflow-y: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 10.5px;
+      font-variant-numeric: tabular-nums;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .log-row { padding: 3px 6px; border-radius: 4px; background: var(--panel); color: #e2e8f0; }
+    .log-ea { border-left: 3px solid #22c55e; }
+    .log-care { border-left: 3px solid #cdac65; }
+    .log-sec { border-left: 3px solid #f59e0b; }
+    .log-kill { border-left: 3px solid #ef4444; }
+    .footnote { font-size: 10.5px; color: var(--muted); line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <h1>MX-EA-LINE-01 · Clickable Mobile MVP</h1>
+      <span class="pill pill-demo">DEMO · FAKE DATA ONLY</span>
+      <span id="hdr-ks" class="pill pill-ok">EA Flag: ON</span>
+      <span id="hdr-hb" class="pill pill-ok">Heartbeat: 24s</span>
+    </div>
+    <div class="controls">
+      <button type="button" id="btn-offline" class="ctrl-btn">จำลอง Heartbeat &gt;180s</button>
+      <button type="button" id="btn-empty" class="ctrl-btn">จำลองข้อมูลว่าง</button>
+      <button type="button" id="btn-kill" class="ctrl-btn">Kill-Switch: ปิด EA</button>
+      <button type="button" id="btn-reset" class="ctrl-btn">Reset Demo</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left: Interactive Mobile LINE OA + LIFF Phone -->
+    <section class="phone" aria-label="LINE OA Mobile Prototype">
+      <div class="screen">
+        <div class="line-header">
+          <div>
+            <div class="line-header-title">
+              MoonieX EA Lab <span class="pill pill-demo">DEMO</span>
+            </div>
+            <div id="phone-sub" class="line-header-sub">บัญชี ****1234 · เวลาไทย...</div>
+          </div>
+          <span class="pill pill-ok" style="font-size:9px;">replyToken · 0 push</span>
+        </div>
+
+        <div id="chat-stream" class="chat-stream"></div>
+
+        <div class="quick-chips">
+          <button type="button" class="chip" data-chat="Buy">พิมพ์: Buy</button>
+          <button type="button" class="chip" data-chat="Close All">พิมพ์: Close All</button>
+          <button type="button" class="chip" data-chat="#ติดต่อแอดมิน">#ติดต่อแอดมิน</button>
+          <button type="button" class="chip" data-chat="ns=mxea.v1&amp;action=pause_new_entries">Spoof text mxea.v1</button>
+        </div>
+
+        <form id="chat-form" class="composer">
+          <input id="chat-input" type="text" placeholder="พิมพ์ข้อความแชท (ส่งไป Care 100%)..." />
+          <button type="submit" class="send-btn">ส่ง</button>
+        </form>
+
+        <div class="rich-menu">
+          <div class="rm-banner">
+            <span id="rm-menu-id">per_user: richmenu-mxea-tab2-ea</span>
+            <span>default untouched</span>
+          </div>
+          <div id="rm-tab-bar" class="rm-tabs">
+            <button type="button" id="tab-services" class="rm-tab">บริการ</button>
+            <button type="button" id="tab-ea" class="rm-tab active-ea">EA</button>
+          </div>
+          <div id="rm-body"></div>
+        </div>
+
+        <!-- LIFF Dashboard Slide-Up Overlay -->
+        <div id="liff-overlay" class="liff-overlay" aria-label="LIFF Dashboard">
+          <div class="liff-hdr">
+            <div>
+              <div style="font-size:13px;font-weight:700;">LIFF Dashboard <span class="pill pill-demo">DEMO</span></div>
+              <div id="liff-sub" style="font-size:10px;color:#cbd5e1;">บัญชี ****1234 · no-store + CSRF</div>
+            </div>
+            <button type="button" id="liff-close" class="liff-close">ปิด ✕</button>
+          </div>
+          <div class="liff-nav" id="liff-nav">
+            <button type="button" data-lview="overview" class="active">ภาพรวม</button>
+            <button type="button" data-lview="history">ประวัติคำสั่ง</button>
+            <button type="button" data-lview="accounts">สลับบัญชี</button>
+            <button type="button" data-lview="vps">VPS</button>
+            <button type="button" data-lview="unlink">ยกเลิก</button>
+            <button type="button" data-lview="support">ช่วยเหลือ</button>
+          </div>
+          <div id="liff-body" class="liff-body"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right: Live Event Router, Audit Log & Walkthrough -->
+    <aside class="inspector">
+      <div class="insp-card">
+        <h2>Router Invariants (Live Counters)</h2>
+        <div class="stats-grid">
+          <div class="stat-box"><div class="stat-lbl">EA Cmds Triggered</div><div id="st-ea" class="stat-val">0</div></div>
+          <div class="stat-box"><div class="stat-lbl">Care Events Kept</div><div id="st-care" class="stat-val">0</div></div>
+          <div class="stat-box"><div class="stat-lbl">Blocked / Deduped</div><div id="st-block" class="stat-val">0</div></div>
+          <div class="stat-box"><div class="stat-lbl">Push Messages Sent</div><div id="st-push" class="stat-val" style="color:#22c55e;">0</div></div>
+          <div class="stat-box"><div class="stat-lbl">Default Menu Mutated</div><div id="st-def" class="stat-val" style="color:#22c55e;">0</div></div>
+          <div class="stat-box"><div class="stat-lbl">LIFF Session Revokes</div><div id="st-rev" class="stat-val">0</div></div>
+        </div>
+      </div>
+
+      <div class="insp-card">
+        <h2>Quick 60-Second Clickable Walkthrough</h2>
+        <ol class="steps-list">
+          <li>สลับ <strong>2-Tab Rich Menu</strong> (<code>บริการ</code> ↔ <code>EA</code>) ด้านล่างมือถือ</li>
+          <li>กด <strong>สถานะ EA</strong> → แสดง Flex Status (<code>DEMO</code>, เวลาไทย, แยก EA vs VPS, แยก Rebate)</li>
+          <li>กด <strong>ภาพรวม</strong> หรือ <strong>บัญชีของฉัน</strong> → เปิด <strong>LIFF Dashboard</strong> แล้วลอง <strong>สลับบัญชี A/B</strong></li>
+          <li>กด <strong>พักเปิดไม้ใหม่</strong> → ได้การ์ดยืนยัน <strong>60s</strong> → ลองกด <strong>ยกเลิก</strong> หรือ <strong>ยืนยัน</strong> → ทดสอบ <strong>ACK สำเร็จ/ปฏิเสธ/ACK ซ้ำ</strong></li>
+          <li>กด chip <strong>Buy</strong> / <strong>Close All</strong> / <strong>#ติดต่อแอดมิน</strong> / <strong>Spoof mxea.v1</strong> → ยืนยันเข้า <strong>Care 100% (0 EA cmd)</strong></li>
+          <li>เปิด <strong>Heartbeat &gt;180s</strong> → ปุ่มสั่งงานปิดหมด! เปิด <strong>Kill-Switch</strong> → ยกเลิก pending + คืนเมนูเดิม</li>
+        </ol>
+      </div>
+
+      <div class="insp-card">
+        <h2>Pseudonymized Event &amp; Security Audit Log</h2>
+        <div id="audit-log" class="log-box"></div>
+      </div>
+
+      <div class="insp-card footnote">
+        <strong>Stage A Prototype Scope &amp; Limitations:</strong><br/>
+        • Self-contained offline file (zero network, zero CDN, zero prod LINE OA, zero MT5/real money).<br/>
+        • HMAC-SHA256 verification, atomic DB dedup, RS256 LIFF JWKS verification, and live EA ACK bridge are simulated here and backed by Python stdlib modules + 6 pytest suites in <code>prototypes/mx-ea-line-01/</code> &amp; <code>tests/</code>.<br/>
+        • Live staging OA (<code>MoonieX EA Lab</code>) requires CTO/CEO approval via <code>/run</code> (Stage B).
+      </div>
+    </aside>
+  </main>
+
+  <script>
+  (function () {
+    "use strict";
+
+    var EMPTY = "ยังไม่มีข้อมูล";
+    var PSEUDO_USER = "u_9f3c2a1b4e7d";
+
+    function initialState() {
+      return {
+        eaEnabled: true,
+        linkedMenu: true,
+        priorMenuId: "richmenu-vip-old",
+        activeTab: "ea",
+        activeAccountRef: "acc_a",
+        liffOpen: false,
+        liffView: "overview",
+        forceOffline: false,
+        forceEmpty: false,
+        seq: 0,
+        stats: { ea: 0, care: 0, block: 0, push: 0, defMut: 0, revokes: 0 },
+        accounts: [
+          {
+            ref: "acc_a",
+            name: "Account A (DEMO)",
+            masked: "****1234",
+            server: "XMGlobal-MT5-Demo1",
+            env: "DEMO",
+            ibStatus: "verified",
+            ownershipVerified: true,
+            eaState: "running",
+            vpsState: "online",
+            vpsOwner: "own (VPS ตัวเอง)",
+            hbAge: 24,
+            uptime: 99.94,
+            latency: 42,
+            period: "รอบปัจจุบัน (DEMO)",
+            currency: "USD",
+            source: "offline_xm_fixture",
+            equity: 10420.5,
+            floating: 35.2,
+            dd: 2.4,
+            orders: 2,
+            lots: 1.85,
+            netPnl: 420.5,
+            estRebate: 12.4,
+            confRebate: 8.2
+          },
+          {
+            ref: "acc_b",
+            name: "Account B (DEMO)",
+            masked: "****5678",
+            server: "XMGlobal-MT5-Demo1",
+            env: "DEMO",
+            ibStatus: "verified",
+            ownershipVerified: true,
+            eaState: "paused",
+            vpsState: "online",
+            vpsOwner: "team (VPS ทีม)",
+            hbAge: 48,
+            uptime: 99.82,
+            latency: 65,
+            period: "รอบปัจจุบัน (DEMO)",
+            currency: "USD",
+            source: "offline_xm_fixture",
+            equity: 5150.0,
+            floating: -12.0,
+            dd: 1.1,
+            orders: 1,
+            lots: 0.65,
+            netPnl: 150.0,
+            estRebate: 4.1,
+            confRebate: 2.5
+          },
+          {
+            ref: "acc_c",
+            name: "Account C (Pending IB)",
+            masked: "****1234",
+            server: "XMGlobal-MT5-Demo2",
+            env: "DEMO",
+            ibStatus: "pending",
+            ownershipVerified: true,
+            eaState: null,
+            vpsState: null,
+            vpsOwner: "team (VPS ทีม)",
+            hbAge: null,
+            uptime: null,
+            latency: null,
+            period: null,
+            currency: null,
+            source: null,
+            equity: null,
+            floating: null,
+            dd: null,
+            orders: null,
+            lots: null,
+            netPnl: null,
+            estRebate: 3.5,
+            confRebate: null
+          }
+        ],
+        commands: {},
+        history: [],
+        logs: [],
+        confirmedIds: {}
+      };
+    }
+
+    var S = initialState();
+
+    function nowTH() {
+      try {
+        return new Intl.DateTimeFormat("th-TH", {
+          timeZone: "Asia/Bangkok",
+          dateStyle: "short",
+          timeStyle: "medium"
+        }).format(new Date()) + " (TH)";
+      } catch (_e) {
+        return "TH (UTC+7)";
+      }
+    }
+
+    function curAcc() {
+      for (var i = 0; i < S.accounts.length; i++) {
+        if (S.accounts[i].ref === S.activeAccountRef) return S.accounts[i];
+      }
+      return S.accounts[0];
+    }
+
+    function isStale(acc) {
+      return S.forceOffline || acc.hbAge === null || acc.hbAge > 180;
+    }
+
+    function fmt(v, suf) {
+      if (S.forceEmpty || v === null || v === undefined) return EMPTY;
+      return String(v) + (suf || "");
+    }
+
+    function logEvent(cls, route, action, detail) {
+      S.logs.unshift({
+        ts: nowTH(),
+        cls: cls,
+        route: route,
+        action: action,
+        detail: detail,
+        user: PSEUDO_USER,
+        acct: curAcc().masked
+      });
+      if (S.logs.length > 60) S.logs.pop();
+      renderInspector();
+    }
+
+    function addSystemMsg(text) {
+      var stream = document.getElementById("chat-stream");
+      var div = document.createElement("div");
+      div.className = "bubble-system";
+      div.textContent = text;
+      stream.appendChild(div);
+      stream.scrollTop = stream.scrollHeight;
+    }
+
+    function addUserMsg(text) {
+      var stream = document.getElementById("chat-stream");
+      var row = document.createElement("div");
+      row.className = "msg-row user";
+      var b = document.createElement("div");
+      b.className = "bubble-user";
+      b.textContent = text;
+      var m = document.createElement("div");
+      m.className = "msg-meta";
+      m.textContent = nowTH();
+      row.appendChild(b);
+      row.appendChild(m);
+      stream.appendChild(row);
+      stream.scrollTop = stream.scrollHeight;
+    }
+
+    function addCareMsg(text) {
+      var stream = document.getElementById("chat-stream");
+      var row = document.createElement("div");
+      row.className = "msg-row bot";
+      var b = document.createElement("div");
+      b.className = "bubble-care";
+      b.innerHTML = "<strong>Care / Support Pass-Through</strong><br/>" + escapeHtml(text);
+      var m = document.createElement("div");
+      m.className = "msg-meta";
+      m.textContent = "CARE · 0 EA commands · " + nowTH();
+      row.appendChild(b);
+      row.appendChild(m);
+      stream.appendChild(row);
+      stream.scrollTop = stream.scrollHeight;
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    }
+
+    function appendFlex(cardEl, label) {
+      var stream = document.getElementById("chat-stream");
+      var row = document.createElement("div");
+      row.className = "msg-row bot";
+      row.appendChild(cardEl);
+      var m = document.createElement("div");
+      m.className = "msg-meta";
+      m.textContent = label + " · replyToken-only · " + nowTH();
+      row.appendChild(m);
+      stream.appendChild(row);
+      stream.scrollTop = stream.scrollHeight;
+    }
+
+    function kvHtml(k, v) {
+      return '<div class="kv"><span>' + escapeHtml(k) + '</span><span>' + escapeHtml(v) + '</span></div>';
+    }
+
+    function renderPairingCard() {
+      var acc = curAcc();
+      var el = document.createElement("div");
+      el.className = "flex-card";
+      el.innerHTML =
+        '<div class="flex-hdr hdr-dark"><span>1. เริ่มจับคู่บัญชี EA</span><span class="pill pill-demo">DEMO</span></div>' +
+        '<div class="flex-body">' +
+        kvHtml("บัญชี", acc.masked) +
+        kvHtml("เซิร์ฟเวอร์", acc.server) +
+        kvHtml("รหัสจับคู่ (5 นาที)", "MX-DEMO-0001") +
+        kvHtml("เวลา", nowTH()) +
+        '<div class="flex-warn">สำคัญ: ห้ามส่งรหัสผ่าน MT5 ในแชทเด็ดขาด</div>' +
+        '</div>' +
+        '<div class="flex-ftr"><button type="button" class="flex-btn flex-btn-primary">ตรวจสอบการจับคู่ (mxea.v1)</button></div>';
+      el.querySelector("button").addEventListener("click", function () {
+        handleEaPostback("status");
+      });
+      appendFlex(el, "mxea.v1 start_pairing");
+    }
+
+    function renderPendingCard(acc, note) {
+      var el = document.createElement("div");
+      el.className = "flex-card";
+      el.innerHTML =
+        '<div class="flex-hdr hdr-slate"><span>รอตรวจสอบสิทธิ์บัญชี</span><span class="pill pill-demo">DEMO</span></div>' +
+        '<div class="flex-body">' +
+        kvHtml("บัญชี", acc.masked) +
+        kvHtml("เซิร์ฟเวอร์", acc.server) +
+        kvHtml("สถานะ IB", acc.ibStatus) +
+        kvHtml("หมายเหตุ", note || EMPTY) +
+        kvHtml("เวลา", nowTH()) +
+        '</div>' +
+        '<div class="flex-ftr"><button type="button" class="flex-btn">เช็กสถานะอีกครั้ง (mxea.v1)</button></div>';
+      el.querySelector("button").addEventListener("click", function () {
+        handleEaPostback("status");
+      });
+      appendFlex(el, "mxea.v1 pending_verification");
+    }
+
+    function renderOfflineCard(acc) {
+      var el = document.createElement("div");
+      el.className = "flex-card";
+      el.style.borderColor = "#ef4444";
+      el.innerHTML =
+        '<div class="flex-hdr hdr-red"><span>EA ออฟไลน์ / เกิน 180s</span><span class="pill pill-demo">DEMO</span></div>' +
+        '<div class="flex-body">' +
+        kvHtml("บัญชี", acc.masked) +
+        kvHtml("สถานะ EA", "offline_stale (>180s)") +
+        kvHtml("สถานะ VPS", S.forceEmpty || !acc.vpsState ? EMPTY : acc.vpsState) +
+        kvHtml("เวลาตรวจ", nowTH()) +
+        '<div class="flex-warn">ปิดปุ่มคำสั่งชั่วคราว · พักเปิดไม้ใหม่/IB หมดอายุ/LINE ล่ม ยังต้องจัดการความเสี่ยงไม้เดิม</div>' +
+        '</div>' +
+        '<div class="flex-ftr">' +
+        '<button type="button" class="flex-btn" data-act="refresh">รีเฟรชสถานะ (Read-only)</button>' +
+        '<button type="button" class="flex-btn" data-act="care">ติดต่อแอดมิน (#ติดต่อแอดมิน)</button>' +
+        '</div>';
+      el.querySelector('[data-act="refresh"]').addEventListener("click", function () {
+        handleEaPostback("status");
+      });
+      el.querySelector('[data-act="care"]').addEventListener("click", function () {
+        handleTypedChat("#ติดต่อแอดมิน");
+      });
+      appendFlex(el, "mxea.v1 offline_stale");
+    }
+
+    function renderStatusCard(acc) {
+      if (isStale(acc)) {
+        logEvent("log-sec", "EA", "status_stale", "heartbeat > 180s; command buttons disabled");
+        renderOfflineCard(acc);
+        return;
+      }
+      var nextAction = acc.eaState === "paused" ? "resume_ea" : "pause_new_entries";
+      var nextLabel = acc.eaState === "paused" ? "ทำงานต่อ" : "พักเปิดไม้ใหม่";
+      var el = document.createElement("div");
+      el.className = "flex-card";
+      el.innerHTML =
+        '<div class="flex-hdr hdr-green"><span>สถานะ EA · ' + escapeHtml(acc.name) + '</span><span class="pill pill-demo">DEMO</span></div>' +
+        '<div class="flex-body">' +
+        kvHtml("บัญชี", acc.masked) +
+        kvHtml("เซิร์ฟเวอร์", acc.server) +
+        kvHtml("สถานะ EA", S.forceEmpty || !acc.eaState ? EMPTY : acc.eaState) +
+        kvHtml("สถานะ VPS", S.forceEmpty || !acc.vpsState ? EMPTY : acc.vpsState + " (" + acc.vpsOwner + ")") +
+        kvHtml("Equity", fmt(acc.equity, " USD")) +
+        kvHtml("Floating P&L", fmt(acc.floating, " USD")) +
+        kvHtml("Drawdown", fmt(acc.dd, "%")) +
+        kvHtml("Open Orders / Lots", S.forceEmpty ? EMPTY : (acc.orders + " / " + acc.lots)) +
+        kvHtml("Net P&L", fmt(acc.netPnl, " USD")) +
+        kvHtml("Estimated Rebate", fmt(acc.estRebate, " USD")) +
+        kvHtml("Confirmed Rebate", fmt(acc.confRebate, " USD")) +
+        '<div class="flex-note">รีเบตประมาณการและยืนยันแล้วแยกกัน ห้ามบวกซ้ำ · ช่วงเวลา: ' + escapeHtml(fmt(acc.period, "")) + '</div>' +
+        '</div>' +
+        '<div class="flex-ftr"><div class="flex-ftr-row">' +
+        '<button type="button" class="flex-btn flex-btn-primary" data-act="toggle">' + nextLabel + '</button>' +
+        '<button type="button" class="flex-btn" data-act="liff">เปิด LIFF</button>' +
+        '</div></div>';
+      el.querySelector('[data-act="toggle"]').addEventListener("click", function () {
+        handleEaPostback(nextAction);
+      });
+      el.querySelector('[data-act="liff"]').addEventListener("click", function () {
+        openLiff("overview");
+      });
+      appendFlex(el, "mxea.v1 ea_status");
+    }
+
+    function issueConfirmation(action) {
+      var acc = curAcc();
+      if (acc.ibStatus !== "verified") {
+        S.stats.block += 1;
+        logEvent("log-sec", "EA", "blocked_ib_" + acc.ibStatus, "account " + acc.masked + " requires verified IB");
+        renderPendingCard(acc, "ต้องยืนยันสิทธิ์ IB ก่อนสั่งคำสั่ง");
+        renderInspector();
+        return;
+      }
+      if (isStale(acc)) {
+        S.stats.block += 1;
+        logEvent("log-sec", "EA", "blocked_offline_stale", "heartbeat > 180s");
+        renderOfflineCard(acc);
+        renderInspector();
+        return;
+      }
+
+      S.seq += 1;
+      var cmdId = "cmd_000" + String(S.seq).padStart(3, "0");
+      var cmd = {
+        id: cmdId,
+        accountRef: acc.ref,
+        masked: acc.masked,
+        server: acc.server,
+        action: action,
+        state: "pending",
+        confirmed: false,
+        expiresAt: Date.now() + 60000,
+        reason: "awaiting_confirm",
+        updatedAt: nowTH()
+      };
+      S.commands[cmdId] = cmd;
+      S.history.unshift(cmd);
+      logEvent("log-ea", "EA", "confirm_issued", cmdId + " " + action + " (60s TTL, opaque nonce)");
+
+      var labelTh = action === "pause_new_entries" ? "พักเปิดไม้ใหม่" : "ให้ EA ทำงานต่อ";
+      var el = document.createElement("div");
+      el.className = "flex-card";
+      el.innerHTML =
+        '<div class="flex-hdr hdr-amber"><span>ยืนยันคำสั่ง EA (60s)</span><span class="pill pill-demo">DEMO</span></div>' +
+        '<div class="flex-body">' +
+        kvHtml("คำสั่ง", labelTh) +
+        kvHtml("บัญชี", acc.masked + " (" + acc.server + ")") +
+        kvHtml("รหัสคำสั่ง", cmdId) +
+        kvHtml("หมดอายุใน", '<span class="ttl-span">60s</span>') +
+        '<div class="flex-note">ยังไม่มีผลกับ EA จนกว่าจะกดยืนยันและได้รับ ACK</div>' +
+        '</div>' +
+        '<div class="flex-ftr">' +
+        '<div class="flex-ftr-row">' +
+        '<button type="button" class="flex-btn flex-btn-primary" data-act="confirm">ยืนยันคำสั่ง</button>' +
+        '<button type="button" class="flex-btn" data-act="cancel">ยกเลิก</button>' +
+        '</div>' +
+        '<button type="button" class="flex-btn" data-act="expire" style="font-size:10px;">จำลองหมดเวลา 60 วิ</button>' +
+        '</div>';
+
+      var ttlEl = el.querySelector(".ttl-span");
+      var timer = setInterval(function () {
+        if (cmd.state !== "pending" || cmd.confirmed) { clearInterval(timer); return; }
+        var left = Math.max(0, Math.ceil((cmd.expiresAt - Date.now()) / 1000));
+        ttlEl.textContent = left + "s";
+        if (left <= 0) {
+          cmd.state = "expired";
+          cmd.reason = "expired_60s";
+          cmd.updatedAt = nowTH();
+          clearInterval(timer);
+          logEvent("log-sec", "EA", "cmd_expired", cmdId);
+          renderResultCard(cmd);
+        }
+      }, 1000);
+
+      el.querySelector('[data-act="confirm"]').addEventListener("click", function () {
+        if (S.confirmedIds[cmdId]) {
+          S.stats.block += 1;
+          logEvent("log-sec", "EA", "double_tap_deduped", cmdId + " already confirmed");
+          renderInspector();
+          return;
+        }
+        if (!S.eaEnabled) {
+          S.stats.block += 1;
+          logEvent("log-kill", "EA", "blocked_kill_switch", cmdId);
+          addSystemMsg("Kill-Switch ปิด EA อยู่ — คำสั่งถูกระงับ");
+          renderInspector();
+          return;
+        }
+        if (cmd.state !== "pending") {
+          S.stats.block += 1;
+          logEvent("log-sec", "EA", "late_confirm_blocked", cmdId + " state=" + cmd.state);
+          renderResultCard(cmd);
+          renderInspector();
+          return;
+        }
+        if (isStale(curAcc())) {
+          cmd.state = "rejected";
+          cmd.reason = "offline_stale";
+          cmd.updatedAt = nowTH();
+          S.stats.block += 1;
+          logEvent("log-sec", "EA", "confirm_rejected_stale", cmdId);
+          renderOfflineCard(curAcc());
+          renderInspector();
+          return;
+        }
+        S.confirmedIds[cmdId] = true;
+        cmd.confirmed = true;
+        cmd.reason = "awaiting_ea_ack";
+        cmd.updatedAt = nowTH();
+        S.stats.ea += 1;
+        logEvent("log-ea", "EA", "confirmed_pending_ack", cmdId + " (no success before ACK!)");
+        renderResultCard(cmd);
+        renderInspector();
+      });
+
+      el.querySelector('[data-act="cancel"]').addEventListener("click", function () {
+        if (cmd.state !== "pending" || cmd.confirmed) return;
+        cmd.state = "cancelled";
+        cmd.reason = "user_cancelled";
+        cmd.updatedAt = nowTH();
+        logEvent("log-ea", "EA", "cmd_cancelled", cmdId);
+        renderResultCard(cmd);
+      });
+
+      el.querySelector('[data-act="expire"]').addEventListener("click", function () {
+        if (cmd.state !== "pending" || cmd.confirmed) return;
+        cmd.expiresAt = Date.now() - 1;
+        cmd.state = "expired";
+        cmd.reason = "expired_60s";
+        cmd.updatedAt = nowTH();
+        logEvent("log-sec", "EA", "cmd_expired", cmdId + " (simulated 60s expiry)");
+        renderResultCard(cmd);
+      });
+
+      appendFlex(el, "mxea.v1 action_confirmation");
+    }
+
+    function renderResultCard(cmd) {
+      var hdrCls = "hdr-slate";
+      var title = "ผลคำสั่ง";
+      var statusLabel = cmd.state;
+      if (cmd.state === "acknowledged") {
+        hdrCls = "hdr-green";
+        title = "ดำเนินการสำเร็จ (ACK แล้ว)";
+        statusLabel = "acknowledged";
+      } else if (cmd.state === "pending" && cmd.confirmed) {
+        hdrCls = "hdr-amber";
+        title = "กำลังรอ EA ACK...";
+        statusLabel = "pending (ยังไม่สำเร็จจนกว่าจะได้รับ ACK)";
+      } else if (cmd.state === "rejected") {
+        hdrCls = "hdr-red";
+        title = "คำสั่งถูกปฏิเสธ";
+      } else if (cmd.state === "expired") {
+        hdrCls = "hdr-slate";
+        title = "คำสั่งหมดอายุ (60s)";
+      } else if (cmd.state === "cancelled") {
+        hdrCls = "hdr-slate";
+        title = "ยกเลิกคำสั่งแล้ว";
+      }
+
+      var el = document.createElement("div");
+      el.className = "flex-card";
+      var ftr = "";
+      if (cmd.state === "pending" && cmd.confirmed) {
+        ftr =
+          '<div class="flex-ftr">' +
+          '<div class="flex-ftr-row">' +
+          '<button type="button" class="flex-btn flex-btn-ok" data-ack="ok">จำลอง EA ACK สำเร็จ</button>' +
+          '<button type="button" class="flex-btn flex-btn-danger" data-ack="rej">จำลอง EA ปฏิเสธ</button>' +
+          '</div>' +
+          '<button type="button" class="flex-btn" data-ack="dup">จำลอง Double-Tap ยืนยันซ้ำ</button>' +
+          '</div>';
+      } else if (cmd.state === "acknowledged") {
+        ftr =
+          '<div class="flex-ftr">' +
+          '<button type="button" class="flex-btn" data-ack="dup-ack">จำลอง ACK ซ้ำ (ตรวจ Idempotency)</button>' +
+          '</div>';
+      }
+
+      el.innerHTML =
+        '<div class="flex-hdr ' + hdrCls + '"><span>' + title + '</span><span class="pill pill-demo">DEMO</span></div>' +
+        '<div class="flex-body">' +
+        kvHtml("คำสั่ง", cmd.id + " · " + cmd.action) +
+        kvHtml("บัญชี", cmd.masked) +
+        kvHtml("สถานะ", statusLabel) +
+        kvHtml("เหตุผล", cmd.reason || EMPTY) +
+        kvHtml("เวลา", nowTH()) +
+        '</div>' + ftr;
+
+      var okBtn = el.querySelector('[data-ack="ok"]');
+      if (okBtn) {
+        okBtn.addEventListener("click", function () {
+          if (cmd.state !== "pending" || !cmd.confirmed) return;
+          cmd.state = "acknowledged";
+          cmd.reason = "ea_ack";
+          cmd.updatedAt = nowTH();
+          for (var i = 0; i < S.accounts.length; i++) {
+            if (S.accounts[i].ref === cmd.accountRef) {
+              S.accounts[i].eaState = cmd.action === "pause_new_entries" ? "paused" : "running";
+            }
+          }
+          logEvent("log-ea", "EA", "ea_ack_ok", cmd.id + " -> acknowledged; state updated");
+          renderRichMenu();
+          renderResultCard(cmd);
+          if (S.liffOpen) renderLiff();
+        });
+      }
+      var rejBtn = el.querySelector('[data-ack="rej"]');
+      if (rejBtn) {
+        rejBtn.addEventListener("click", function () {
+          if (cmd.state !== "pending" || !cmd.confirmed) return;
+          cmd.state = "rejected";
+          cmd.reason = "ea_rejected";
+          cmd.updatedAt = nowTH();
+          logEvent("log-sec", "EA", "ea_ack_rejected", cmd.id + " -> rejected; EA unchanged");
+          renderResultCard(cmd);
+          if (S.liffOpen) renderLiff();
+        });
+      }
+      var dupBtn = el.querySelector('[data-ack="dup"]');
+      if (dupBtn) {
+        dupBtn.addEventListener("click", function () {
+          S.stats.block += 1;
+          logEvent("log-sec", "EA", "double_tap_deduped", cmd.id + " executed_count stays 1");
+          addSystemMsg("Atomic Dedup: " + cmd.id + " ไม่ถูกรันซ้ำ (0 extra mutations)");
+          renderInspector();
+        });
+      }
+      var dupAckBtn = el.querySelector('[data-ack="dup-ack"]');
+      if (dupAckBtn) {
+        dupAckBtn.addEventListener("click", function () {
+          S.stats.block += 1;
+          logEvent("log-sec", "EA", "duplicate_ack_ignored", cmd.id + " terminal state immutable");
+          addSystemMsg("Idempotent ACK: " + cmd.id + " คงสถานะ acknowledged เดิม");
+          renderInspector();
+        });
+      }
+
+      appendFlex(el, "mxea.v1 execution_result");
+    }
+
+    function handleEaPostback(action) {
+      if (!S.eaEnabled) {
+        S.stats.block += 1;
+        logEvent("log-kill", "EA", "halted_kill_switch", action);
+        addSystemMsg("ระบบ EA ปิดปรับปรุงชั่วคราว (Kill-Switch) — แชท Care ยังใช้งานได้ปกติ");
+        renderInspector();
+        return;
+      }
+      var acc = curAcc();
+      if (action === "status") {
+        logEvent("log-ea", "EA", "postback_status", "mxea.v1 account=" + acc.masked);
+        if (acc.ibStatus !== "verified") {
+          renderPendingCard(acc, "IB อยู่ระหว่างตรวจสอบ");
+        } else {
+          renderStatusCard(acc);
+        }
+        return;
+      }
+      if (action === "pause_new_entries" || action === "resume_ea") {
+        issueConfirmation(action);
+      }
+    }
+
+    function handleTypedChat(rawText) {
+      var text = String(rawText || "").trim();
+      if (!text) return;
+      addUserMsg(text);
+      S.stats.care += 1;
+      logEvent("log-care", "CARE", "typed_chat_passthrough", 'text="' + text.slice(0, 32) + '" -> 0 EA commands');
+      if (text === "#ติดต่อแอดมิน") {
+        addCareMsg("ส่งเรื่องถึงทีมแอดมินเรียบร้อยครับ (ไม่เรียกคำสั่ง EA)");
+      } else if (text.indexOf("mxea.v1") !== -1) {
+        addCareMsg("ข้อความพิมพ์ที่มีคำว่า mxea.v1 จะถูกส่งให้ Care เท่านั้น ระบบไม่รับเป็นคำสั่ง EA เด็ดขาด");
+      } else {
+        addCareMsg('รับข้อความ "' + text + '" เข้าคิว Care/Support แล้ว (ไม่เรียกคำสั่ง EA)');
+      }
+      renderInspector();
+    }
+
+    function switchAccount(ref) {
+      if (ref === S.activeAccountRef) return;
+      var oldRef = S.activeAccountRef;
+      S.activeAccountRef = ref;
+      var cancelled = 0;
+      Object.keys(S.commands).forEach(function (id) {
+        var c = S.commands[id];
+        if (c.state === "pending" && c.accountRef === oldRef) {
+          c.state = "cancelled";
+          c.reason = "account_switched";
+          c.updatedAt = nowTH();
+          cancelled += 1;
+        }
+      });
+      S.stats.revokes += 1;
+      logEvent("log-ea", "EA", "account_switched", curAcc().masked + " (" + curAcc().server + "), cancelled=" + cancelled + ", LIFF session revoked");
+      addSystemMsg("สลับไป " + curAcc().name + " · LIFF session เดิมถูก revoke" + (cancelled ? " · ยกเลิก pending " + cancelled + " รายการ" : ""));
+      renderRichMenu();
+      renderHeader();
+      renderLiff();
+      renderInspector();
+    }
+
+    function openLiff(view) {
+      S.liffOpen = true;
+      S.liffView = view || "overview";
+      document.getElementById("liff-overlay").className = "liff-overlay open";
+      logEvent("log-ea", "LIFF", "open_view", S.liffView + " (server ID token + CSRF no-store)");
+      renderLiff();
+    }
+
+    function renderLiff() {
+      var acc = curAcc();
+      document.getElementById("liff-sub").textContent = "บัญชี " + acc.masked + " · " + acc.server + " · no-store + CSRF";
+      var navBtns = document.querySelectorAll("#liff-nav button");
+      navBtns.forEach(function (b) {
+        b.className = b.getAttribute("data-lview") === S.liffView ? "active" : "";
+      });
+      var body = document.getElementById("liff-body");
+      var stale = isStale(acc);
+
+      if (S.liffView === "overview") {
+        body.innerHTML =
+          (stale && !S.forceEmpty ? '<div class="liff-banner-warn">⚠️ Heartbeat &gt; 180s — ปิดปุ่มคำสั่งชั่วคราว</div>' : '') +
+          '<div class="liff-grid-2">' +
+          '<div class="liff-card"><div class="liff-lbl">สถานะ EA</div><div class="liff-val">' + (S.forceEmpty || !acc.eaState ? EMPTY : (stale ? "offline_stale" : acc.eaState)) + '</div></div>' +
+          '<div class="liff-card"><div class="liff-lbl">สถานะ VPS (' + escapeHtml(acc.vpsOwner) + ')</div><div class="liff-val">' + (S.forceEmpty || !acc.vpsState ? EMPTY : acc.vpsState) + '</div></div>' +
+          '</div>' +
+          '<div class="liff-card"><div class="liff-grid-2">' +
+          '<div><div class="liff-lbl">Equity</div><div class="liff-val">' + fmt(acc.equity, " USD") + '</div></div>' +
+          '<div><div class="liff-lbl">Floating P&amp;L</div><div class="liff-val">' + fmt(acc.floating, " USD") + '</div></div>' +
+          '<div><div class="liff-lbl">Drawdown</div><div class="liff-val">' + fmt(acc.dd, "%") + '</div></div>' +
+          '<div><div class="liff-lbl">Open Orders</div><div class="liff-val">' + fmt(acc.orders, "") + '</div></div>' +
+          '<div><div class="liff-lbl">Closed Lots</div><div class="liff-val">' + fmt(acc.lots, " lots") + '</div></div>' +
+          '<div><div class="liff-lbl">Net P&amp;L</div><div class="liff-val">' + fmt(acc.netPnl, " USD") + '</div></div>' +
+          '</div></div>' +
+          '<div class="liff-card">' +
+          '<div style="font-weight:700;margin-bottom:6px;">รีเบต (แยกแสดงชัดเจน ห้ามบวกซ้ำ)</div>' +
+          '<div class="liff-grid-2">' +
+          '<div><div class="liff-lbl">Estimated Rebate</div><div class="liff-val">' + fmt(acc.estRebate, " USD") + '</div></div>' +
+          '<div><div class="liff-lbl">Confirmed Rebate</div><div class="liff-val">' + fmt(acc.confRebate, " USD") + '</div></div>' +
+          '</div>' +
+          '<div class="flex-note" style="margin-top:6px;">ช่วงเวลา/สกุลเงิน/ที่มา: ' + (S.forceEmpty ? EMPTY : (fmt(acc.period, "") + " · " + fmt(acc.currency, "") + " · " + fmt(acc.source, ""))) + '</div>' +
+          '<div class="flex-note">ไม่แสดง VIP 18 หรือราคา VPS ที่ยังไม่ยืนยัน · พักเปิดไม้ใหม่/IB หมดอายุ/LINE ล่ม ยังต้องจัดการความเสี่ยงไม้เดิม</div>' +
+          '</div>';
+      } else if (S.liffView === "history") {
+        if (S.forceEmpty || S.history.length === 0) {
+          body.innerHTML = '<div class="liff-card">' + EMPTY + '</div>';
+        } else {
+          body.innerHTML = S.history.map(function (c) {
+            return '<div class="liff-card"><strong>' + escapeHtml(c.id) + ' · ' + escapeHtml(c.action) + '</strong><br/>' +
+              'บัญชี ' + escapeHtml(c.masked) + ' · สถานะ: <strong>' + escapeHtml(c.state) + '</strong> (' + escapeHtml(c.reason) + ')<br/>' +
+              '<span class="liff-lbl">' + escapeHtml(c.updatedAt) + '</span></div>';
+          }).join("");
+        }
+      } else if (S.liffView === "accounts") {
+        body.innerHTML = S.accounts.map(function (a) {
+          var active = a.ref === S.activeAccountRef;
+          return '<div class="liff-card">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;">' +
+            '<strong>' + escapeHtml(a.name) + ' · ' + escapeHtml(a.masked) + '</strong>' +
+            '<span class="pill pill-demo">' + escapeHtml(a.env) + '</span></div>' +
+            '<div class="liff-lbl">' + escapeHtml(a.server) + ' · IB: ' + escapeHtml(a.ibStatus) + ' · ownership: ' + (a.ownershipVerified ? "verified" : "no") + '</div>' +
+            '<button type="button" class="flex-btn ' + (active ? "" : "flex-btn-primary") + '" data-sw="' + a.ref + '" style="margin-top:6px;width:100%;" ' + (active ? "disabled" : "") + '>' +
+            (active ? "กำลังใช้งานอยู่" : "สลับไปบัญชีนี้ (ยกเลิก pending บัญชีเดิม)") + '</button></div>';
+        }).join("");
+        body.querySelectorAll("[data-sw]").forEach(function (btn) {
+          btn.addEventListener("click", function () { switchAccount(btn.getAttribute("data-sw")); });
+        });
+      } else if (S.liffView === "vps") {
+        body.innerHTML = '<div class="liff-card">' +
+          '<div style="font-weight:700;margin-bottom:6px;">สถานะ VPS (แยกจากสถานะ EA)</div>' +
+          kvHtml("สถานะ VPS", S.forceEmpty || !acc.vpsState ? EMPTY : acc.vpsState) +
+          kvHtml("ประเภท", S.forceEmpty ? EMPTY : acc.vpsOwner) +
+          kvHtml("Heartbeat อายุ", S.forceEmpty || acc.hbAge === null ? EMPTY : (stale ? "185+ วินาที (Stale)" : acc.hbAge + " วินาที")) +
+          kvHtml("Uptime", fmt(acc.uptime, "%")) +
+          kvHtml("Latency", fmt(acc.latency, " ms")) +
+          '<div class="flex-note" style="margin-top:8px;">ความปลอดภัย: ไม่มีรหัสผ่าน VPS หรือ Remote link ถาวร</div></div>';
+      } else if (S.liffView === "unlink") {
+        body.innerHTML = '<div class="liff-card">' +
+          '<div style="font-weight:700;margin-bottom:6px;">ยกเลิกการเชื่อมต่อบัญชี (Per-User)</div>' +
+          '<p style="font-size:11.5px;margin:0 0 8px;">คืนเมนูเดิม (<code>' + S.priorMenuId + '</code>) เฉพาะผู้ใช้คนนี้เท่านั้น ไม่แตะ default ของช่อง</p>' +
+          '<button type="button" id="liff-unlink-btn" class="flex-btn flex-btn-danger" style="width:100%;">จำลอง Unlink &amp; คืนเมนูเดิม</button></div>';
+        document.getElementById("liff-unlink-btn").addEventListener("click", function () {
+          S.linkedMenu = false;
+          S.stats.revokes += 1;
+          S.liffOpen = false;
+          document.getElementById("liff-overlay").className = "liff-overlay";
+          logEvent("log-ea", "EA", "per_user_unlinked", "restored " + S.priorMenuId + " (channel default untouched)");
+          addSystemMsg("Unlink สำเร็จ: คืนเมนูเดิมเฉพาะคุณ (" + S.priorMenuId + ")");
+          renderRichMenu();
+          renderInspector();
+        });
+      } else if (S.liffView === "support") {
+        body.innerHTML = '<div class="liff-card">' +
+          '<div style="font-weight:700;margin-bottom:6px;">ติดต่อแอดมิน / Care</div>' +
+          '<p style="font-size:11.5px;margin:0 0 8px;">พิมพ์ <code>#ติดต่อแอดมิน</code> ในแชท เพื่อส่งตรงทีม Care 100% (ไม่เรียกคำสั่ง EA)</p>' +
+          '<button type="button" id="liff-care-btn" class="flex-btn flex-btn-primary" style="width:100%;">ส่ง #ติดต่อแอดมิน ในแชท</button></div>';
+        document.getElementById("liff-care-btn").addEventListener("click", function () {
+          S.liffOpen = false;
+          document.getElementById("liff-overlay").className = "liff-overlay";
+          handleTypedChat("#ติดต่อแอดมิน");
+        });
+      }
+    }
+
+    function renderRichMenu() {
+      var acc = curAcc();
+      var rmBody = document.getElementById("rm-body");
+      var tabS = document.getElementById("tab-services");
+      var tabE = document.getElementById("tab-ea");
+      var rmId = document.getElementById("rm-menu-id");
+
+      if (!S.linkedMenu || !S.eaEnabled) {
+        rmId.textContent = "restored: " + S.priorMenuId;
+        document.getElementById("rm-tab-bar").style.display = "none";
+        rmBody.innerHTML =
+          '<div class="rm-grid-2">' +
+          '<button type="button" class="rm-cell care-cell" data-care="รีเบตของฉัน"><span class="ico">💎</span>รีเบตของฉัน</button>' +
+          '<button type="button" class="rm-cell care-cell" data-care="#ติดต่อแอดมิน"><span class="ico">💬</span>ติดต่อแอดมิน</button>' +
+          '</div>';
+        rmBody.querySelectorAll("[data-care]").forEach(function (b) {
+          b.addEventListener("click", function () { handleTypedChat(b.getAttribute("data-care")); });
+        });
+        return;
+      }
+
+      document.getElementById("rm-tab-bar").style.display = "grid";
+      if (S.activeTab === "services") {
+        rmId.textContent = "per_user: richmenu-mxea-tab1-services";
+        tabS.className = "rm-tab active-services";
+        tabE.className = "rm-tab";
+        rmBody.innerHTML =
+          '<div class="rm-grid-2">' +
+          '<button type="button" class="rm-cell care-cell" data-care="รีเบตของฉัน"><span class="ico">💎</span>รีเบตของฉัน</button>' +
+          '<button type="button" class="rm-cell care-cell" data-care="คู่มือใช้งาน"><span class="ico">📘</span>คู่มือใช้งาน</button>' +
+          '<button type="button" class="rm-cell care-cell" data-care="ข่าวสารล่าสุด"><span class="ico">📢</span>โปรโมชั่น/ข่าวสาร</button>' +
+          '<button type="button" class="rm-cell care-cell" data-care="#ติดต่อแอดมิน"><span class="ico">💬</span>ติดต่อแอดมิน</button>' +
+          '</div>';
+        rmBody.querySelectorAll("[data-care]").forEach(function (b) {
+          b.addEventListener("click", function () { handleTypedChat(b.getAttribute("data-care")); });
+        });
+      } else {
+        rmId.textContent = "per_user: richmenu-mxea-tab2-ea";
+        tabS.className = "rm-tab";
+        tabE.className = "rm-tab active-ea";
+        var toggleLbl = acc.eaState === "paused" ? "ทำงานต่อ" : "พักเปิดไม้ใหม่";
+        var toggleAct = acc.eaState === "paused" ? "resume_ea" : "pause_new_entries";
+        rmBody.innerHTML =
+          '<div class="rm-grid-3">' +
+          '<button type="button" class="rm-cell" data-rm="overview"><span class="ico">📊</span>ภาพรวม</button>' +
+          '<button type="button" class="rm-cell" data-rm="accounts"><span class="ico">👤</span>บัญชีของฉัน</button>' +
+          '<button type="button" class="rm-cell" data-rm="status"><span class="ico">⚡</span>สถานะ EA</button>' +
+          '<button type="button" class="rm-cell" data-rm="' + toggleAct + '"><span class="ico">' + (acc.eaState === "paused" ? "▶️" : "⏸️") + '</span>' + toggleLbl + '</button>' +
+          '<button type="button" class="rm-cell" data-rm="risk"><span class="ico">🛡️</span>ความเสี่ยง</button>' +
+          '<button type="button" class="rm-cell care-cell" data-rm="admin"><span class="ico">💬</span>ติดต่อแอดมิน</button>' +
+          '</div>';
+        rmBody.querySelectorAll("[data-rm]").forEach(function (b) {
+          b.addEventListener("click", function () {
+            var act = b.getAttribute("data-rm");
+            if (act === "overview") openLiff("overview");
+            else if (act === "accounts") openLiff("accounts");
+            else if (act === "risk") openLiff("overview");
+            else if (act === "status") handleEaPostback("status");
+            else if (act === "pause_new_entries" || act === "resume_ea") handleEaPostback(act);
+            else if (act === "admin") handleTypedChat("#ติดต่อแอดมิน");
+          });
+        });
+      }
+    }
+
+    function renderHeader() {
+      var acc = curAcc();
+      document.getElementById("phone-sub").textContent = "บัญชี " + acc.masked + " · " + acc.server + " · " + nowTH();
+      var ksPill = document.getElementById("hdr-ks");
+      ksPill.textContent = S.eaEnabled ? "EA Flag: ON" : "EA Flag: OFF (Kill-Switch)";
+      ksPill.className = "pill " + (S.eaEnabled ? "pill-ok" : "pill-danger");
+      var hbPill = document.getElementById("hdr-hb");
+      hbPill.textContent = isStale(acc) ? "Heartbeat: >180s (Stale)" : "Heartbeat: " + (acc.hbAge || 0) + "s";
+      hbPill.className = "pill " + (isStale(acc) ? "pill-warn" : "pill-ok");
+
+      document.getElementById("btn-offline").className = "ctrl-btn" + (S.forceOffline ? " active-warn" : "");
+      document.getElementById("btn-empty").className = "ctrl-btn" + (S.forceEmpty ? " active-blue" : "");
+      document.getElementById("btn-kill").className = "ctrl-btn" + (!S.eaEnabled ? " active-danger" : "");
+      document.getElementById("btn-kill").textContent = S.eaEnabled ? "Kill-Switch: ปิด EA" : "Kill-Switch: เปิด EA กลับ";
+    }
+
+    function renderInspector() {
+      document.getElementById("st-ea").textContent = String(S.stats.ea);
+      document.getElementById("st-care").textContent = String(S.stats.care);
+      document.getElementById("st-block").textContent = String(S.stats.block);
+      document.getElementById("st-push").textContent = String(S.stats.push);
+      document.getElementById("st-def").textContent = String(S.stats.defMut);
+      document.getElementById("st-rev").textContent = String(S.stats.revokes);
+
+      var logEl = document.getElementById("audit-log");
+      logEl.innerHTML = S.logs.map(function (l) {
+        return '<div class="log-row ' + l.cls + '">[' + l.route + '] ' + escapeHtml(l.action) +
+          ' · ' + l.user + ' · ' + l.acct + ' — ' + escapeHtml(l.detail) + '</div>';
+      }).join("");
+    }
+
+    function resetAll() {
+      S = initialState();
+      document.getElementById("chat-stream").innerHTML = "";
+      document.getElementById("liff-overlay").className = "liff-overlay";
+      addSystemMsg("Offline DEMO Simulator — ข้อมูลจำลองทั้งหมด · Zero prod/live touch");
+      renderPairingCard();
+      renderHeader();
+      renderRichMenu();
+      logEvent("log-ea", "INIT", "simulator_ready", "HMAC-first mxea.v1 router armed (fake data)");
+    }
+
+    document.getElementById("tab-services").addEventListener("click", function () {
+      S.activeTab = "services";
+      logEvent("log-ea", "EA", "switch_tab", "per-user tab -> services");
+      renderRichMenu();
+    });
+    document.getElementById("tab-ea").addEventListener("click", function () {
+      S.activeTab = "ea";
+      logEvent("log-ea", "EA", "switch_tab", "per-user tab -> ea");
+      renderRichMenu();
+    });
+    document.getElementById("chat-form").addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      var inp = document.getElementById("chat-input");
+      handleTypedChat(inp.value);
+      inp.value = "";
+    });
+    document.querySelectorAll(".chip").forEach(function (c) {
+      c.addEventListener("click", function () { handleTypedChat(c.getAttribute("data-chat")); });
+    });
+    document.getElementById("liff-close").addEventListener("click", function () {
+      S.liffOpen = false;
+      document.getElementById("liff-overlay").className = "liff-overlay";
+    });
+    document.querySelectorAll("#liff-nav button").forEach(function (b) {
+      b.addEventListener("click", function () {
+        S.liffView = b.getAttribute("data-lview");
+        renderLiff();
+      });
+    });
+    document.getElementById("btn-offline").addEventListener("click", function () {
+      S.forceOffline = !S.forceOffline;
+      logEvent("log-sec", "SIM", "heartbeat_toggle", S.forceOffline ? ">180s stale (commands disabled)" : "fresh heartbeat restored (no replay)");
+      renderHeader();
+      if (S.liffOpen) renderLiff();
+    });
+    document.getElementById("btn-empty").addEventListener("click", function () {
+      S.forceEmpty = !S.forceEmpty;
+      logEvent("log-ea", "SIM", "empty_data_toggle", S.forceEmpty ? "empty -> ยังไม่มีข้อมูล" : "populated fake data");
+      if (S.liffOpen) renderLiff();
+    });
+    document.getElementById("btn-kill").addEventListener("click", function () {
+      S.eaEnabled = !S.eaEnabled;
+      if (!S.eaEnabled) {
+        var cancelled = 0;
+        Object.keys(S.commands).forEach(function (id) {
+          var c = S.commands[id];
+          if (c.state === "pending") {
+            c.state = "cancelled";
+            c.reason = "kill_switch";
+            c.updatedAt = nowTH();
+            cancelled += 1;
+          }
+        });
+        logEvent("log-kill", "KILL", "ea_disabled", "halted EA, cancelled=" + cancelled + ", restored " + S.priorMenuId);
+        addSystemMsg("Kill-Switch OFF: ยกเลิก pending " + cancelled + " รายการ · คืนเมนูเดิมรายคน · Care ทำงานปกติ");
+      } else {
+        S.linkedMenu = true;
+        logEvent("log-ea", "KILL", "ea_enabled", "re-enabled (cancelled commands NOT replayed)");
+        addSystemMsg("เปิด EA กลับแล้ว (คำสั่งที่ถูกยกเลิกจะไม่ถูกรันซ้ำ)");
+      }
+      renderHeader();
+      renderRichMenu();
+      renderInspector();
+      if (S.liffOpen) renderLiff();
+    });
+    document.getElementById("btn-reset").addEventListener("click", resetAll);
+
+    setInterval(function () {
+      var acc = curAcc();
+      document.getElementById("phone-sub").textContent = "บัญชี " + acc.masked + " · " + acc.server + " · " + nowTH();
+    }, 1000);
+
+    resetAll();
+  })();
+  </script>
+</body>
+</html>

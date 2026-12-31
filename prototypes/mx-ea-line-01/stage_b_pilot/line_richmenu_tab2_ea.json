@@ -1,0 +1,74 @@
+{
+  "size": { "width": 2500, "height": 1686 },
+  "selected": true,
+  "name": "mxea-pilot-tab2-ea",
+  "chatBarText": "EA (DEMO)",
+  "areas": [
+    {
+      "bounds": { "x": 0, "y": 0, "width": 1250, "height": 240 },
+      "action": {
+        "type": "richmenuswitch",
+        "label": "บริการ",
+        "richMenuAliasId": "richmenu-alias-mxea-services",
+        "data": "ns=mxea.v1&action=switch_tab&tab=services"
+      }
+    },
+    {
+      "bounds": { "x": 1250, "y": 0, "width": 1250, "height": 240 },
+      "action": {
+        "type": "richmenuswitch",
+        "label": "EA",
+        "richMenuAliasId": "richmenu-alias-mxea-ea",
+        "data": "ns=mxea.v1&action=switch_tab&tab=ea"
+      }
+    },
+    {
+      "bounds": { "x": 0, "y": 240, "width": 833, "height": 723 },
+      "action": {
+        "type": "uri",
+        "label": "ภาพรวม",
+        "uri": "https://staging-demo.example.invalid/mx-ea-line-01/demo#overview"
+      }
+    },
+    {
+      "bounds": { "x": 833, "y": 240, "width": 834, "height": 723 },
+      "action": {
+        "type": "uri",
+        "label": "บัญชีของฉัน",
+        "uri": "https://staging-demo.example.invalid/mx-ea-line-01/demo#accounts"
+      }
+    },
+    {
+      "bounds": { "x": 1667, "y": 240, "width": 833, "height": 723 },
+      "action": {
+        "type": "postback",
+        "label": "สถานะ EA",
+        "data": "ns=mxea.v1&action=status"
+      }
+    },
+    {
+      "bounds": { "x": 0, "y": 963, "width": 833, "height": 723 },
+      "action": {
+        "type": "postback",
+        "label": "พักเปิดไม้ใหม่/ต่อ",
+        "data": "ns=mxea.v1&action=pause_new_entries"
+      }
+    },
+    {
+      "bounds": { "x": 833, "y": 963, "width": 834, "height": 723 },
+      "action": {
+        "type": "postback",
+        "label": "ความเสี่ยง",
+        "data": "ns=mxea.v1&action=risk_summary"
+      }
+    },
+    {
+      "bounds": { "x": 1667, "y": 963, "width": 833, "height": 723 },
+      "action": {
+        "type": "message",
+        "label": "ติดต่อแอดมิน",
+        "text": "#ติดต่อแอดมิน"
+      }
+    }
+  ]
+}

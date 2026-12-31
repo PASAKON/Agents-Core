@@ -1,0 +1,156 @@
+[
+  {
+    "type": "flex",
+    "altText": "[DEMO] เริ่มจับคู่บัญชี ****1234 รหัส MX-DEMO-0001 (หมดอายุ 30 ธ.ค. 2569 16:45:00 น. (TH)) ห้ามส่งรหัสผ่าน MT5 ในแชท",
+    "contents": {
+      "type": "bubble",
+      "styles": {
+        "header": { "backgroundColor": "#0C1C2B" },
+        "body": { "backgroundColor": "#112438" },
+        "footer": { "backgroundColor": "#0A1622", "separator": true, "separatorColor": "#CDAC65" }
+      },
+      "header": {
+        "type": "box",
+        "layout": "horizontal",
+        "contents": [
+          { "type": "text", "text": "เริ่มจับคู่บัญชี EA", "weight": "bold", "size": "md", "color": "#E6D0A3", "flex": 1 },
+          {
+            "type": "box",
+            "layout": "vertical",
+            "backgroundColor": "#CDAC65",
+            "cornerRadius": "4px",
+            "paddingStart": "8px",
+            "paddingEnd": "8px",
+            "paddingTop": "2px",
+            "paddingBottom": "2px",
+            "flex": 0,
+            "contents": [{ "type": "text", "text": "DEMO", "color": "#0C1C2B", "size": "xxs", "weight": "bold", "align": "center" }]
+          }
+        ]
+      },
+      "body": {
+        "type": "box",
+        "layout": "vertical",
+        "spacing": "sm",
+        "contents": [
+          { "type": "text", "text": "บัญชี: ****1234 | XMGlobal-MT5-Demo1", "size": "xs", "color": "#FFFFFF", "wrap": true },
+          { "type": "text", "text": "รหัสจับคู่ (ใช้ครั้งเดียว 5 นาที): MX-DEMO-0001", "size": "xs", "color": "#E6D0A3", "weight": "bold", "wrap": true },
+          { "type": "text", "text": "สำคัญ: ห้ามส่งรหัสผ่าน MT5 ในแชทเด็ดขาด", "size": "xs", "color": "#EF4444", "weight": "bold", "wrap": true }
+        ]
+      },
+      "footer": {
+        "type": "box",
+        "layout": "vertical",
+        "contents": [
+          {
+            "type": "button",
+            "style": "primary",
+            "color": "#CDAC65",
+            "action": { "type": "postback", "label": "ตรวจสอบการจับคู่", "data": "ns=mxea.v1&action=check_verification&code=MX-DEMO-0001" }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "type": "flex",
+    "altText": "[DEMO] บัญชี ****1234: กำลังรอตรวจสอบสิทธิ์ IB (30 ธ.ค. 2569 16:40:00 น. (TH))",
+    "contents": {
+      "type": "bubble",
+      "styles": {
+        "header": { "backgroundColor": "#0C1C2B" },
+        "body": { "backgroundColor": "#112438" },
+        "footer": { "backgroundColor": "#0A1622", "separator": true, "separatorColor": "#CDAC65" }
+      },
+      "header": {
+        "type": "box",
+        "layout": "horizontal",
+        "contents": [
+          { "type": "text", "text": "รอตรวจสอบสิทธิ์บัญชี", "weight": "bold", "size": "md", "color": "#F59E0B", "flex": 1 },
+          {
+            "type": "box",
+            "layout": "vertical",
+            "backgroundColor": "#CDAC65",
+            "cornerRadius": "4px",
+            "paddingStart": "8px",
+            "paddingEnd": "8px",
+            "paddingTop": "2px",
+            "paddingBottom": "2px",
+            "flex": 0,
+            "contents": [{ "type": "text", "text": "DEMO", "color": "#0C1C2B", "size": "xxs", "weight": "bold", "align": "center" }]
+          }
+        ]
+      },
+      "body": {
+        "type": "box",
+        "layout": "vertical",
+        "spacing": "sm",
+        "contents": [
+          { "type": "text", "text": "บัญชี: ****1234 | สถานะ IB: กำลังรอตรวจสอบสิทธิ์", "size": "xs", "color": "#FFFFFF", "wrap": true },
+          { "type": "text", "text": "หมายเหตุ: ยังไม่มีข้อมูล", "size": "xs", "color": "#CBD5E1", "wrap": true }
+        ]
+      },
+      "footer": {
+        "type": "box",
+        "layout": "vertical",
+        "contents": [
+          {
+            "type": "button",
+            "style": "secondary",
+            "color": "#112438",
+            "action": { "type": "postback", "label": "เช็กสถานะอีกครั้ง", "data": "ns=mxea.v1&action=check_verification&account_ref=acc_fixture_01" }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "type": "flex",
+    "altText": "[DEMO] สถานะ EA บัญชี ****1234: EA=running VPS=online (30 ธ.ค. 2569 16:40:00 น. (TH))",
+    "contents": {
+      "type": "bubble",
+      "styles": {
+        "header": { "backgroundColor": "#0C1C2B" },
+        "body": { "backgroundColor": "#112438" },
+        "footer": { "backgroundColor": "#0A1622", "separator": true, "separatorColor": "#CDAC65" }
+      },
+      "header": {
+        "type": "box",
+        "layout": "horizontal",
+        "contents": [
+          { "type": "text", "text": "สถานะ EA ของฉัน", "weight": "bold", "size": "md", "color": "#E6D0A3", "flex": 1 },
+          {
+            "type": "box",
+            "layout": "vertical",
+            "backgroundColor": "#CDAC65",
+            "cornerRadius": "4px",
+            "paddingStart": "8px",
+            "paddingEnd": "8px",
+            "paddingTop": "2px",
+            "paddingBottom": "2px",
+            "flex": 0,
+            "contents": [{ "type": "text", "text": "DEMO", "color": "#0C1C2B", "size": "xxs", "weight": "bold", "align": "center" }]
+          }
+        ]
+      },
+      "body": {
+        "type": "box",
+        "layout": "vertical",
+        "spacing": "xs",
+        "contents": [
+          { "type": "text", "text": "บัญชี: ****1234 | EA: running | VPS: online", "size": "xs", "color": "#22C55E", "wrap": true },
+          { "type": "text", "text": "รีเบตประมาณการ: 12.40 USD | ยืนยันแล้ว: 8.20 USD (ห้ามบวกซ้ำ)", "size": "xs", "color": "#FFFFFF", "wrap": true }
+        ]
+      },
+      "footer": {
+        "type": "box",
+        "layout": "horizontal",
+        "spacing": "sm",
+        "contents": [
+          { "type": "button", "style": "primary", "color": "#CDAC65", "action": { "type": "postback", "label": "พักเปิดไม้ใหม่", "data": "ns=mxea.v1&action=pause_new_entries&account_ref=acc_fixture_01" } },
+          { "type": "button", "style": "secondary", "color": "#112438", "action": { "type": "postback", "label": "รีเฟรช", "data": "ns=mxea.v1&action=status&account_ref=acc_fixture_01" } }
+        ]
+      }
+    }
+  }
+]
