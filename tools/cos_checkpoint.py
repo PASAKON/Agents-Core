@@ -53,6 +53,9 @@ MAX_NOTE_CHARS = 1000
 STALE_EXPIRE_S = 72 * 3600
 WAKE_LABEL = "COS-CHECKPOINT"
 ALLOWED_WRITE_ROLES = frozenset({"coo", "cto"})
+VALID_ORIGINS = ("cxo", "ceo")
+_ORDER_REF_RE = re.compile(r"^(?:(?:Q|RUN|O|CO)-\S+|tg-\d+|ceo-\S+)$")
+_APPROVED_CARD_RE = re.compile(r"^(?:RUN|Q)-\d{8}-\d{4}-[0-9a-f]{4}$")
 _LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 _CP_ID_RE = re.compile(r"^CP-\d{8}-\d{4}-[0-9a-f]{4}$")
@@ -353,18 +356,52 @@ def _write_store_unlocked(store_path: Path, items: list[dict[str, Any]]) -> None
             os.close(dfd)
 
 
+def require_ceo_unlock(
+    action: str,
+    approved_card: str | None,
+    environ: dict[str, str] | None = None,
+) -> str:
+    """Enforce hard lock on origin=='ceo' items: require valid RUN/Q card AND ORG_CEO_ROUTINE_UNLOCK=1."""
+    env = os.environ if environ is None else environ
+    card = str(approved_card or "").strip()
+    if not _APPROVED_CARD_RE.fullmatch(card) or str(env.get("ORG_CEO_ROUTINE_UNLOCK") or "").strip() != "1":
+        raise CheckpointForbidden(
+            f"CEO-locked checkpoint cannot be {action} without --approved-card <RUN/Q-YYYYMMDD-HHMM-xxxx> "
+            "AND ORG_CEO_ROUTINE_UNLOCK=1 on a CEO /run card"
+        )
+    return card
+
+
+def _validate_origin_and_ref(origin: str, order_ref: str | None) -> tuple[str, str | None]:
+    clean_origin = str(origin or "cxo").strip().lower()
+    if clean_origin not in VALID_ORIGINS:
+        raise CheckpointError(f"invalid --origin {origin!r} (expected one of {VALID_ORIGINS})")
+    clean_ref = str(order_ref or "").strip() or None
+    if clean_origin == "ceo":
+        if not clean_ref or not _ORDER_REF_RE.fullmatch(clean_ref):
+            raise CheckpointError(
+                "--order-ref is required for --origin ceo (Q-/RUN-/O-/CO-/tg-<digits>/ceo-...)"
+            )
+    elif clean_ref is not None and _CHANNEL_LOWER in clean_ref.lower():
+        raise CheckpointForbidden("order_ref must not contain '<channel'")
+    return clean_origin, clean_ref
+
+
 def add_checkpoint(
     *,
     at: str,
     label: str,
     note: str,
     repeat_daily_th: str | None = None,
+    origin: str = "cxo",
+    order_ref: str | None = None,
     store_path: Path = DEFAULT_STORE_PATH,
     now: datetime | None = None,
     environ: dict[str, str] | None = None,
     gate_fn: Callable[[str, dict[str, Any], str], tuple[bool, str, bool]] | None = None,
 ) -> dict[str, Any]:
     role, sid = check_write_allowed("add", environ=environ, gate_fn=gate_fn)
+    clean_origin, clean_ref = _validate_origin_and_ref(origin, order_ref)
     clean_label = _validate_label(label)
     clean_note = _validate_note(note)
     ref_now = (now or _utc_now()).astimezone(timezone.utc)
@@ -382,6 +419,8 @@ def add_checkpoint(
         "repeat_daily_th": repeat_val,
         "label": clean_label,
         "note": clean_note,
+        "origin": clean_origin,
+        "order_ref": clean_ref,
         "created_by_role": role,
         "created_by_session": sid,
         "created_at": _iso_utc(ref_now),
@@ -407,9 +446,60 @@ def list_checkpoints(
     return [it for it in items if str(it.get("status") or "") == status]
 
 
+def update_checkpoint(
+    cp_id: str,
+    *,
+    at: str | None = None,
+    repeat_daily_th: str | None = None,
+    note: str | None = None,
+    approved_card: str | None = None,
+    store_path: Path = DEFAULT_STORE_PATH,
+    now: datetime | None = None,
+    environ: dict[str, str] | None = None,
+    gate_fn: Callable[[str, dict[str, Any], str], tuple[bool, str, bool]] | None = None,
+) -> dict[str, Any]:
+    check_write_allowed("update", environ=environ, gate_fn=gate_fn)
+    target = str(cp_id or "").strip()
+    if not _CP_ID_RE.fullmatch(target):
+        raise CheckpointError(f"invalid checkpoint id {cp_id!r}")
+    if at is None and repeat_daily_th is None and note is None:
+        raise CheckpointError("update requires at least one of --at, --repeat-daily-th, or --note")
+    ref_now = (now or _utc_now()).astimezone(timezone.utc)
+    with _store_lock(store_path):
+        items = _read_store_unlocked(store_path)
+        found: dict[str, Any] | None = None
+        for it in items:
+            if str(it.get("id") or "") == target:
+                found = it
+                break
+        if found is None:
+            raise CheckpointError(f"checkpoint not found: {target}")
+        if found.get("status") in ("fired", "cancelled"):
+            raise CheckpointError(f"checkpoint cannot be updated (status={found.get('status')}): {target}")
+        if str(found.get("origin") or "cxo") == "ceo":
+            card = require_ceo_unlock("updated", approved_card, environ=environ)
+            found["last_approved_card"] = card
+        if at is not None:
+            found["due_at"] = _iso_utc(_parse_due_at(at, now=ref_now))
+        if repeat_daily_th is not None:
+            rep = str(repeat_daily_th).strip()
+            if not rep:
+                found["repeat_daily_th"] = None
+            else:
+                if not _HHMM_RE.fullmatch(rep):
+                    raise CheckpointError(f"invalid --repeat-daily-th {rep!r} (expected HH:MM)")
+                found["repeat_daily_th"] = rep
+        if note is not None:
+            found["note"] = _validate_note(note)
+        found["updated_at"] = _iso_utc(ref_now)
+        _write_store_unlocked(store_path, items)
+        return dict(found)
+
+
 def cancel_checkpoint(
     cp_id: str,
     *,
+    approved_card: str | None = None,
     store_path: Path = DEFAULT_STORE_PATH,
     now: datetime | None = None,
     environ: dict[str, str] | None = None,
@@ -431,6 +521,9 @@ def cancel_checkpoint(
             raise CheckpointError(f"checkpoint not found: {target}")
         if found.get("status") == "fired":
             raise CheckpointError(f"checkpoint already fired: {target}")
+        if str(found.get("origin") or "cxo") == "ceo":
+            card = require_ceo_unlock("cancelled", approved_card, environ=environ)
+            found["approved_card"] = card
         found["status"] = "cancelled"
         found["cancelled_at"] = _iso_utc(ref_now)
         _write_store_unlocked(store_path, items)
@@ -573,6 +666,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--repeat-daily-th", default=None, help="optional daily Asia/Bangkok HH:MM recurrence")
     p_add.add_argument("--label", required=True, help="short slug [A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
     p_add.add_argument("--note", required=True, help="checkpoint note (<=1000 chars; '<channel' refused)")
+    p_add.add_argument("--origin", choices=VALID_ORIGINS, default="cxo", help="cxo (autonomous) or ceo (hard-locked)")
+    p_add.add_argument("--order-ref", default=None, help="required when --origin ceo (Q-/RUN-/O-/CO-/tg-<digits>/ceo-...)")
     p_add.add_argument("--store", type=Path, default=DEFAULT_STORE_PATH, help="override checkpoint JSON store path")
     p_add.add_argument("--json", action="store_true", help="emit JSON output")
 
@@ -581,8 +676,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--store", type=Path, default=DEFAULT_STORE_PATH, help="override checkpoint JSON store path")
     p_list.add_argument("--json", action="store_true", help="emit JSON output")
 
+    p_upd = sub.add_parser("update", help="update a pending COS checkpoint (origin=ceo requires CEO /run unlock)")
+    p_upd.add_argument("id", help="checkpoint id (CP-YYYYMMDD-HHMM-xxxx)")
+    p_upd.add_argument("--at", default=None, help="new ISO8601 timestamp or HH:MM[-TH]")
+    p_upd.add_argument("--repeat-daily-th", default=None, help="new daily Asia/Bangkok HH:MM (empty clears)")
+    p_upd.add_argument("--note", default=None, help="updated checkpoint note")
+    p_upd.add_argument("--approved-card", default=None, help="RUN/Q card id (required with ORG_CEO_ROUTINE_UNLOCK=1 for origin=ceo)")
+    p_upd.add_argument("--store", type=Path, default=DEFAULT_STORE_PATH, help="override checkpoint JSON store path")
+    p_upd.add_argument("--json", action="store_true", help="emit JSON output")
+
     p_cancel = sub.add_parser("cancel", help="cancel a pending COS checkpoint (coo/cto only, blocked in family turns)")
     p_cancel.add_argument("id", help="checkpoint id (CP-YYYYMMDD-HHMM-xxxx)")
+    p_cancel.add_argument("--approved-card", default=None, help="RUN/Q card id (required with ORG_CEO_ROUTINE_UNLOCK=1 for origin=ceo)")
     p_cancel.add_argument("--store", type=Path, default=DEFAULT_STORE_PATH, help="override checkpoint JSON store path")
     p_cancel.add_argument("--json", action="store_true", help="emit JSON output")
 
@@ -603,6 +708,8 @@ def main(argv: list[str] | None = None) -> int:
                 label=args.label,
                 note=args.note,
                 repeat_daily_th=args.repeat_daily_th,
+                origin=args.origin,
+                order_ref=args.order_ref,
                 store_path=args.store,
             )
             print(json.dumps(item, ensure_ascii=False, indent=2) if args.json else f"{item['id']} due={item['due_at']} label={item['label']}")
@@ -616,8 +723,19 @@ def main(argv: list[str] | None = None) -> int:
                     rep = f" daily={it['repeat_daily_th']}" if it.get("repeat_daily_th") else ""
                     print(f"{it['id']} [{it['status']}] due={it['due_at']}{rep} label={it['label']} :: {it['note']}")
             return 0
+        if args.command == "update":
+            item = update_checkpoint(
+                args.id,
+                at=args.at,
+                repeat_daily_th=args.repeat_daily_th,
+                note=args.note,
+                approved_card=args.approved_card,
+                store_path=args.store,
+            )
+            print(json.dumps(item, ensure_ascii=False, indent=2) if args.json else f"updated {item['id']}")
+            return 0
         if args.command == "cancel":
-            item = cancel_checkpoint(args.id, store_path=args.store)
+            item = cancel_checkpoint(args.id, approved_card=args.approved_card, store_path=args.store)
             print(json.dumps(item, ensure_ascii=False, indent=2) if args.json else f"cancelled {item['id']}")
             return 0
         if args.command == "tick":

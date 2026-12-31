@@ -1005,7 +1005,9 @@ _LINE_GROUP_POST_ROLES = frozenset(r for r in CLEVELS if r not in ("cgo", "cfo")
 _LINE_GROUP_POST_SUBCMDS = frozenset({"preflight", "card", "raise", "card-unsend", "raise-unsend", "posts", "queue"})
 _CGO_PIPE_ROLES = frozenset({"cgo", "cto"})
 _COS_CHECKPOINT_ROLES = frozenset({"coo", "cto"})
-_COS_CHECKPOINT_SUBCMDS = frozenset({"add", "list", "cancel"})
+_COS_CHECKPOINT_SUBCMDS = frozenset({"add", "list", "cancel", "update"})
+_ROUTINE_REGISTRY_ROLES = frozenset(CLEVELS)
+_ROUTINE_REGISTRY_SUBCMDS = frozenset({"list", "upsert", "delete"})
 _EA_LINE_PROXY_PH_SESSION = "d2edb2cf"
 _EA_LINE_PROXY_SUBCMDS = frozenset({"status", "bot-info", "validate-flex", "richmenu-tester", "mock-reset", "logs"})
 _EA_LINE_PROXY_DENIED_FLAGS = frozenset({
@@ -1102,6 +1104,20 @@ def org_python(words: list[str], cwd: str, role: str, *, session_id: str = "", h
             opt, _eq, _value = w.partition("=")
             if opt == "--store" or (opt.startswith("--") and len(opt) > 3 and "--store".startswith(opt)):
                 raise No("cos_checkpoint --store override is not allowed in rooms")
+            if opt == "--approved-card" or (opt.startswith("--") and len(opt) > 3 and "--approved-card".startswith(opt)):
+                raise No("cos_checkpoint --approved-card unlock is allowed only on a CEO /run card")
+        words_readable(rest, cwd, files_only=True, role=role)
+        return
+    if name == "routine_registry":
+        if role not in _ROUTINE_REGISTRY_ROLES:
+            raise No("routine_registry runs only as a C-level session")
+        if not rest or rest[0] not in (_ROUTINE_REGISTRY_SUBCMDS | {"--help", "-h"}):
+            raise No(f"routine_registry {rest[0] if rest else ''} is not on the list for rooms")
+        for w in rest[1:]:
+            opt, _eq, _value = w.partition("=")
+            for banned in ("--store", "--seed", "--approved-card"):
+                if opt == banned or (opt.startswith("--") and len(opt) > 3 and banned.startswith(opt)):
+                    raise No(f"routine_registry {banned} is not allowed in rooms")
         words_readable(rest, cwd, files_only=True, role=role)
         return
     if name == "g2_queue":
