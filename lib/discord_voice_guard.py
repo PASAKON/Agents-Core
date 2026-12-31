@@ -91,6 +91,11 @@ MAX_DISK_PCT = 89.5
 # --- Breaker 6 constants ---
 _ALLOWED_DISCORD_WS_SUFFIXES = (".discord.media", ".discord.gg", "gateway.discord.gg")
 
+# --- Breaker 7 constants (Shared Community Guild Private-Room Isolation) ---
+DISCORD_PERM_VIEW_CHANNEL = 0x400
+DISCORD_PERM_CONNECT = 0x100000
+DISCORD_EXEC_DENY_MASK = DISCORD_PERM_VIEW_CHANNEL | DISCORD_PERM_CONNECT  # 0x100400
+
 
 class VoiceCircuitBreakerError(RuntimeError):
     """Raised when any of the 6 CFO circuit breakers blocks an operation."""
@@ -506,3 +511,28 @@ def validate_transport_url(url: str) -> None:
     except ValueError:
         pass
     raise VoiceCircuitBreakerError(f"transport_not_allowlisted: {host}")
+
+
+# --- Breaker 7: Shared Community Guild Private-Room ID validation ---
+
+def validate_guild_and_channel_ids(environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Validate required DISCORD_GUILD_ID, DISCORD_VOICE_CHANNEL_ID, and optional exec text channel."""
+    env = os.environ if environ is None else environ
+    guild_id = str(env.get("DISCORD_GUILD_ID") or "").strip()
+    if not _SNOWFLAKE_RE.fullmatch(guild_id):
+        raise VoiceCircuitBreakerError("invalid_guild_id: DISCORD_GUILD_ID must be a numeric snowflake")
+    voice_id = str(env.get("DISCORD_VOICE_CHANNEL_ID") or "").strip()
+    if not _SNOWFLAKE_RE.fullmatch(voice_id):
+        raise VoiceCircuitBreakerError(
+            "invalid_voice_channel_id: DISCORD_VOICE_CHANNEL_ID must be a numeric snowflake"
+        )
+    raw_exec_text = str(env.get("DISCORD_EXEC_TEXT_CHANNEL_ID") or "").strip()
+    if raw_exec_text and not _SNOWFLAKE_RE.fullmatch(raw_exec_text):
+        raise VoiceCircuitBreakerError(
+            "invalid_exec_text_channel_id: DISCORD_EXEC_TEXT_CHANNEL_ID must be a numeric snowflake"
+        )
+    return {
+        "guild_id": guild_id,
+        "voice_channel_id": voice_id,
+        "exec_text_channel_id": raw_exec_text or voice_id,
+    }

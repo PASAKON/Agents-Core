@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 from datetime import datetime, timezone
 import json
 import os
@@ -11,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from typing import Any, Callable, Mapping
 from urllib.parse import urlparse
 
@@ -40,6 +42,7 @@ from lib.discord_voice_guard import (  # noqa: E402
     read_private_json,
     resolve_voice_gemini_key,
     validate_ceo_user_id,
+    validate_guild_and_channel_ids,
     validate_model,
     validate_provider_config,
     validate_transport_url,
@@ -95,8 +98,73 @@ def _find_latest_cgo_funnel(root: Path) -> dict[str, Any] | None:
     return None
 
 
+def _probe_windows_host_fill(*, sample_sleep_s: float = 0.15) -> dict[str, float]:
+    """Read RAM, CPU (GetSystemTimes delta), and disk fill on Windows without /proc or getloadavg."""
+    ram_pct = 100.0
+    cpu_pct = 100.0
+    disk_pct = 100.0
+    try:
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+
+        class _MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_uint32),
+                ("dwMemoryLoad", ctypes.c_uint32),
+                ("ullTotalPhys", ctypes.c_uint64),
+                ("ullAvailPhys", ctypes.c_uint64),
+                ("ullTotalPageFile", ctypes.c_uint64),
+                ("ullAvailPageFile", ctypes.c_uint64),
+                ("ullTotalVirtual", ctypes.c_uint64),
+                ("ullAvailVirtual", ctypes.c_uint64),
+                ("ullAvailExtendedVirtual", ctypes.c_uint64),
+            ]
+
+        mem = _MEMORYSTATUSEX()
+        mem.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+        if kernel32.GlobalMemoryStatusEx(ctypes.byref(mem)):
+            if mem.ullTotalPhys > 0:
+                ram_pct = round(max(0.0, min(100.0, (1.0 - mem.ullAvailPhys / mem.ullTotalPhys) * 100.0)), 2)
+            else:
+                ram_pct = round(float(mem.dwMemoryLoad), 2)
+
+        class _FILETIME(ctypes.Structure):
+            _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+        def _ft_val(ft: _FILETIME) -> int:
+            return (int(ft.dwHighDateTime) << 32) | int(ft.dwLowDateTime)
+
+        idle1, kern1, user1 = _FILETIME(), _FILETIME(), _FILETIME()
+        idle2, kern2, user2 = _FILETIME(), _FILETIME(), _FILETIME()
+        if kernel32.GetSystemTimes(ctypes.byref(idle1), ctypes.byref(kern1), ctypes.byref(user1)):
+            time.sleep(sample_sleep_s)
+            if kernel32.GetSystemTimes(ctypes.byref(idle2), ctypes.byref(kern2), ctypes.byref(user2)):
+                d_idle = _ft_val(idle2) - _ft_val(idle1)
+                d_kern = _ft_val(kern2) - _ft_val(kern1)
+                d_user = _ft_val(user2) - _ft_val(user1)
+                total = d_kern + d_user
+                if total > 0:
+                    busy = max(0, total - d_idle)
+                    cpu_pct = round(max(0.0, min(100.0, (busy / total) * 100.0)), 2)
+    except Exception:  # noqa: BLE001 -- fail closed at 100.0 when Windows API probe fails
+        pass
+    try:
+        try:
+            anchor = Path.home().anchor or "C:\\"
+        except (OSError, RuntimeError):
+            drive = os.environ.get("SystemDrive") or "C:"
+            anchor = drive if drive.endswith("\\") else f"{drive}\\"
+        du = shutil.disk_usage(anchor)
+        if du.total > 0:
+            disk_pct = round((du.used / du.total) * 100.0, 2)
+    except OSError:
+        pass
+    return {"ram_pct": ram_pct, "cpu_pct": cpu_pct, "disk_pct": disk_pct}
+
+
 def probe_host_fill() -> dict[str, float]:
-    """Read lightweight Linux host fill percentages without spawning subprocesses."""
+    """Read lightweight host fill percentages on Linux or Windows without spawning subprocesses."""
+    if os.name == "nt":
+        return _probe_windows_host_fill()
     ram_pct = 100.0
     cpu_pct = 100.0
     disk_pct = 100.0
@@ -116,7 +184,7 @@ def probe_host_fill() -> dict[str, float]:
         load1 = os.getloadavg()[0]
         cpus = os.cpu_count() or 1
         cpu_pct = round(max(0.0, min(100.0, (load1 / cpus) * 100.0)), 2)
-    except OSError:
+    except (AttributeError, OSError):
         pass
     try:
         du = shutil.disk_usage("/")
@@ -365,8 +433,11 @@ def build_edge_tts_command(
         raise VoiceCircuitBreakerError("empty_tts_text")
     prof = BOT_PROFILES[role]
     if executable is None:
-        venv_bin = ROOT / ".venv" / "bin" / "edge-tts"
-        executable = str(venv_bin) if venv_bin.exists() else (shutil.which("edge-tts") or "edge-tts")
+        win_bin = ROOT / ".venv" / "Scripts" / "edge-tts.exe"
+        posix_bin = ROOT / ".venv" / "bin" / "edge-tts"
+        candidates = (win_bin, posix_bin) if os.name == "nt" else (posix_bin, win_bin)
+        found = next((c for c in candidates if c.exists()), None)
+        executable = str(found) if found is not None else (shutil.which("edge-tts") or "edge-tts")
     # Use --opt=value form so negative pitch (e.g. -4Hz) is never parsed as a flag.
     return [
         executable,
@@ -466,6 +537,14 @@ def run_preflight(
         checks["breaker6_transport"] = True
     except VoiceCircuitBreakerError as exc:
         checks["breaker6_transport"] = False
+        errors.append(str(exc))
+
+    # Breaker 7: Shared Community Guild private executive room IDs.
+    try:
+        validate_guild_and_channel_ids(env)
+        checks["breaker7_guild_channel_isolation"] = True
+    except VoiceCircuitBreakerError as exc:
+        checks["breaker7_guild_channel_isolation"] = False
         errors.append(str(exc))
 
     return {

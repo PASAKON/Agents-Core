@@ -12,7 +12,13 @@
  */
 import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
-import { buildBotTopology, isAllowedSpeakerPacket, FloorLock } from './floor_lock.mjs';
+import {
+  assertValidSnowflake,
+  buildBotTopology,
+  createSecurityGuard,
+  isAllowedSpeakerPacket,
+  FloorLock,
+} from './floor_lock.mjs';
 
 export function handleControlMessage(
   msg,
@@ -20,6 +26,8 @@ export function handleControlMessage(
     ceoUserId,
     knownBotIds = [],
     floorLock,
+    securityGuard = null,
+    verifyExecTextChannel = null,
     emit = () => {},
     sendText = () => {},
     playAudio = () => {},
@@ -49,6 +57,10 @@ export function handleControlMessage(
       return { handled: true, ...res };
     }
     case 'speak': {
+      if (securityGuard && securityGuard.isLocked()) {
+        emit({ type: 'floor_denied', role: String(msg.role ?? ''), reason: 'intruder_locked' });
+        return { handled: false, reason: 'intruder_locked' };
+      }
       const role = String(msg.role ?? '').trim().toLowerCase();
       const grant = floorLock.requestAgentFloor(role);
       if (!grant.granted) {
@@ -68,6 +80,17 @@ export function handleControlMessage(
       return { handled: true, role, consecutiveAgentTurns: grant.consecutiveAgentTurns, async: asyncStarted };
     }
     case 'post_text': {
+      if (securityGuard && securityGuard.isLocked()) {
+        emit({ type: 'security_blocked', reason: 'intruder_locked' });
+        return { handled: false, reason: 'intruder_locked' };
+      }
+      if (typeof verifyExecTextChannel === 'function') {
+        const check = verifyExecTextChannel();
+        if (!check || !check.ok) {
+          emit({ type: 'security_lockdown', reason: check?.reason ?? 'public_channel_refused' });
+          return { handled: false, reason: check?.reason ?? 'public_channel_refused' };
+        }
+      }
       const role = String(msg.role ?? 'cos').trim().toLowerCase();
       const text = String(msg.text ?? '');
       if (!text) return { handled: false, reason: 'empty_text' };
@@ -88,15 +111,110 @@ export function emitJsonl(stream, payload) {
   stream.write(`${JSON.stringify(payload)}\n`);
 }
 
-export async function startSidecar(env = process.env) {
-  const topology = buildBotTopology(env);
-  const channelId = String(env.DISCORD_VOICE_CHANNEL_ID ?? '').trim();
-  const textChannelId = String(env.DISCORD_TEXT_CHANNEL_ID ?? channelId).trim();
-  if (!/^\d{15,22}$/.test(channelId)) {
-    throw new Error('invalid_voice_channel_id: must be a 15-22 digit numeric snowflake');
+/**
+ * Populate `knownBotIds` from ALL ready bot clients first, then run Breaker 7 `verifyJoin`
+ * and `joinVoiceChannel` for each bot. Prevents Bot #1 (`cos`) from false-rejecting sibling
+ * bot (`cto`/`cmo`/`cgo`/`cfo`) permission overwrites on a shared guild voice channel.
+ */
+export function joinReadyExecutiveBots({
+  topology,
+  clients,
+  players,
+  connections,
+  knownBotIds,
+  guildId,
+  channelId,
+  securityGuard,
+  floorLock,
+  snapshotChannel,
+  joinVoiceChannel,
+  emit,
+  onFatalExit = (code) => process.exit(code),
+}) {
+  for (const client of clients.values()) {
+    const uid = String(client?.user?.id ?? '').trim();
+    if (uid && !knownBotIds.includes(uid)) {
+      knownBotIds.push(uid);
+    }
   }
 
-  const { Client, GatewayIntentBits } = await import('discord.js');
+  const abortAll = () => {
+    for (const conn of connections.values()) {
+      try {
+        conn.destroy();
+      } catch {
+        // ignore close errors during lockdown
+      }
+    }
+    connections.clear();
+    for (const c of clients.values()) {
+      try {
+        c.destroy();
+      } catch {
+        // ignore destroy errors during lockdown
+      }
+    }
+    onFatalExit(2);
+  };
+
+  for (const bot of topology.bots) {
+    const client = clients.get(bot.role);
+    const player = players.get(bot.role);
+    const guild = client?.guilds?.cache?.get(guildId);
+    const voiceChannel = guild?.channels?.cache?.get(channelId);
+    if (!guild || !voiceChannel) {
+      const check = securityGuard.verifyJoin({
+        guildId: guild?.id ?? '',
+        everyoneCanView: true,
+        everyoneCanConnect: true,
+      });
+      abortAll();
+      return { ok: false, reason: check.reason, failedRole: bot.role };
+    }
+    const joinCheck = securityGuard.verifyJoin(snapshotChannel(guild, voiceChannel));
+    if (!joinCheck.ok) {
+      abortAll();
+      return { ok: false, reason: joinCheck.reason, failedRole: bot.role };
+    }
+    const conn = joinVoiceChannel({
+      channelId,
+      guildId: guild.id,
+      adapterCreator: guild.voiceAdapterCreator,
+      selfDeaf: bot.selfDeaf, // true for EVERY bot except cos
+      selfMute: false,
+    });
+    conn.subscribe(player);
+    connections.set(bot.role, conn);
+
+    if (bot.receiverEnabled) {
+      client.on('voiceStateUpdate', (_oldState, newState) => {
+        securityGuard.onVoiceStateUpdate(newState);
+      });
+      conn.receiver.speaking.on('start', (userId) => {
+        handleControlMessage(
+          { type: 'ceo_speaking_start', userId },
+          { ceoUserId: topology.ceoUserId, knownBotIds, floorLock, securityGuard, emit },
+        );
+      });
+      conn.receiver.speaking.on('end', (userId) => {
+        handleControlMessage(
+          { type: 'ceo_speaking_end', userId },
+          { ceoUserId: topology.ceoUserId, knownBotIds, floorLock, securityGuard, emit },
+        );
+      });
+    }
+  }
+  return { ok: true, knownBotIds: [...knownBotIds] };
+}
+
+export async function startSidecar(env = process.env) {
+  const topology = buildBotTopology(env);
+  const guildId = assertValidSnowflake(env.DISCORD_GUILD_ID, 'guild_id');
+  const channelId = assertValidSnowflake(env.DISCORD_VOICE_CHANNEL_ID, 'voice_channel_id');
+  const execTextRaw = String(env.DISCORD_EXEC_TEXT_CHANNEL_ID ?? '').trim();
+  const textChannelId = execTextRaw ? assertValidSnowflake(execTextRaw, 'exec_text_channel_id') : channelId;
+
+  const { Client, GatewayIntentBits, PermissionFlagsBits } = await import('discord.js');
   const voiceMod = await import('@discordjs/voice');
   const {
     joinVoiceChannel,
@@ -125,6 +243,45 @@ export async function startSidecar(env = process.env) {
     }
   };
 
+  const destroyConnections = () => {
+    for (const conn of connections.values()) {
+      try {
+        conn.destroy();
+      } catch {
+        // ignore close errors during lockdown
+      }
+    }
+    connections.clear();
+  };
+
+  const securityGuard = createSecurityGuard({
+    guildId,
+    voiceChannelId: channelId,
+    ceoUserId: topology.ceoUserId,
+    knownBotIds,
+    stopAll,
+    destroyConnections,
+    emit,
+  });
+
+  const snapshotChannel = (guild, ch) => {
+    const perms = ch?.permissionsFor?.(guild?.roles?.everyone);
+    const memberIds = [...(ch?.members?.values?.() ?? [])].map((m) => m.id);
+    const overwrites = [...(ch?.permissionOverwrites?.cache?.values?.() ?? [])].map((ow) => ({
+      id: ow.id,
+      allowView: Boolean(ow.allow?.has?.(PermissionFlagsBits.ViewChannel)),
+      allowConnect: Boolean(ow.allow?.has?.(PermissionFlagsBits.Connect)),
+    }));
+    return {
+      guildId: guild?.id ?? '',
+      everyoneCanView: Boolean(perms?.has(PermissionFlagsBits.ViewChannel)),
+      everyoneCanConnect: Boolean(perms?.has(PermissionFlagsBits.Connect)),
+      memberIds,
+      overwrites,
+    };
+  };
+
+  const readyPromises = [];
   for (const bot of topology.bots) {
     const token = String(env[bot.tokenEnv] ?? '').trim();
     const intents = bot.receiverEnabled
@@ -143,51 +300,53 @@ export async function startSidecar(env = process.env) {
     clients.set(bot.role, client);
     players.set(bot.role, player);
 
-    client.once('ready', () => {
-      if (client.user?.id) knownBotIds.push(client.user.id);
-      const guild = client.guilds.cache.find((g) => g.channels.cache.has(channelId));
-      if (!guild) {
-        emit({ type: 'error', role: bot.role, reason: 'voice_channel_guild_not_found' });
-        return;
-      }
-      const conn = joinVoiceChannel({
-        channelId,
-        guildId: guild.id,
-        adapterCreator: guild.voiceAdapterCreator,
-        selfDeaf: bot.selfDeaf, // true for EVERY bot except cos
-        selfMute: false,
-      });
-      conn.subscribe(player);
-      connections.set(bot.role, conn);
-
-      if (bot.receiverEnabled) {
-        conn.receiver.speaking.on('start', (userId) => {
-          handleControlMessage(
-            { type: 'ceo_speaking_start', userId },
-            { ceoUserId: topology.ceoUserId, knownBotIds, floorLock, emit },
-          );
-        });
-        conn.receiver.speaking.on('end', (userId) => {
-          handleControlMessage(
-            { type: 'ceo_speaking_end', userId },
-            { ceoUserId: topology.ceoUserId, knownBotIds, floorLock, emit },
-          );
-        });
-      }
+    const waitReady = new Promise((resolve, reject) => {
+      client.once('ready', () => resolve(client));
+      client.once('error', reject);
     });
-
-    await client.login(token);
+    readyPromises.push(Promise.all([client.login(token), waitReady]));
   }
 
+  await Promise.all(readyPromises);
+
+  const joinRes = joinReadyExecutiveBots({
+    topology,
+    clients,
+    players,
+    connections,
+    knownBotIds,
+    guildId,
+    channelId,
+    securityGuard,
+    floorLock,
+    snapshotChannel,
+    joinVoiceChannel,
+    emit,
+  });
+  if (!joinRes.ok) {
+    return;
+  }
+
+  const verifyExecTextChannel = () => {
+    const cosClient = clients.get('cos');
+    const guild = cosClient?.guilds.cache.get(guildId);
+    const ch = guild?.channels.cache.get(textChannelId);
+    return securityGuard.canSendText(snapshotChannel(guild, ch));
+  };
+
   const sendText = async (role, text) => {
+    const check = verifyExecTextChannel();
+    if (!check.ok) return;
     const client = clients.get(role) ?? clients.get('cos');
-    const ch = client?.channels.cache.get(textChannelId);
+    const guild = client?.guilds.cache.get(guildId);
+    const ch = guild?.channels.cache.get(textChannelId);
     if (ch && ch.isTextBased()) {
       await ch.send(text.slice(0, 1950));
     }
   };
 
   const playAudio = (role, audioPath) => {
+    if (securityGuard.isLocked()) return { async: false };
     const player = players.get(role);
     if (!player || !audioPath) return { async: false };
     player.play(createAudioResource(audioPath));
@@ -198,6 +357,8 @@ export async function startSidecar(env = process.env) {
     type: 'ready',
     roles: topology.bots.map((b) => b.role),
     earRole: 'cos',
+    guildId,
+    voiceChannelId: channelId,
   });
 
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -214,6 +375,8 @@ export async function startSidecar(env = process.env) {
       ceoUserId: topology.ceoUserId,
       knownBotIds,
       floorLock,
+      securityGuard,
+      verifyExecTextChannel,
       emit,
       sendText,
       playAudio,
@@ -223,7 +386,7 @@ export async function startSidecar(env = process.env) {
 
   const shutdown = () => {
     stopAll();
-    for (const conn of connections.values()) conn.destroy();
+    destroyConnections();
     for (const client of clients.values()) client.destroy();
     rl.close();
   };

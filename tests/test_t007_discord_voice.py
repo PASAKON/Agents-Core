@@ -19,6 +19,7 @@ from lib.discord_voice_guard import (  # noqa: E402
     ALLOWED_MODELS,
     BOT_PROFILES,
     COLAB_VOICE_ENABLED,
+    DISCORD_EXEC_DENY_MASK,
     ConversationWindow,
     HourlyCallLimiter,
     MonthlyBudgetTracker,
@@ -31,13 +32,18 @@ from lib.discord_voice_guard import (  # noqa: E402
     read_private_json,
     resolve_voice_gemini_key,
     validate_ceo_user_id,
+    validate_guild_and_channel_ids,
     validate_model,
     validate_provider_config,
     validate_transport_url,
     write_private_json,
 )
+from tools import discord_community_admin as admin_mod  # noqa: E402
 from tools import discord_voice_bridge as bridge_mod  # noqa: E402
 
+GUILD_ID = "923456789012345678"
+VOICE_CH_ID = "823456789012345678"
+EXEC_TEXT_ID = "723456789012345678"
 CEO_ID = "123456789012345678"
 TEST_VOICE_VAL = "fake-voice-00"
 TEST_ALIAS_VAL = "fake-alias-00"
@@ -46,6 +52,8 @@ TEST_ALIAS_VAL = "fake-alias-00"
 def _minimal_env(**overrides: str) -> dict[str, str]:
     base = {
         "GEMINI_DISCORD_VOICE_API_KEY": TEST_VOICE_VAL,
+        "DISCORD_GUILD_ID": GUILD_ID,
+        "DISCORD_VOICE_CHANNEL_ID": VOICE_CH_ID,
         "DISCORD_CEO_USER_ID": CEO_ID,
         "DISCORD_COS_BOT_TOKEN": "cos-placeholder",
         "DISCORD_CTO_BOT_TOKEN": "cto-placeholder",
@@ -388,3 +396,140 @@ def test_node_floor_lock_and_sidecar_offline():
     )
     assert res.returncode == 0, f"node --test failed:\n{res.stdout}\n{res.stderr}"
     assert "pass" in res.stdout.lower()
+
+
+# --- Addendum: Winbox compatibility + Breaker 7 + /run-gated admin CLI ---
+
+def test_windows_host_fill_and_edge_tts_resolution(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    import ctypes
+    import shutil
+    import types
+
+    calls = {"cpu_sample": 0}
+
+    class _FakeKernel32:
+        def GlobalMemoryStatusEx(self, ptr):
+            obj = ptr._obj
+            obj.ullTotalPhys = 1000
+            obj.ullAvailPhys = 400
+            obj.dwMemoryLoad = 60
+            return 1
+
+        def GetSystemTimes(self, idle_p, kern_p, user_p):
+            calls["cpu_sample"] += 1
+            if calls["cpu_sample"] == 1:
+                idle_p._obj.dwLowDateTime, idle_p._obj.dwHighDateTime = 100, 0
+                kern_p._obj.dwLowDateTime, kern_p._obj.dwHighDateTime = 200, 0
+                user_p._obj.dwLowDateTime, user_p._obj.dwHighDateTime = 100, 0
+            else:
+                idle_p._obj.dwLowDateTime, idle_p._obj.dwHighDateTime = 175, 0
+                kern_p._obj.dwLowDateTime, kern_p._obj.dwHighDateTime = 275, 0
+                user_p._obj.dwLowDateTime, user_p._obj.dwHighDateTime = 125, 0
+            return 1
+
+    monkeypatch.setattr(bridge_mod.os, "name", "nt")
+    monkeypatch.setattr(bridge_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(ctypes, "windll", types.SimpleNamespace(kernel32=_FakeKernel32()), raising=False)
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: types.SimpleNamespace(total=1000, used=500, free=500))
+    fill = bridge_mod.probe_host_fill()
+    assert fill["ram_pct"] == 60.0
+    assert fill["cpu_pct"] == 25.0
+    assert fill["disk_pct"] == 50.0
+
+    # Fail-closed at 100.0 when Windows API raises.
+    class _BrokenKernel32:
+        def GlobalMemoryStatusEx(self, _ptr):
+            raise OSError("boom")
+
+    monkeypatch.setattr(ctypes, "windll", types.SimpleNamespace(kernel32=_BrokenKernel32()), raising=False)
+    broken = bridge_mod.probe_host_fill()
+    assert broken["ram_pct"] == 100.0 and broken["cpu_pct"] == 100.0
+
+    # .venv/Scripts/edge-tts.exe preferred on Windows.
+    win_exe = tmp_path / ".venv" / "Scripts" / "edge-tts.exe"
+    win_exe.parent.mkdir(parents=True)
+    win_exe.write_bytes(b"")
+    monkeypatch.setattr(bridge_mod, "ROOT", tmp_path)
+    cmd = bridge_mod.build_edge_tts_command("hello", "cos", tmp_path / "a.mp3")
+    assert cmd[0] == str(win_exe)
+
+
+def test_breaker7_guild_channel_validation():
+    ids = validate_guild_and_channel_ids(_minimal_env())
+    assert ids == {
+        "guild_id": GUILD_ID,
+        "voice_channel_id": VOICE_CH_ID,
+        "exec_text_channel_id": VOICE_CH_ID,
+    }
+    ids_sep = validate_guild_and_channel_ids(_minimal_env(DISCORD_EXEC_TEXT_CHANNEL_ID=EXEC_TEXT_ID))
+    assert ids_sep["exec_text_channel_id"] == EXEC_TEXT_ID
+    with pytest.raises(VoiceCircuitBreakerError, match="invalid_guild_id"):
+        validate_guild_and_channel_ids(_minimal_env(DISCORD_GUILD_ID=""))
+    with pytest.raises(VoiceCircuitBreakerError, match="invalid_voice_channel_id"):
+        validate_guild_and_channel_ids(_minimal_env(DISCORD_VOICE_CHANNEL_ID="abc"))
+    with pytest.raises(VoiceCircuitBreakerError, match="invalid_exec_text_channel_id"):
+        validate_guild_and_channel_ids(_minimal_env(DISCORD_EXEC_TEXT_CHANNEL_ID="123"))
+
+
+def test_community_admin_audit_and_run_gate():
+    bot_id = "223456789012345678"
+    locked_ch = {
+        "guild_id": GUILD_ID,
+        "permission_overwrites": [
+            {"id": GUILD_ID, "allow": "0", "deny": str(DISCORD_EXEC_DENY_MASK)},
+            {"id": CEO_ID, "allow": str(DISCORD_EXEC_DENY_MASK), "deny": "0"},
+            {"id": bot_id, "allow": str(DISCORD_EXEC_DENY_MASK), "deny": "0"},
+        ],
+    }
+    ok = admin_mod.audit_exec_room(locked_ch, guild_id=GUILD_ID, ceo_user_id=CEO_ID, bot_ids=[bot_id])
+    assert ok["ok"] is True and ok["everyone_deny_mask"] == 0x100400
+
+    public_ch = {
+        "guild_id": GUILD_ID,
+        "permission_overwrites": [{"id": GUILD_ID, "allow": "0", "deny": str(0x400)}],
+    }
+    bad = admin_mod.audit_exec_room(public_ch, guild_id=GUILD_ID, ceo_user_id=CEO_ID)
+    assert bad["ok"] is False and bad["reason"] == "everyone_not_denied_view_and_connect"
+
+    leak_ch = {
+        "guild_id": GUILD_ID,
+        "permission_overwrites": [
+            {"id": GUILD_ID, "allow": "0", "deny": str(DISCORD_EXEC_DENY_MASK)},
+            {"id": CEO_ID, "allow": str(DISCORD_EXEC_DENY_MASK), "deny": "0"},
+            {"id": "323456789012345678", "allow": str(0x400), "deny": "0"},
+        ],
+    }
+    leak = admin_mod.audit_exec_room(leak_ch, guild_id=GUILD_ID, ceo_user_id=CEO_ID)
+    assert leak["ok"] is False and leak["reason"] == "unauthorized_overwrite_present"
+
+    called = []
+    plan = {"op": "lock_exec_room", "params": {"bot_ids": [bot_id]}}
+
+    # Refused without DISCORD_COMMUNITY_APPLY=1.
+    with pytest.raises(VoiceCircuitBreakerError, match="DISCORD_COMMUNITY_APPLY=1"):
+        admin_mod.apply_plan(
+            plan,
+            approved_card="RUN-20261231-0419-a1b2",
+            environ=_minimal_env(),
+            http_fn=lambda *a, **k: called.append(a) or {},
+        )
+    # Refused with invalid card ID.
+    with pytest.raises(VoiceCircuitBreakerError, match="--approved-card"):
+        admin_mod.apply_plan(
+            plan,
+            approved_card="bad-card",
+            environ=_minimal_env(DISCORD_COMMUNITY_APPLY="1"),
+            http_fn=lambda *a, **k: called.append(a) or {},
+        )
+    assert called == []
+
+    # Succeeds cleanly with valid /run card AND DISCORD_COMMUNITY_APPLY=1.
+    res = admin_mod.apply_plan(
+        plan,
+        approved_card="Q-20261231-0419-abcd",
+        environ=_minimal_env(DISCORD_COMMUNITY_APPLY="1"),
+        http_fn=lambda method, path, tok, body: called.append((method, path, body)) or {"id": VOICE_CH_ID},
+    )
+    assert res["ok"] is True
+    assert called[0][0] == "PATCH" and called[0][1] == f"/channels/{VOICE_CH_ID}"
+    assert called[0][2]["permission_overwrites"][0]["deny"] == str(0x100400)
