@@ -1324,10 +1324,12 @@ class VoiceSessionManager:
                     systemctl_fn=systemctl_fn,
                 )
                 out["unit_state"] = unit_state
-                if unit_state != "active":
+                if unit_state in ("inactive", "failed", "dead", "deactivating"):
                     out["state"] = "stopped"
                     out["stop_reason"] = "unit_not_active"
                     out["alive"] = False
+                elif unit_state == "activating":
+                    out["state"] = "starting"
             return out
 
         try:
@@ -1459,6 +1461,23 @@ class VoiceSessionManager:
     ) -> dict[str, Any]:
         """Start via org-discord-voice.service and wait for state=active or preflight/unit failure."""
         prev_pub = self.read_public_status()
+        if prev_pub is not None and prev_pub.get("state") == "active":
+            cur_state = self._query_unit_state(
+                systemctl_bin=systemctl_bin,
+                sudo_bin=sudo_bin,
+                euid_fn=euid_fn,
+                systemctl_fn=systemctl_fn,
+            )
+            if cur_state == "active":
+                return {
+                    "ok": True,
+                    "unit": self.unit_name,
+                    "action": "start",
+                    "state": "active",
+                    "unit_state": "active",
+                    "already_running": True,
+                    "status": prev_pub,
+                }
         cmd = _systemctl_cmd(
             "start",
             self.unit_name,

@@ -1679,3 +1679,71 @@ def test_fault5_timeout_expired_returns_json_instead_of_traceback(tmp_path: Path
     st_res = mgr.stop_session(euid_fn=lambda: 994, systemctl_fn=_timeout)
     assert st_res["ok"] is True
     assert st_res["systemctl_rc"] is None
+
+
+def test_start_while_already_running_returns_immediately(tmp_path: Path):
+    import types
+
+    pub = tmp_path / "run" / "status.json"
+    mgr = bridge_mod.VoiceSessionManager(tmp_path / "b-already", public_status_path=pub)
+    mgr.write_public_status("active", session_id="vs-live")
+    calls: list[list[str]] = []
+
+    def _fake_sc(cmd, **_kw):
+        calls.append(list(cmd))
+        if cmd[-2] == "is-active":
+            return types.SimpleNamespace(returncode=0, stdout="active\n", stderr="")
+        raise AssertionError(f"should not call systemctl start when already running: {cmd}")
+
+    res = mgr.start_session(
+        wait_s=15.0,
+        poll_interval_s=0.01,
+        euid_fn=lambda: 994,
+        systemctl_fn=_fake_sc,
+        sleep_fn=lambda _s: None,
+    )
+    assert res["ok"] is True
+    assert res["state"] == "active"
+    assert res["already_running"] is True
+    assert calls == [["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "is-active", "org-discord-voice.service"]]
+
+
+def test_status_preserves_state_on_unknown_and_maps_activating_to_starting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import types
+
+    pub = tmp_path / "run" / "status.json"
+    mgr = bridge_mod.VoiceSessionManager(tmp_path / "b-unk", public_status_path=pub)
+    mgr.write_public_status("active", session_id="vs-unk")
+
+    orig_read = bridge_mod.read_private_json
+
+    def _deny_session(path: Path):
+        if Path(path) == mgr.session_path:
+            raise PermissionError("Permission denied")
+        return orig_read(path)
+
+    monkeypatch.setattr(bridge_mod, "read_private_json", _deny_session)
+
+    # Timeout -> unit_state=unknown -> keep file state ("active"), do NOT report stopped.
+    unk = mgr.status(
+        euid_fn=lambda: 994,
+        systemctl_fn=lambda cmd, **_k: (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd, 5)),
+    )
+    assert unk["state"] == "active"
+    assert unk["unit_state"] == "unknown"
+
+    # activating -> report "starting" (not stopped).
+    act = mgr.status(
+        euid_fn=lambda: 994,
+        systemctl_fn=lambda *_a, **_k: types.SimpleNamespace(returncode=3, stdout="activating\n", stderr=""),
+    )
+    assert act["state"] == "starting"
+    assert act["unit_state"] == "activating"
+
+    # inactive -> report "stopped" with unit_not_active.
+    inact = mgr.status(
+        euid_fn=lambda: 994,
+        systemctl_fn=lambda *_a, **_k: types.SimpleNamespace(returncode=3, stdout="inactive\n", stderr=""),
+    )
+    assert inact["state"] == "stopped"
+    assert inact["stop_reason"] == "unit_not_active"
