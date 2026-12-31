@@ -721,6 +721,8 @@ def writable(path: str, cwd: str, role: str = "", *, session_id: str = "", host:
             return
         if role == PM_ROLE:
             raise No("project_manager may only write its own state/handoff/project_manager-*.md note; use tools/pm_pipe.py")
+        if role == CAWO_ROLE:
+            raise No("CAWO may only write its own state/handoff/cawo-*.md note on Windows (Q-20261231-1216-4c21)")
         if not _win_in(norm, _win_writes()) or norm == r_root + "/worktrees":
             raise No(f"{path} is not a folder you write in; use worktrees, docs/plans or state/ph-briefs under {WIN_HQ}")
         if "/.git/" in norm or norm.endswith("/.git"):
@@ -736,6 +738,12 @@ def writable(path: str, cwd: str, role: str = "", *, session_id: str = "", host:
         return
     if role == PM_ROLE:
         raise No("project_manager may only write its own state/handoff/project_manager-*.md note; use tools/pm_pipe.py")
+    if role == CAWO_ROLE:
+        report = (real.parent == Path(os.path.realpath(ROOT / "docs" / "plans"))
+                  and real.name.startswith("cawo-") and real.suffix in (".md", ".json"))
+        if not report and not _in(real, (BRAIN,)):
+            raise No("CAWO writes only docs/plans/cawo-*.md|json and its state/handoff/cawo-*.md note")
+        return
     if role == "coo" and _in(real, (SOMPONG / "docs", SOMPONG / "work")):
         not_family(real, role)
         if _cos_unified_on() and _in(real, (SOMPONG / "work" / "media" / "mail",)):
@@ -845,6 +853,8 @@ def git(words: list[str], cwd: str, role: str = "") -> None:
         return
     if role == PM_ROLE:
         raise No(f"project_manager is read-only and cannot run git {verb}")
+    if role == CAWO_ROLE:
+        raise No(f"CAWO is read-only in git and cannot run git {verb} (can_push=false); send the CTO a report letter")
     if verb == "ls-remote" and re.fullmatch(r"((--heads|--tags|-q) )*origin( [A-Za-z0-9_./*-]+)*", line):
         return
     if verb == "fetch" and re.fullmatch(r"(-q )?origin( main)?( -q)?", line):
@@ -908,6 +918,8 @@ def gh(words: list[str], cwd: str, role: str = "", *, session_id: str = "", host
         return
     if role == PM_ROLE:
         raise No(f"project_manager is read-only and cannot run gh {what}")
+    if role == CAWO_ROLE:
+        raise No(f"CAWO is read-only on GitHub and cannot run gh {what}; send the CTO a report letter")
     if what == "pr merge":
         if not _is_ea_winbox_ph(role, session_id, host):
             raise No("gh reads, opens a PR or files an issue; a merge is your C-level's: write one `report` letter")
@@ -1100,6 +1112,15 @@ def org_python(words: list[str], cwd: str, role: str, *, session_id: str = "", h
                 cawo_policy.check_ask_run_args(rest)
             except cawo_policy.CawoLimitRefused as exc:
                 raise No(str(exc)) from exc
+        if name == "send_to_cxo":
+            for k, w in enumerate(rest):
+                flag, eq, value = w.partition("=")
+                if flag.startswith("--sp"):
+                    raise No("CAWO cannot open another C-level's session with --spawn")
+                if flag.startswith("--fr"):
+                    who = value if eq else (rest[k + 1] if k + 1 < len(rest) else "")
+                    if not re.fullmatch(r"cawo(-[A-Za-z0-9]+)?", who):
+                        raise No("CAWO writes letters only as itself (--from cawo)")
         words_readable(rest, cwd, files_only=True, role=role, session_id=session_id, host=host)
         for k, w in enumerate(rest):
             if _looks_like_cli_path(w):

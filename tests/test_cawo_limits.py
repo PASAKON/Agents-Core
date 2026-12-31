@@ -223,3 +223,34 @@ def test_paseo_clevel_pins_cawo_to_agy_claude(monkeypatch: pytest.MonkeyPatch, t
     assert captured["provider"] == "antigravity"
     assert captured["model"] == paseo_clevel.AGY_CLAUDE["model"]
     assert captured["effort"] == "medium"
+
+
+@pytest.mark.parametrize("line", [
+    "git -C {wt} push origin ph/x",
+    "git -C {wt} commit -m x",
+    "git -C {wt} add -A",
+    "git worktree add -q -b ph/x worktrees/x origin/main",
+    "gh pr create --title x --body y",
+    "gh pr edit 1 --title x",
+    "gh issue create --title x --body y",
+    "touch {wt}/tools/x.py",
+    "cp docs/a.md docs/plans/ctodesk-STATUS.md",
+    "bash scripts/hub/org-python.sh tools/send_to_cxo.py --from cto cfo hi",
+    "bash scripts/hub/org-python.sh tools/send_to_cxo.py --from=cto-c93d9ff5 cfo hi",
+    "bash scripts/hub/org-python.sh tools/send_to_cxo.py --spawn cfo hi",
+])
+def test_cawo_cannot_push_write_code_or_sign_as_another_role(line: str) -> None:
+    root = str(agy_permit.ROOT)
+    cmd = line.format(wt=f"{root}/worktrees/x")
+    assert agy_permit.refusal("run_command", {"CommandLine": cmd}, root, "cawo")
+
+
+def test_cawo_keeps_its_reading_reports_and_letters() -> None:
+    root = str(agy_permit.ROOT)
+    for cmd in ("git log --oneline -3", "gh pr list",
+                "touch docs/plans/cawo-scorecard.md", "touch state/handoff/cawo-1234.md",
+                "bash scripts/hub/org-python.sh tools/send_to_cxo.py --from cawo cto hi",
+                "bash scripts/hub/org-python.sh tools/send_to_cxo.py cfo hi"):
+        assert agy_permit.refusal("run_command", {"CommandLine": cmd}, root, "cawo") is None, cmd
+    for path in ("tools/x.py", "docs/plans/ctodesk-STATUS.md", "worktrees/x/a.py"):
+        assert agy_permit.refusal("run_command", {"CommandLine": f"touch {path}"}, root, "cawo"), path

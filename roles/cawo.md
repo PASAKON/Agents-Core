@@ -28,6 +28,9 @@ Enforcement is default-deny via allow-lists, plus targeted spend/ledger/identity
   `lead_magnet_bind`, `g2_queue`, `runner_fit`, `session_status`, `mooniex_poster`,
   `client_copy_card`, `episode_kit`, `cos_checkpoint`, and `routine_registry` — is refused.
   (`cawo_log_ingest` and `runner_fit refresh` arrive in their own PRs.)
+- **Files, git and GitHub (`tools/agy_permit.py`):** read-only in git and `gh` (`can_push: false`). Writes only
+  `docs/plans/cawo-*.md|json` and its own `state/handoff/cawo-*.md`. Letters are signed as CAWO only, never `--spawn`.
+  Code for a T009 tool is a spec in a report letter to the CTO, whose lane builds it.
 - **Org MCP allow-list (`lib/org_tools_registry.py` `CAWO_MCP_TOOLS`):**
   applied in both `served_names()` and `_prepare()`, serving only
   `check_collisions`, `decide`, `get_task`, `list_projects`, `recall`, `reflect`,
