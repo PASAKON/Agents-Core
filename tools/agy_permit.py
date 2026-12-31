@@ -751,11 +751,12 @@ def writable(path: str, cwd: str, role: str = "", *, session_id: str = "", host:
         raise No("git's own files are changed with git only")
 
 
-def words_readable(words: list[str], cwd: str, files_only: bool = False, role: str = "") -> None:
+def words_readable(words: list[str], cwd: str, files_only: bool = False, role: str = "",
+                   *, session_id: str = "", host: str = "") -> None:
     """Checks each word that names a path. `files_only`: free text, only a "$(cat FILE)" in it is a path."""
     for w in words:
         for path in w.split("\0")[1::2]:
-            readable(path, cwd, role)
+            readable(path, cwd, role, session_id=session_id, host=host)
         if files_only or "\0" in w:
             continue
         value = w.split("=", 1)[1] if w.startswith("-") and "=" in w else w
@@ -772,7 +773,7 @@ def words_readable(words: list[str], cwd: str, files_only: bool = False, role: s
         start = re.split(r"[*?\[]", value)[0]       # a glob is judged by the folder it starts in
         win_path_like = _is_nt() and (bool(_WIN_DRIVE_PREFIX_RE.match(start.replace("\\", "/"))) or "\\" in start)
         if _is_nt() and (start.startswith(("/", "~")) or win_path_like or ".." in start.replace("\\", "/").split("/")):
-            readable(start, cwd, role)
+            readable(start, cwd, role, session_id=session_id, host=host)
             continue
         # A plain name, or a folder inside it, can still be a link to a place outside.
         there = any(os.path.lexists(os.path.join(cwd, x)) for x in (start, os.path.dirname(start)) if x)
@@ -985,6 +986,7 @@ TOOLS: dict[str, set[str] | None] = {
                   "decided", "plan", "replan", "eta-stats", "edit"},
     # A command card runs nothing by itself: the CEO reads it and taps.
     "ask_run": {"create", "ask", "wait", "list", "tail", "cancel", "comment-images", "remind", "cancel-reminder"},
+    "send_image_card": None,
     "client_copy_card": None,
     "mooniex_poster": {"submit", "update-media", "status", "watch-card"},
     "org_pipes": {"list", "check"},
@@ -1031,7 +1033,26 @@ COO_TOOLS: dict[str, set[str] | None] = {"care_approved_reply": {"card", "raise"
 SCRIPTS = {"scripts/live-sessions.sh", "scripts/tab-title.sh", "scripts/session-rename.sh", "scripts/check-post-text.sh"}
 
 
-def org_python(words: list[str], cwd: str, role: str, *, session_id: str = "") -> None:
+def _looks_like_cli_path(word: str) -> bool:
+    if not word or " " in word:
+        return False
+    if word.startswith(("/", "~")):
+        return True
+    if _is_nt():
+        slash = word.replace("\\", "/")
+        if _WIN_DRIVE_PREFIX_RE.match(slash) or _WIN_GITBASH_DRIVE_RE.match(slash):
+            return True
+    return False
+
+
+def _flag_path_value(word: str) -> str | None:
+    if not word.startswith("--") or "=" not in word:
+        return None
+    rhs = word.split("=", 1)[1]
+    return rhs if _looks_like_cli_path(rhs) else None
+
+
+def org_python(words: list[str], cwd: str, role: str, *, session_id: str = "", host: str = "") -> None:
     is_module_spend = (words[:2] == ["-m", "tools.spend_ledger"])
     name = ""
     if words[:1] == ["-m"]:
@@ -1041,6 +1062,9 @@ def org_python(words: list[str], cwd: str, role: str, *, session_id: str = "") -
     elif words:
         if _is_nt():
             path_n = _win_norm(words[0], cwd)
+            slash_w = words[0].replace("\\", "/")
+            if _win_parent(path_n) != _win_root() + "/tools" and slash_w.startswith(("tools/", "./tools/")):
+                path_n = _win_norm(words[0], _win_root())
             if _win_parent(path_n) == _win_root() + "/tools" and path_n.endswith(".py"):
                 name = posixpath.basename(path_n)[:-3]
         else:
@@ -1221,12 +1245,36 @@ def org_python(words: list[str], cwd: str, role: str, *, session_id: str = "") -
         for k, w in enumerate(rest):
             opt, eq, value = w.partition("=")
             if opt.startswith("--") and len(opt) > 3 and ("--clean-local".startswith(opt) or "--dest".startswith(opt)):
-                writable(value if eq else (rest[k + 1] if k + 1 < len(rest) else "/"), cwd, role)
+                writable(value if eq else (rest[k + 1] if k + 1 < len(rest) else "/"), cwd, role, session_id=session_id, host=host)
+    if name in ("send_image_card", "ask_run"):
+        for k, w in enumerate(rest):
+            opt, eq, value = w.partition("=")
+            if opt in {"--image", "--media", "--file", "--batch"} or (
+                opt.startswith("--") and len(opt) > 3
+                and any(fl.startswith(opt) for fl in ("--image", "--media", "--file", "--batch"))
+            ):
+                target = value if eq else (rest[k + 1] if k + 1 < len(rest) else "/")
+                if target != "-":
+                    readable(target, cwd, role, session_id=session_id, host=host)
+            elif name == "ask_run" and (
+                opt in {"--out", "--out-dir"} or (
+                    opt.startswith("--") and len(opt) > 3
+                    and any(fl.startswith(opt) for fl in ("--out", "--out-dir"))
+                )
+            ):
+                target = value if eq else (rest[k + 1] if k + 1 < len(rest) else "/")
+                writable(target, cwd, role, session_id=session_id, host=host)
     # A message may talk about any path; a file that is handed over may not hold a secret.
-    words_readable(rest, cwd, files_only=True)
-    for w in rest:
-        if w.startswith(("/", "~")) and " " not in w or w.startswith("--") and "=/" in w:
-            readable(w.split("=", 1)[-1] if w.startswith("--") else w, cwd)
+    words_readable(rest, cwd, files_only=True, role=role, session_id=session_id, host=host)
+    for k, w in enumerate(rest):
+        if _looks_like_cli_path(w):
+            readable(w, cwd, role, session_id=session_id, host=host)
+        elif (rhs := _flag_path_value(w)) is not None:
+            readable(rhs, cwd, role, session_id=session_id, host=host)
+        elif w in {"--media", "--image", "--file", "--batch"} and k + 1 < len(rest):
+            target = rest[k + 1]
+            if target and target != "-" and not target.startswith("-"):
+                readable(target, cwd, role, session_id=session_id, host=host)
 
 
 def simple(words: list[str], cwd: str, role: str, *, session_id: str = "", host: str = "") -> str:
@@ -1260,7 +1308,7 @@ def simple(words: list[str], cwd: str, role: str, *, session_id: str = "", host:
     if role == "coo" and prog == "python3" and rest and not rest[0].startswith("-"):
         if _real(rest[0], cwd) == Path(os.path.realpath(SOMPONG / "docs" / "coo" / "lunar-check.py")) and len(rest) == 1:
             return cwd      # numbers only; the COS's room cannot change this file
-        org_python(rest, cwd, role)
+        org_python(rest, cwd, role, session_id=session_id, host=host)
         return cwd
     if prog == "cd":
         if _is_nt():
@@ -1338,13 +1386,33 @@ def simple(words: list[str], cwd: str, role: str, *, session_id: str = "", host:
             here = os.path.realpath(ROOT) + "/"
             name = script.removeprefix(here) if script.startswith(here) else ""
         if name == "scripts/hub/org-python.sh":
-            org_python(rest[1:], cwd, role, session_id=session_id)
+            org_python(rest[1:], cwd, role, session_id=session_id, host=host)
         elif name in SCRIPTS:
-            words_readable(rest[1:], cwd, files_only=True)
+            words_readable(rest[1:], cwd, files_only=True, role=role, session_id=session_id, host=host)
         elif rest[0] == "-n" and len(rest) == 2:
-            readable(rest[1], cwd)
+            readable(rest[1], cwd, role, session_id=session_id, host=host)
         else:
             raise No(f"{rest[0]} is not one of the scripts that run directly")
+    # Windows PowerShell 5.1: allow direct venv Python or python/python.exe strictly for tools.<allowed> / tools/<allowed>.py.
+    elif _is_nt() and (
+        prog_base in ("python", "python3")
+        or _win_norm(prog, cwd) in (
+            _win_root() + "/.venv/scripts/python.exe",
+            "c:/users/passg/mooniex/org/.venv/scripts/python.exe",
+        )
+    ):
+        if rest[:1] == ["-m"] and len(rest) >= 2 and rest[1].startswith("tools."):
+            org_python(rest, cwd, role, session_id=session_id, host=host)
+        elif rest and not rest[0].startswith("-"):
+            cand_n = _win_norm(rest[0], cwd)
+            slash_r = rest[0].replace("\\", "/")
+            if _win_parent(cand_n) != _win_root() + "/tools" and slash_r.startswith(("tools/", "./tools/")):
+                cand_n = _win_norm(rest[0], _win_root())
+            if _win_parent(cand_n) != _win_root() + "/tools" or not cand_n.endswith(".py"):
+                raise No(f"{rest[0]} is outside {_win_root()}/tools")
+            org_python(rest, cwd, role, session_id=session_id, host=host)
+        else:
+            raise No("python on Windows runs only -m tools.<allowed> or tools/<allowed>.py (never -c)")
     # the live checkout's python by its own path; realpath would name the system's
     elif os.path.normpath(os.path.join(cwd, prog)) == str(ROOT / ".venv/bin/python") and rest[:2] == ["-m", "pytest"]:
         words_readable(rest[2:], cwd)

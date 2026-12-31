@@ -1940,18 +1940,87 @@ def _stage_source(fd: int, size: int, copy: Path, kind: str, refuse: Callable[[s
     return copied
 
 
-def _png_dimensions(path: Path) -> tuple[int, int] | None:
-    """Pure-stdlib IHDR width/height reader for lossless PNG staging when ffprobe is optional."""
+def _image_dimensions(path: Path, fmt: str) -> tuple[int, int] | None:
+    """Pure-stdlib width/height reader for PNG, JPEG, GIF, and WebP when ffprobe is absent."""
     try:
         with open(path, "rb") as f:
-            head = f.read(24)
+            if fmt == "png":
+                head = f.read(24)
+                if len(head) == 24 and head[:8] == b"\x89PNG\r\n\x1a\n" and head[12:16] == b"IHDR":
+                    w = int.from_bytes(head[16:20], "big")
+                    h = int.from_bytes(head[20:24], "big")
+                    return (w, h) if w > 0 and h > 0 else None
+                return None
+            if fmt == "gif":
+                head = f.read(10)
+                if len(head) == 10 and head[:6] in (b"GIF87a", b"GIF89a"):
+                    w = int.from_bytes(head[6:8], "little")
+                    h = int.from_bytes(head[8:10], "little")
+                    return (w, h) if w > 0 and h > 0 else None
+                return None
+            if fmt == "webp":
+                head = f.read(30)
+                if len(head) < 16 or head[:4] != b"RIFF" or head[8:12] != b"WEBP":
+                    return None
+                chunk = head[12:16]
+                if chunk == b"VP8X" and len(head) >= 30:
+                    w = 1 + int.from_bytes(head[24:27], "little")
+                    h = 1 + int.from_bytes(head[27:30], "little")
+                    return (w, h) if w > 0 and h > 0 else None
+                if chunk == b"VP8L" and len(head) >= 25 and head[20] == 0x2F:
+                    bits = int.from_bytes(head[21:25], "little")
+                    w = (bits & 0x3FFF) + 1
+                    h = ((bits >> 14) & 0x3FFF) + 1
+                    return (w, h) if w > 0 and h > 0 else None
+                if chunk == b"VP8 " and len(head) >= 30 and head[23:26] == b"\x9d\x01\x2a":
+                    w = int.from_bytes(head[26:28], "little") & 0x3FFF
+                    h = int.from_bytes(head[28:30], "little") & 0x3FFF
+                    return (w, h) if w > 0 and h > 0 else None
+                return None
+            if fmt == "jpeg":
+                if f.read(2) != b"\xff\xd8":
+                    return None
+                sof_markers = {
+                    0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                    0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
+                }
+                while True:
+                    b = f.read(1)
+                    if not b:
+                        return None
+                    if b != b"\xff":
+                        continue
+                    while b == b"\xff":
+                        b = f.read(1)
+                        if not b:
+                            return None
+                    marker = b[0]
+                    if marker in (0xD8, 0x01) or (0xD0 <= marker <= 0xD7):
+                        continue
+                    if marker in (0xD9, 0xDA):
+                        return None
+                    seg_len_raw = f.read(2)
+                    if len(seg_len_raw) < 2:
+                        return None
+                    seg_len = int.from_bytes(seg_len_raw, "big")
+                    if seg_len < 2:
+                        return None
+                    if marker in sof_markers:
+                        sof = f.read(5)
+                        if len(sof) < 5:
+                            return None
+                        h = int.from_bytes(sof[1:3], "big")
+                        w = int.from_bytes(sof[3:5], "big")
+                        return (w, h) if w > 0 and h > 0 else None
+                    f.seek(seg_len - 2, os.SEEK_CUR)
     except OSError:
         return None
-    if len(head) == 24 and head[:8] == b"\x89PNG\r\n\x1a\n" and head[12:16] == b"IHDR":
-        w = int.from_bytes(head[16:20], "big")
-        h = int.from_bytes(head[20:24], "big")
-        return (w, h) if w > 0 and h > 0 else None
     return None
+
+
+def _png_dimensions(path: Path) -> tuple[int, int] | None:
+    """Pure-stdlib IHDR width/height reader for lossless PNG staging when ffprobe is optional."""
+    return _image_dimensions(path, "png")
 
 
 def stage_one(src: str, work_dir: Path, index: int, tools: tuple[str, str] | None,
@@ -1988,8 +2057,8 @@ def stage_one(src: str, work_dir: Path, index: int, tools: tuple[str, str] | Non
                 info = _probe(ffprobe, str(src_copy), fmt, refuse)
                 v = _media_stream(info, "video")
                 dims = (_int(v.get("width")), _int(v.get("height"))) if v else (0, 0)
-            elif fmt == "png":
-                dims = _png_dimensions(src_copy)
+            else:
+                dims = _image_dimensions(src_copy, fmt)
             if dims is not None:
                 w, h = dims
                 if w <= 0 or h <= 0:
@@ -1998,6 +2067,21 @@ def stage_one(src: str, work_dir: Path, index: int, tools: tuple[str, str] | Non
                     raise refuse("invalid_media", f"is {w}x{h} px, over {MAX_PIXELS // 1_000_000} megapixels; "
                                                   "cut it down first")
             note = "lossless raw upload"
+        elif kind == "image" and (not ffmpeg or not ffprobe):
+            dims = _image_dimensions(src_copy, fmt)
+            if dims is None:
+                raise Refused(f"ffmpeg_missing: media[{index}] {name} cannot be measured without ffprobe. {FFMPEG_HINT}")
+            w, h = dims
+            if w <= 0 or h <= 0:
+                raise Refused(f"ffmpeg_missing: media[{index}] {name} cannot be measured without ffprobe. {FFMPEG_HINT}")
+            if w * h > MAX_PIXELS:
+                raise refuse("invalid_media", f"is {w}x{h} px, over {MAX_PIXELS // 1_000_000} megapixels; "
+                                              "cut it down first")
+            if max(w, h) > IMAGE_EDGE:
+                raise Refused(
+                    f"ffmpeg_missing: media[{index}] {name} is {w}x{h} px (over {IMAGE_EDGE} px). {FFMPEG_HINT}"
+                )
+            note = f"{w}x{h} stdlib check (no ffmpeg)"
         else:
             assert ffmpeg is not None and ffprobe is not None
             info = _probe(ffprobe, str(src_copy), fmt, refuse)
@@ -2049,14 +2133,41 @@ def stage_one(src: str, work_dir: Path, index: int, tools: tuple[str, str] | Non
     return staged
 
 
+def _all_paths_are_images(paths: list[str]) -> bool:
+    """True when every path opens as a regular file whose magic bytes identify an image."""
+    if not paths:
+        return False
+    for i, src in enumerate(paths):
+        def _refuse(code: str, why: str) -> Refused:
+            return Refused(f"{code}: media[{i}] {media_name(src) or f'item {i + 1}'} {why}")
+        try:
+            fd, _size = _open_regular(os.path.abspath(src), _refuse)
+        except Refused:
+            return False
+        try:
+            fmt = sniff_media(os.read(fd, 64))
+        finally:
+            os.close(fd)
+        if fmt is None or MEDIA_FORMATS[fmt][0] != "image":
+            return False
+    return True
+
+
 def stage_media(paths: list[str], work_dir: Path, *, lossless_image: bool = False) -> list[Staged]:
     """Stage every file in order, or raise on the first that cannot go. The tools are looked for
-    once, first (for lossless_image, ffprobe is used if installed and optional for valid PNGs)."""
+    once, first (for lossless_image, or for small PNG/JPEG/GIF/WebP images within IMAGE_EDGE,
+    pure-stdlib dimension parsing runs when ffmpeg/ffprobe are absent)."""
     if lossless_image:
         ffprobe = shutil.which("ffprobe")
         tools = (shutil.which("ffmpeg") or "", ffprobe) if ffprobe else None
     else:
-        tools = find_ffmpeg()
+        ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
+        if ffmpeg and ffprobe:
+            tools = (ffmpeg, ffprobe)
+        elif _all_paths_are_images(paths):
+            tools = None
+        else:
+            tools = find_ffmpeg()
     return [stage_one(p, work_dir, i, tools, lossless_image=lossless_image) for i, p in enumerate(paths)]
 
 
@@ -3578,7 +3689,12 @@ def cmd_ask(args: argparse.Namespace) -> int:
     payload = prepare_question(args)
     base = question_base_url()
     if payload.get("media"):
-        body, resp, lines = send_media_question(payload, list(args.media), dry_run=args.dry_run)
+        body, resp, lines = send_media_question(
+            payload,
+            list(args.media),
+            dry_run=args.dry_run,
+            lossless_image=bool(getattr(args, "lossless_image", False)),
+        )
         for line in lines:
             _say(line)
         if resp is None:
@@ -4106,6 +4222,8 @@ def _parser() -> argparse.ArgumentParser:
                    help="callback wake mode: wake (default) or quiet (fyi receipt, no wake)")
     q.add_argument("--quiet", action="store_true",
                    help="shorthand for --delivery quiet (normal Confirm queues quietly)")
+    q.add_argument("--lossless-image", action="store_true",
+                   help="upload PNG/JPEG/GIF/WebP image(s) raw without ffmpeg re-encoding")
     q.add_argument("--dry-run", action="store_true", help="print the JSON body, send nothing")
     q.add_argument("--json", action="store_true", help="print the hub's answer as JSON")
 
