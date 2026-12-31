@@ -251,6 +251,115 @@ THANKS_CLOSURE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# 31 Dec 2026 CEO Coaching (#162 QG-20261231-0516-a4d9)
+WARM_CLOSING_DM = "เยี่ยมครับ ติดตรงไหน ทักหาผมได้ตลอดนะครับ"
+WARM_CLOSING_OA = "เยี่ยมครับ ติดตรงไหน ทักหาแอดมินได้ตลอดนะครับ"
+_RESOLVED_CONFIRM_RE = re.compile(
+    r"(?:ยอดเข้าเรียบร้อย|เข้าเรียบร้อยแล้ว|เข้าแล้ว|ได้แล้ว|เรียบร้อยแล้ว|สำเร็จแล้ว|แก้ไขได้แล้ว|ผ่านแล้ว|ขอบคุณ(?:มาก|ครับ|คับ|ค่ะ)?|thank\s*you|thanks)",
+    re.IGNORECASE,
+)
+_UNRESOLVED_ISSUE_RE = re.compile(
+    r"(?:\?|ไหม|มั้ย|หรือยัง|แต่|ยังไม่ได้|ยังไม่เข้า|ไม่เข้า|ไม่ขึ้น|ผิด|ปัญหา|error|ติด(?:ขัด|ตรง))",
+    re.IGNORECASE,
+)
+MISSING_CONFIRM_EMAIL_RE = re.compile(
+    r"(?:ยังไม่ได้(?:รับ)?(?:อีเมล|เมล)|ไม่ได้(?:รับ)?(?:อีเมล|เมล)|(?:อีเมล|เมล)ไม่เข้า|(?:อีเมล|เมล)ยังไม่(?:มา|เข้า)|ไม่มีอีเมล(?:จาก)?\s*exness)",
+    re.IGNORECASE,
+)
+_BROKER_SUPPORT_WAIT_RE = re.compile(
+    r"(?:ทัก\s*support|รอ\s*support|ติดต่อเจ้าหน้าที่|รอ\s*3\s*วัน|รออีก\s*\d+\s*วัน|ยังไม่อนุมัติ|รออนุมัติ)",
+    re.IGNORECASE,
+)
+COPILOT_MISSING_EMAIL_BUBBLES = (
+    "เดี๋ยวผมช่วยไล่ดูไปพร้อมกันนะครับ ลองเช็กในกล่องจดหมายขยะหรือ Spam ดูก่อนว่ามีเมลจาก Exness ตกค้างไหมครับ",
+    "ถ้ายังไม่มี ลองแคปหน้าจอในแอป Exness ตอนกดส่งคำขอมาให้ผมช่วยดูได้เลยครับ",
+)
+COPILOT_FOLLOWUP_LAST_BLOCKER = (
+    "เป็นไงบ้างครับ เช็กใน Spam หรือทัก support แล้วเขาตอบกลับว่าอะไรบ้าง ส่งภาพมาให้ผมช่วยดูต่อได้เลยนะครับ"
+)
+
+
+def is_resolved_thank_you_turn(text: str) -> bool:
+    """True when customer confirms resolution and/or thanks us with NO open question or error."""
+    clean = " ".join(str(text or "").split()).strip()
+    if not clean or len(clean) > 120:
+        return False
+    if _UNRESOLVED_ISSUE_RE.search(clean):
+        return False
+    return bool(THANKS_CLOSURE_RE.match(clean) or _RESOLVED_CONFIRM_RE.search(clean))
+
+
+def is_warm_closing_reply(text: str) -> bool:
+    clean = " ".join(str(text or "").split()).strip()
+    return bool(clean and ("เยี่ยมครับ ติดตรงไหน" in clean or clean in (WARM_CLOSING_DM, WARM_CLOSING_OA)))
+
+
+def detect_last_blocker(turns: Sequence[Turn]) -> str | None:
+    """Return specific co-pilot sub-goal blocker from the latest substantive peer message."""
+    for t in reversed(turns):
+        if t.direction != "in" or not t.text.strip():
+            continue
+        txt = t.text.strip()
+        if MISSING_CONFIRM_EMAIL_RE.search(txt):
+            return "exness_missing_confirmation_email"
+        if _BROKER_SUPPORT_WAIT_RE.search(txt):
+            return "broker_support_pending"
+        break
+    return None
+
+
+def split_into_short_phone_bubbles(
+    text_or_bubbles: str | Sequence[str],
+    *,
+    max_bubbles: int = 3,
+    max_chars: int = 120,
+) -> list[str]:
+    """Split multi-line or dense 2-3 sentence verification replies into short phone-readable bubbles."""
+    raw_items = [text_or_bubbles] if isinstance(text_or_bubbles, str) else list(text_or_bubbles)
+    parts: list[str] = []
+    for item in raw_items:
+        for line in str(item or "").splitlines():
+            clean = line.strip()
+            if not clean:
+                continue
+            if "http://" in clean or "https://" in clean or re.fullmatch(r"[A-Za-z0-9@._-]{3,20}", clean):
+                parts.append(clean)
+                continue
+            sentences = [s.strip() for s in re.split(r"(?:(?<=นะครับ)|(?<=ครับ)|(?<=ค่ะ))\s+", clean) if s.strip()]
+            if len(sentences) >= 2 and (len(clean) > max_chars or len(raw_items) == 1):
+                parts.extend(sentences)
+            else:
+                parts.append(clean)
+    if len(parts) > max_bubbles:
+        head = parts[: max_bubbles - 1]
+        tail = " ".join(parts[max_bubbles - 1 :])
+        return [*head, tail]
+    return parts
+
+
+def apply_polite_cadence(bubbles: Sequence[str]) -> list[str]:
+    """Lead multi-bubble replies softly with นะครับ on bubble 1, then normal ครับ on later bubbles."""
+    clean = [str(b or "").strip() for b in bubbles if str(b or "").strip()]
+    if len(clean) < 2:
+        return clean
+    out = list(clean)
+    first = out[0]
+    is_plain_thai_stmt = (
+        "http://" not in first
+        and "https://" not in first
+        and "?" not in first
+        and "ไหม" not in first
+        and "มั้ย" not in first
+        and not re.fullmatch(r"[A-Za-z0-9@._-]{3,20}", first)
+    )
+    if is_plain_thai_stmt and first.endswith("ครับ") and not first.endswith("นะครับ"):
+        out[0] = first[:-4] + "นะครับ"
+    if "นะครับ" in out[0]:
+        for i in range(1, len(out)):
+            if out[i].endswith("นะครับ") and "ได้ตลอดนะครับ" not in out[i] and "ได้เลยนะครับ" not in out[i]:
+                out[i] = out[i][:-6] + "ครับ"
+    return out
+
 # ── Intent, Broker, Account-Status & Follow-up Patterns ──────────────────────────────────────
 
 _PARTNER_WORD_PAT = (
@@ -2047,7 +2156,7 @@ def _plan_lunar_turn_inner(
             facts=facts_summary,
         )
 
-    # 4. Bare ack / Thanks handling (skip ONLY when admin's previous turn was NOT a yes/no confirmation question)
+    # 4. Bare ack / Thanks / Resolved closing with anti-loop guard (31 Dec CEO coaching)
     prev_out_turns = [t.text for t in turns[:-1] if t.direction == "out"]
     last_admin_text = prev_out_turns[-1] if prev_out_turns else ""
     admin_awaited_yes_confirm = bool(
@@ -2057,6 +2166,19 @@ def _plan_lunar_turn_inner(
             or ADMIN_ASKED_HAS_ACCOUNT_RE.search(last_admin_text)
         )
     )
+    if is_warm_closing_reply(last_admin_text) and (
+        BARE_ACK_RE.match(peer_text)
+        or THANKS_CLOSURE_RE.match(peer_text)
+        or (len(peer_text) <= 24 and is_resolved_thank_you_turn(peer_text))
+    ):
+        return LunarDecision(
+            action="skip",
+            stage="already_closed_ack",
+            reason="already_sent_warm_closing",
+            broker=facts.broker or "",
+            intent=facts.intent or "",
+            facts=facts_summary,
+        )
     if BARE_ACK_RE.match(peer_text) and not admin_awaited_yes_confirm:
         return LunarDecision(
             action="skip",
@@ -2066,15 +2188,12 @@ def _plan_lunar_turn_inner(
             intent=facts.intent or "",
             facts=facts_summary,
         )
-    if THANKS_CLOSURE_RE.match(peer_text):
-        if facts.verified_already:
-            reply = "ยินดีครับ ถ้าติดตรงไหนในกลุ่มหรือเรื่องรีเบต ทักแจ้งแอดมินได้ตลอดเลยครับ"
-        else:
-            reply = "ยินดีครับ ถ้าติดขั้นตอนไหนหรือเปิดบัญชีเสร็จแล้ว ส่งเลข MT5 ID มาให้แอดมินตรวจได้ตลอดครับ"
+    if THANKS_CLOSURE_RE.match(peer_text) or is_resolved_thank_you_turn(peer_text):
         return LunarDecision(
             action="reply",
             stage="gratitude_close",
-            reply_text=reply,
+            reply_text=WARM_CLOSING_DM,
+            bubbles=(WARM_CLOSING_DM,),
             broker=facts.broker or "",
             intent=facts.intent or "",
             facts=facts_summary,
@@ -2125,6 +2244,32 @@ def _plan_lunar_turn_inner(
         and ADMIN_ASKED_EXNESS_EMAIL_CONFIRM_RE.search(turns[-2].text or "")
     )
 
+    if not exness_email_confirmed and MISSING_CONFIRM_EMAIL_RE.search(peer_text):
+        copilot_facts = {
+            **facts_summary,
+            "sub_goal": "exness_missing_confirmation_email",
+            "last_blocker": "exness_missing_confirmation_email",
+        }
+        return LunarDecision(
+            action="reply",
+            stage="kb_exness_missing_email_copilot",
+            reply_text="\n".join(COPILOT_MISSING_EMAIL_BUBBLES),
+            bubbles=COPILOT_MISSING_EMAIL_BUBBLES,
+            broker="exness",
+            intent=facts.intent or "rebate",
+            facts=copilot_facts,
+            crm_patch={
+                "broker": "exness",
+                "route": "change_partner",
+                "stage": "steps_sent",
+                "outcome_status": "in_progress",
+                "blocker_code": "exness_missing_confirmation_email",
+                "sub_goal": "exness_missing_confirmation_email",
+                "last_blocker": "exness_missing_confirmation_email",
+                "exness_approval_status": "pending_3d",
+            },
+        )
+
     if not exness_email_confirmed and (
         (last_admin_asked_email and NO_ACCOUNT_EXPLICIT_RE.search(peer_text))
         or (facts.broker == "exness" and latest_typed_denied)
@@ -2167,16 +2312,21 @@ def _plan_lunar_turn_inner(
         verified = verifier(facts.broker, latest_mt5)
         if verified is True:
             if facts.intent == "vip":
-                reply = (
-                    f"ยืนยันบัญชี {latest_mt5} ภายใต้พาร์ทเนอร์เรียบร้อยครับ\n"
-                    f"แอดไลน์ไอดี {v['line_oa_basic_id']} แจ้งเลข MT5 นี้เพื่อรับทางเข้าห้องวงในของช่อง {ch_defaults['brand_name']} ได้เลยครับ"
+                reply_bubbles = (
+                    f"ยืนยันบัญชี {latest_mt5} ภายใต้พาร์ทเนอร์เรียบร้อยนะครับ",
+                    f"แอดไลน์ไอดี {v['line_oa_basic_id']} แล้วแจ้งเลข MT5 นี้เพื่อรับทางเข้าห้องวงในของช่อง {ch_defaults['brand_name']} ได้เลยครับ",
+                    "ติดตรงไหนทักหาผมได้ตลอดครับ",
                 )
             else:
-                reply = f"ยืนยันบัญชี {latest_mt5} เรียบร้อยครับ บัญชีนี้อยู่ในระบบรับรีเบตแล้ว ใช้เทรดได้เลยครับ"
+                reply_bubbles = (
+                    f"ยืนยันบัญชี {latest_mt5} เรียบร้อยนะครับ",
+                    "บัญชีนี้อยู่ในระบบรับรีเบตแล้ว เริ่มเทรดได้เลยครับ",
+                )
             return LunarDecision(
                 action="reply",
                 stage="stage5_verified_confirmed",
-                reply_text=reply,
+                reply_text="\n".join(reply_bubbles),
+                bubbles=reply_bubbles,
                 broker=facts.broker,
                 intent=facts.intent or "rebate",
                 mt5_id=latest_mt5,
@@ -2572,7 +2722,7 @@ def _plan_lunar_turn_inner(
             )
         bubbles_mig = (
             'บอท Exness ไม่ขึ้นเมนูเปลี่ยนพาร์ทเนอร์ พิมพ์ "ขอคุยกับเจ้าหน้าที่" ในแชทซัพพอร์ต แจ้งย้ายได้เลยครับ',
-            "ไม่อยากรอ 1-3 วัน สมัคร Exness ด้วยอีเมลใหม่จากลิงก์หน้าโปรไฟล์ช่องได้ครับ ใช้ชื่อ เบอร์ บัตรเดิม ไม่ต้องปิดพอร์ตเก่า ผ่านใน 5 นาทีครับ",
+            "ถ้ายังติดตรงไหน แคปหน้าจอแชทในแอป Exness ส่งมาให้ผมช่วยไล่ดูไปพร้อมกันได้เลยครับ",
         )
         return LunarDecision(
             action="reply",
@@ -2890,6 +3040,8 @@ def plan_lunar_followup(
         if (
             SPONSOR_OR_HUMAN_RE.search(last_peer_text)
             or THANKS_CLOSURE_RE.match(last_peer_text)
+            or is_resolved_thank_you_turn(last_peer_text)
+            or is_warm_closing_reply(turns[-1].text)
             or is_money_missing(last_peer_text)
             or is_about_own_team(last_peer_text)
         ):
@@ -2902,6 +3054,10 @@ def plan_lunar_followup(
                 facts=facts_summary,
             )
 
+    last_blocker = detect_last_blocker(turns)
+    if last_blocker:
+        facts_summary["last_blocker"] = last_blocker
+
     if followup_count == 0:
         if elapsed_hours < 24.0:
             return LunarDecision(
@@ -2912,7 +3068,9 @@ def plan_lunar_followup(
                 intent=facts.intent or "",
                 facts=facts_summary,
             )
-        if facts.steps_already_sent:
+        if last_blocker in ("exness_missing_confirmation_email", "broker_support_pending"):
+            reply = COPILOT_FOLLOWUP_LAST_BLOCKER
+        elif facts.steps_already_sent:
             reply = "เป็นไงบ้างครับ ติดขั้นตอนไหนหรือทำไม่เป็น แจ้งได้เลยนะครับ"
         else:
             reply = "สะดวกเทรดโบรกไหน หรือมีพอร์ตอยู่แล้วแจ้งผมทิ้งไว้ได้เลยนะครับ เดี๋ยวช่วยเช็กสิทธิ์ให้ครับ"

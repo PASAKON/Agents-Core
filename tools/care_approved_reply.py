@@ -156,6 +156,119 @@ def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {str(r[1]) for r in rows}
 
 
+def _find_customer_ids_for_name(conn: sqlite3.Connection, norm_name: str) -> set[str]:
+    matched_cids: set[str] = set()
+    lookup_specs = (
+        ("care_queue", ("customer_id",), ("display_name",)),
+        ("care_followups", ("customer_id",), ("display_name",)),
+        ("care_outbox", ("recipient_id",), ("recipient_display_name",)),
+        (
+            "care_messages",
+            ("customer_id", "recipient_id"),
+            ("display_name", "customer_name", "recipient_display_name"),
+        ),
+        ("care_escalations", ("customer_id",), ("display_name", "customer_name", "recipient_display_name")),
+    )
+    for tbl, id_candidates, name_candidates in lookup_specs:
+        cols = _table_columns(conn, tbl)
+        if not cols:
+            continue
+        id_col = next((c for c in id_candidates if c in cols), None)
+        name_col = next((c for c in name_candidates if c in cols), None)
+        if not id_col or not name_col:
+            continue
+        for r_id, r_name in conn.execute(f"SELECT {id_col}, {name_col} FROM {tbl}").fetchall():
+            if _norm_display_name(r_name) == norm_name and str(r_id or "").strip():
+                matched_cids.add(str(r_id).strip())
+    return matched_cids
+
+
+def _persist_sent_oa_reply(
+    db_path: Path | None,
+    display_name: str,
+    texts: list[str],
+    *,
+    account: str,
+    claim_dir: Path | None = None,
+    sent_at: str | None = None,
+) -> dict[str, Any]:
+    """Best-effort record SENT CEO-approved OA bubbles in `approved/<key>/sent.json` AND `care_outbox`.
+
+    Never raises and never alters `"SENT N of N"`.
+    """
+    now_iso = sent_at or datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    clean_texts = [str(t or "") for t in texts if str(t or "").strip()]
+    saved_json = False
+    inserted_outbox = False
+    customer_id = ""
+    if claim_dir is not None and clean_texts:
+        try:
+            claim_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            payload = {
+                "account": str(account or ""),
+                "name": str(display_name or ""),
+                "texts": clean_texts,
+                "sent_at": now_iso,
+                "source": "care_approved_reply",
+            }
+            tmp = claim_dir / "sent.json.tmp"
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(claim_dir / "sent.json")
+            saved_json = True
+        except OSError:
+            pass
+
+    norm_name = _norm_display_name(display_name)
+    if norm_name and clean_texts and db_path is not None and Path(db_path).is_file():
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(str(db_path), timeout=10.0)
+            out_cols = _table_columns(conn, "care_outbox")
+            if out_cols and {"recipient_id", "payload_json"} <= out_cols:
+                matched_cids = sorted(_find_customer_ids_for_name(conn, norm_name))
+                if matched_cids:
+                    customer_id = matched_cids[0]
+                    payload_json = json.dumps(
+                        {"messages": [{"type": "text", "text": t} for t in clean_texts]},
+                        ensure_ascii=False,
+                    )
+                    row_data: dict[str, Any] = {
+                        "recipient_id": customer_id,
+                        "payload_json": payload_json,
+                    }
+                    if "recipient_display_name" in out_cols:
+                        row_data["recipient_display_name"] = display_name.strip()
+                    if "status" in out_cols:
+                        row_data["status"] = "sent"
+                    if "sent_at" in out_cols:
+                        row_data["sent_at"] = now_iso
+                    if "created_at" in out_cols:
+                        row_data["created_at"] = now_iso
+                    if "updated_at" in out_cols:
+                        row_data["updated_at"] = now_iso
+                    if "source" in out_cols:
+                        row_data["source"] = "care_approved_reply"
+                    if "idempotency_key" in out_cols:
+                        idem = hashlib.sha256(
+                            f"approved:{account}:{customer_id}:{now_iso}:{payload_json}".encode("utf-8")
+                        ).hexdigest()[:24]
+                        row_data["idempotency_key"] = f"approved-{idem}"
+                    cols_sql = ", ".join(row_data.keys())
+                    marks = ", ".join("?" for _ in row_data)
+                    with conn:
+                        conn.execute(
+                            f"INSERT INTO care_outbox ({cols_sql}) VALUES ({marks})",
+                            tuple(row_data.values()),
+                        )
+                    inserted_outbox = True
+        except Exception:  # noqa: BLE001 -- best-effort persistence must never break SENT status
+            pass
+        finally:
+            if conn is not None:
+                conn.close()
+    return {"saved_json": saved_json, "inserted_outbox": inserted_outbox, "customer_id": customer_id}
+
+
 def _resolve_pending_oa_escalations(db_path: Path, display_name: str) -> int:
     """Best-effort resolve pending `care_escalations` rows for `display_name` after an OA reply is SENT.
 
@@ -184,27 +297,7 @@ def _resolve_pending_oa_escalations(db_path: Path, display_name: str) -> int:
 
         matched_cids: set[str] = set()
         if "customer_id" in esc_cols:
-            lookup_specs = (
-                ("care_queue", ("customer_id",), ("display_name",)),
-                ("care_followups", ("customer_id",), ("display_name",)),
-                ("care_outbox", ("recipient_id",), ("recipient_display_name",)),
-                (
-                    "care_messages",
-                    ("customer_id", "recipient_id"),
-                    ("display_name", "customer_name", "recipient_display_name"),
-                ),
-            )
-            for tbl, id_candidates, name_candidates in lookup_specs:
-                cols = _table_columns(conn, tbl)
-                if not cols:
-                    continue
-                id_col = next((c for c in id_candidates if c in cols), None)
-                name_col = next((c for c in name_candidates if c in cols), None)
-                if not id_col or not name_col:
-                    continue
-                for r_id, r_name in conn.execute(f"SELECT {id_col}, {name_col} FROM {tbl}").fetchall():
-                    if _norm_display_name(r_name) == norm_name and str(r_id or "").strip():
-                        matched_cids.add(str(r_id).strip())
+            matched_cids = _find_customer_ids_for_name(conn, norm_name)
 
         direct_name_cols = [
             c for c in ("display_name", "customer_name", "recipient_display_name") if c in esc_cols
@@ -312,6 +405,13 @@ def run_oa(a: argparse.Namespace, state: Path) -> str:
             page.locator(SEARCH).first.fill("")
     if not a.check and result.startswith("SENT "):
         db_path = getattr(pf, "runtime_db_path", None) or getattr(pf, "default_db_path", None)
+        _persist_sent_oa_reply(
+            Path(db_path) if db_path else None,
+            a.name,
+            list(a.text),
+            account=a.account,
+            claim_dir=state / key,
+        )
         if db_path:
             _resolve_pending_oa_escalations(Path(db_path), a.name)
     return result

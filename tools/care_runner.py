@@ -65,7 +65,13 @@ from lib.care.spend_handoff import SpendHaltedError, notify_spend_handoff_once  
 from lib.care.pipeline import CareGate, TH  # noqa: E402
 from tools import care_inbox, care_outbox  # noqa: E402
 from tools.bl_dm.lunar import (  # noqa: E402
+    BARE_ACK_RE as _DM_BARE_ACK_RE,
+    WARM_CLOSING_OA as _WARM_CLOSING_OA,
     _extract_mt5_id as _extract_supported_mt5_id,
+    apply_polite_cadence as _apply_polite_cadence,
+    is_resolved_thank_you_turn as _is_resolved_thank_you_turn,
+    is_warm_closing_reply as _is_warm_closing_reply,
+    split_into_short_phone_bubbles as _split_short_phone_bubbles,
     trim_to_one_question as _trim_to_one_question,
 )
 from tools.bl_line_oa.engine import (  # noqa: E402
@@ -315,8 +321,9 @@ def _plan_mpk_wave1_cta_turn(
             "action": "reply",
             "confidence": 1.0,
             "bubbles": [
-                "ยืนยันพอร์ตภายใต้ MYPASAKON เรียบร้อยครับ ตอนนี้เปิดสิทธิ์ Starter Preview ให้แล้ว",
-                "ออกไม้แรก 0.01 lot ระบบปลดล็อก Indicator คู่ (MoonRush V2 + MoonFlow SMC) พร้อม E-Book และมินิคอร์สเต็มให้อัตโนมัติครับ",
+                "ยืนยันพอร์ตภายใต้ MYPASAKON เรียบร้อยนะครับ",
+                "ตอนนี้เปิดสิทธิ์ Starter Preview ให้แล้วครับ",
+                "ออกไม้แรก 0.01 lot ระบบปลดล็อก MoonRush V2 + MoonFlow SMC พร้อม E-Book และมินิคอร์สเต็มให้อัตโนมัติครับ",
             ],
             "reason": "mpk_wave1_verified_0_lot",
             "_provider": "deterministic",
@@ -327,7 +334,8 @@ def _plan_mpk_wave1_cta_turn(
             "action": "reply",
             "confidence": 1.0,
             "bubbles": [
-                "ยืนยันพอร์ตที่มีการเทรดเรียบร้อยครับ พร้อมปลดล็อก MoonRush V2, MoonFlow SMC, E-Book ฉบับเต็ม และมินิคอร์สให้ได้เลยครับ",
+                "ยืนยันพอร์ตที่มีการเทรดเรียบร้อยนะครับ",
+                "พร้อมปลดล็อก MoonRush V2, MoonFlow SMC, E-Book ฉบับเต็ม และมินิคอร์สให้ได้เลยครับ",
             ],
             "reason": "mpk_wave1_active_traded",
             "_provider": "deterministic",
@@ -1532,12 +1540,13 @@ def _build_channel_prompts(
             f"   - Exness Partner Change Link: {pc['exness_partner_link']} - send this link alone, never with the number\n"
             f"   - Exness Partner ID, ONLY when the customer says the form refused the link: {pc['exness_partner_id']}\n"
             f"   - Channel Bio Hub: {pc['bio_link']}\n"
-            "3. Format: 1 to 4 short bubbles max (phone-readable: 1-2 short lines, about 55-65 Thai chars max per bubble without links; full meaning kept, no filler), `<= 1` question total, polite male `ครับ` voice, "
+            "3. Format: 1 to 4 short bubbles max (phone-readable: 1-2 short lines, about 55-65 Thai chars max per bubble without links; split 3-sentence verification confirmations into 2-3 short bubbles), `<= 1` question total, polite male cadence (lead bubble 1 softly with `นะครับ`, then normal `ครับ` on later bubbles), "
             "0 emojis, 0 markdown, 0 `%` or dollar/baht amounts. Standalone partner code/ID goes in its own bubble.\n"
-            "4. ZERO GUESSING RULE: If the customer asks an untaught policy question, submits an MT4/MT5 account number for verification, "
+            "4. CO-PILOT SUB-GOAL RULE: NEVER brush off a stuck customer by telling them to register a new email (`สมัครอีเมลใหม่`/`เปิดอีเมลใหม่`). When a broker confirmation email is missing, act as a co-pilot (เพื่อนคู่คิด): ask them to check Junk/Spam first, ask for a screenshot of the Exness app request, and follow up on that exact blocker.\n"
+            "5. ZERO GUESSING RULE: If the customer asks an untaught policy question, submits an MT4/MT5 account number for verification, "
             "asks about missing rebate / back-pay, sends an image/slip you cannot deterministically answer from the skill, "
             "or you are < 0.80 confident, return `action: \"escalate\"` with `confidence: 0.0` and a concise `reason`.\n"
-            "5. TEXT-ONLY CHANNEL: NEVER promise to send a picture, screenshot, slip, or review image (e.g. `เดี๋ยวส่งรูปให้ดู`); this automated reply path sends text only.\n\n"
+            "6. TEXT-ONLY CHANNEL: NEVER promise to send a picture, screenshot, slip, or review image (e.g. `เดี๋ยวส่งรูปให้ดู`); this automated reply path sends text only.\n\n"
             f"=== LuNar Chat Closing Standard ===\n{rules_md}"
         )
     else:
@@ -1567,7 +1576,8 @@ def _build_channel_prompts(
             "- If the customer gives an MT4/MT5 ID for verification/back-pay (Case B), sends QR/trade screenshots (Case D/E), or asks anything requiring COO/CEO review, return `action: \"escalate\"` WITH 1 polite holding-ack bubble in `bubbles` (e.g. `[\"ได้รับเลขบัญชีแล้วครับ เดี๋ยวแอดมินตรวจสอบแผนรีเบตให้นะครับ\"]` or `[\"ขอเช็คให้ก่อนนะครับ\"]`) so the customer is never left in silence.\n"
             "- NEVER return `action: \"skip\"` when Prior Thread History has 0 outbound admin messages (new friend).\n"
             "- Never include `%`, concrete money figures (`$`, `บาท`, `USD`, `THB`), payout promises, or markdown in `bubbles`.\n"
-            "- Format: keep replies phone-readable — 1-2 short lines per bubble, about 55-65 Thai chars max without links, full meaning kept, no filler.\n"
+            "- Format: keep replies phone-readable — split 3-sentence verification confirmations into 2-3 short bubbles (about 55-65 Thai chars max without links), leading bubble 1 with `นะครับ` and later bubbles with `ครับ`.\n"
+            "- CO-PILOT SUB-GOAL RULE: NEVER brush off a stuck customer by telling them to register a new email (`สมัครอีเมลใหม่`/`เปิดอีเมลใหม่`); check Junk/Spam first, ask for a screenshot, and troubleshoot step-by-step.\n"
             "- TEXT-ONLY CHANNEL: Never promise to send a picture, screenshot, slip, or review image; this automated reply path sends text only.\n\n"
             f"=== CARE_Rules_MoonieX ===\n{rules_md}"
         )
@@ -1769,6 +1779,55 @@ def invoke_care_llm_turn(
                 "reason": "bare_sticker_silent",
                 "_provider": "deterministic",
                 "_model_used": "deterministic:bare_sticker_silent",
+            }
+
+    # 31 Dec 2026 CEO Coaching (#162 Q-20261231-0516-2d69): warm 1-bubble closing on resolved/thank-you
+    # turns with anti-loop guard so a trailing "ครับ"/"ขอบคุณครับ" after our warm closing stays silent.
+    if not media_files and not gate_error_feedback and has_prior_out:
+        trailing_texts: list[str] = []
+        last_out_text = ""
+        for m in reversed(chron_msgs):
+            if str(m.get("direction") or "") == "out":
+                last_out_text = str(m.get("text") or "").strip()
+                break
+            t_in = str(m.get("text") or "").strip()
+            if t_in:
+                trailing_texts.append(t_in)
+        trailing_texts.reverse()
+        if not last_out_text:
+            for hm in reversed(list(history_data.get("messages") or history_data.get("oa_messages") or ())):
+                if isinstance(hm, Mapping) and str(hm.get("direction") or hm.get("side") or "") in ("out", "self"):
+                    cand_out = str(hm.get("text") or "").strip()
+                    if cand_out:
+                        last_out_text = cand_out
+                        break
+        joined_trailing = " ".join(trailing_texts).strip()
+        if joined_trailing and _is_resolved_thank_you_turn(joined_trailing):
+            if _is_warm_closing_reply(last_out_text):
+                return {
+                    "action": "skip",
+                    "confidence": 1.0,
+                    "bubbles": [],
+                    "reason": "already_closed_ack",
+                    "_provider": "deterministic",
+                    "_model_used": "deterministic:already_closed_ack",
+                }
+            return {
+                "action": "reply",
+                "confidence": 1.0,
+                "bubbles": [_WARM_CLOSING_OA],
+                "reason": "warm_closing_resolved",
+                "_provider": "deterministic",
+                "_model_used": "deterministic:warm_closing_resolved",
+            }
+        if joined_trailing and _is_warm_closing_reply(last_out_text) and _DM_BARE_ACK_RE.match(joined_trailing):
+            return {
+                "action": "skip",
+                "confidence": 1.0,
+                "bubbles": [],
+                "reason": "already_closed_ack",
+                "_provider": "deterministic",
+                "_model_used": "deterministic:already_closed_ack",
             }
 
     # `#156` Deterministic 0-token `ชีททอง1` PDF delivery & MYPASAKON (`QPHQ7`/`111153708`/`45775`) attribution
@@ -2046,6 +2105,12 @@ def invoke_care_llm_turn(
                 "bubbles": [opener],
                 "reason": "new_friend_first_turn_greeting",
             }
+    if dec.get("action") == "reply" and dec.get("bubbles"):
+        raw_bubbles = list(dec["bubbles"])
+        joined_b = "\n".join(str(b or "") for b in raw_bubbles)
+        if any(tok in joined_b for tok in ("ตรวจสอบแล้ว", "ยืนยันบัญชี", "ยืนยันพอร์ต", "ผูกพาร์ทเนอร์เรียบร้อย")):
+            split_b = _split_short_phone_bubbles(raw_bubbles, max_bubbles=3, max_chars=80)
+            dec = {**dec, "bubbles": _apply_polite_cadence(split_b)}
     return dec
 
 

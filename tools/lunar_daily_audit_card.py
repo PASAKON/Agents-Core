@@ -600,8 +600,53 @@ def _extract_outbox_media(payload_json: Any, turn_index: int) -> list[dict[str, 
     return out
 
 
-def load_care_threads(channel: str, db_path: Path, *, since: datetime, now: datetime) -> list[dict[str, Any]]:
-    """Load recent 24h LINE OA threads from a Care SQLite DB (read-only)."""
+_CHANNEL_ACCOUNT_MAP = {
+    "@484hmkqs": "black_liquidity",
+    "@black_liquidity": "black_liquidity",
+    "@mooniex": "mooniex",
+    "@mypasakon": "mypasakon",
+}
+_OUTBOUND_ROLES = frozenset({"out", "outbound", "self", "bot", "lunar", "assistant", "admin"})
+DEFAULT_APPROVED_DIR = HQ / "Work" / "MoonieXCare" / "approved"
+
+
+def _norm_name_key(raw: Any) -> str:
+    return " ".join(str(raw or "").split()).strip().casefold()
+
+
+def _dedupe_turn_list(msgs: list[dict[str, Any]], *, window_s: float = 60.0) -> list[dict[str, Any]]:
+    """Deduplicate identical `(role, normalized_text)` turns within ±`window_s` seconds."""
+    ordered = sorted(msgs, key=lambda m: str(m.get("ts") or ""))
+    kept: list[dict[str, Any]] = []
+    for msg in ordered:
+        role = str(msg.get("role") or "")
+        norm_txt = " ".join(str(msg.get("text") or "").split())
+        ts_dt = _parse_ts(msg.get("ts"))
+        dup = False
+        for prev in reversed(kept):
+            if str(prev.get("role") or "") != role:
+                continue
+            prev_txt = " ".join(str(prev.get("text") or "").split())
+            if prev_txt != norm_txt:
+                continue
+            prev_dt = _parse_ts(prev.get("ts"))
+            if ts_dt is None or prev_dt is None or abs((ts_dt - prev_dt).total_seconds()) <= window_s:
+                dup = True
+                break
+        if not dup:
+            kept.append(msg)
+    return kept
+
+
+def load_care_threads(
+    channel: str,
+    db_path: Path,
+    *,
+    since: datetime,
+    now: datetime,
+    approved_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Load recent 24h LINE OA threads from a Care SQLite DB (read-only), merging approved sent.json."""
     if not db_path.is_file():
         return []
     out: list[dict[str, Any]] = []
@@ -613,14 +658,25 @@ def load_care_threads(channel: str, db_path: Path, *, since: datetime, now: date
         tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         by_cust: dict[str, list[dict[str, Any]]] = defaultdict(list)
         media_by_cust: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        name_to_cids: dict[str, set[str]] = defaultdict(set)
         esc_custs: set[str] = set()
         if "care_escalations" in tables:
-            for er in conn.execute("SELECT DISTINCT customer_id FROM care_escalations").fetchall():
-                esc_custs.add(str(er["customer_id"] or ""))
+            e_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(care_escalations)").fetchall()}
+            e_sel = "customer_id" + (", display_name" if "display_name" in e_cols else "")
+            for er in conn.execute(f"SELECT {e_sel} FROM care_escalations").fetchall():
+                cid_e = str(er["customer_id"] or "").strip()
+                if cid_e:
+                    esc_custs.add(cid_e)
+                    if "display_name" in e_cols and er["display_name"]:
+                        name_to_cids[_norm_name_key(er["display_name"])].add(cid_e)
         if "care_queue" in tables:
             q_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(care_queue)").fetchall()}
-            q_sql = "SELECT customer_id, text, received_at" + (", media" if "media" in q_cols else "") + \
-                    " FROM care_queue WHERE received_at >= ? ORDER BY received_at ASC LIMIT 200"
+            extra_q = [c for c in ("media", "display_name") if c in q_cols]
+            q_sql = (
+                "SELECT customer_id, text, received_at"
+                + (", " + ", ".join(extra_q) if extra_q else "")
+                + " FROM care_queue WHERE received_at >= ? ORDER BY received_at ASC LIMIT 200"
+            )
             for r in conn.execute(q_sql, (_iso_utc(since),)).fetchall():
                 cid_s = str(r["customer_id"])
                 txt = redact_pii(r["text"])
@@ -628,13 +684,23 @@ def load_care_threads(channel: str, db_path: Path, *, since: datetime, now: date
                     by_cust[cid_s].append({"role": "customer", "text": txt, "ts": str(r["received_at"] or "")})
                 if "media" in q_cols and r["media"]:
                     media_by_cust[cid_s].extend(_extract_media_attachments(r["media"], max(0, len(by_cust[cid_s]) - 1)))
+                if "display_name" in q_cols and r["display_name"]:
+                    name_to_cids[_norm_name_key(r["display_name"])].add(cid_s)
+            if "display_name" in q_cols:
+                for nr in conn.execute("SELECT DISTINCT customer_id, display_name FROM care_queue").fetchall():
+                    if nr["customer_id"] and nr["display_name"]:
+                        name_to_cids[_norm_name_key(nr["display_name"])].add(str(nr["customer_id"]).strip())
         if "care_outbox" in tables:
+            o_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(care_outbox)").fetchall()}
+            extra_o = ", recipient_display_name" if "recipient_display_name" in o_cols else ""
             for r in conn.execute(
-                "SELECT recipient_id, payload_json, sent_at, created_at FROM care_outbox "
+                f"SELECT recipient_id, payload_json, sent_at, created_at{extra_o} FROM care_outbox "
                 "WHERE created_at >= ? ORDER BY created_at ASC LIMIT 200",
                 (_iso_utc(since),),
             ).fetchall():
                 cid_s = str(r["recipient_id"])
+                if extra_o and r["recipient_display_name"]:
+                    name_to_cids[_norm_name_key(r["recipient_display_name"])].add(cid_s)
                 txt = redact_pii(_extract_outbox_text(r["payload_json"]))
                 if txt:
                     by_cust[cid_s].append({
@@ -645,19 +711,76 @@ def load_care_threads(channel: str, db_path: Path, *, since: datetime, now: date
                 media_by_cust[cid_s].extend(
                     _extract_outbox_media(r["payload_json"], max(0, len(by_cust[cid_s]) - 1))
                 )
+        for tbl_name in ("care_messages", "care_turns"):
+            if tbl_name not in tables:
+                continue
+            m_cols = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({tbl_name})").fetchall()}
+            cid_col = next((c for c in ("customer_id", "recipient_id") if c in m_cols), None)
+            role_col = next((c for c in ("direction", "role", "side") if c in m_cols), None)
+            txt_col = next((c for c in ("text", "body", "content") if c in m_cols), None)
+            ts_col = next((c for c in ("sent_at", "created_at", "ts") if c in m_cols), None)
+            name_col = next((c for c in ("display_name", "customer_name", "recipient_display_name") if c in m_cols), None)
+            if not (cid_col and role_col and txt_col and ts_col):
+                continue
+            sel = [cid_col, role_col, txt_col, ts_col] + ([name_col] if name_col else [])
+            for mr in conn.execute(
+                f"SELECT {', '.join(sel)} FROM {tbl_name} WHERE {ts_col} >= ? ORDER BY {ts_col} ASC LIMIT 300",
+                (_iso_utc(since),),
+            ).fetchall():
+                cid_s = str(mr[cid_col] or "").strip()
+                if not cid_s:
+                    continue
+                if name_col and mr[name_col]:
+                    name_to_cids[_norm_name_key(mr[name_col])].add(cid_s)
+                if str(mr[role_col] or "").strip().lower() not in _OUTBOUND_ROLES:
+                    continue
+                txt = redact_pii(mr[txt_col])
+                if txt:
+                    by_cust[cid_s].append({"role": "lunar", "text": txt, "ts": str(mr[ts_col] or "")})
+
+        # Merge CEO-approved replies persisted in approved/<key>/sent.json (covers legacy RUN cards too).
+        eff_approved = approved_dir
+        if eff_approved is None and "MoonieXCare" in str(db_path):
+            eff_approved = DEFAULT_APPROVED_DIR
+        want_account = _CHANNEL_ACCOUNT_MAP.get(channel.strip().lower(), "")
+        if eff_approved is not None and eff_approved.is_dir():
+            for sent_file in sorted(eff_approved.glob("*/sent.json")):
+                if sent_file.is_symlink():
+                    continue
+                rec = _read_json(sent_file, None)
+                if not isinstance(rec, dict):
+                    continue
+                rec_acct = str(rec.get("account") or "").strip().lower()
+                if want_account and rec_acct and rec_acct != want_account:
+                    continue
+                ts_dt = _parse_ts(rec.get("sent_at"))
+                if ts_dt is None or ts_dt < since:
+                    continue
+                matched_cids = sorted(name_to_cids.get(_norm_name_key(rec.get("name")), ()))
+                if not matched_cids:
+                    continue
+                texts = [redact_pii(t) for t in (rec.get("texts") or ()) if redact_pii(t)]
+                if not texts:
+                    continue
+                joined_txt = "\n".join(texts)
+                for cid_s in matched_cids:
+                    by_cust[cid_s].append({"role": "lunar", "text": joined_txt, "ts": _iso_utc(ts_dt)})
+
         for cust_id, msgs in by_cust.items():
-            msgs.sort(key=lambda m: str(m.get("ts") or ""))
-            last_ts = _parse_ts(msgs[-1]["ts"]) or now
+            deduped = _dedupe_turn_list(msgs)
+            if not deduped:
+                continue
+            last_ts = _parse_ts(deduped[-1]["ts"]) or now
             escalated = cust_id in esc_custs
-            silent_after_bot = msgs[-1]["role"] == "lunar" and (now - last_ts).total_seconds() >= 4 * 3600
+            silent_after_bot = deduped[-1]["role"] == "lunar" and (now - last_ts).total_seconds() >= 4 * 3600
             c_score, c_tier, c_reason = compute_confidence(
                 {},
                 escalated=escalated,
                 silent_after_bot=silent_after_bot,
-                turn_count=len(msgs),
-                is_clean_closing=len(msgs) >= 2 and not escalated and not silent_after_bot,
+                turn_count=len(deduped),
+                is_clean_closing=len(deduped) >= 2 and not escalated and not silent_after_bot,
             )
-            window, ctx_sum, tgt_idx, media_att = _enrich_turns_window(msgs, extra_media=media_by_cust.get(cust_id))
+            window, ctx_sum, tgt_idx, media_att = _enrich_turns_window(deduped, extra_media=media_by_cust.get(cust_id))
             out.append({
                 "item_kind": "message",
                 "channel": channel,
@@ -669,13 +792,13 @@ def load_care_threads(channel: str, db_path: Path, *, since: datetime, now: date
                 "confidence_tier": c_tier,
                 "confidence_reason": c_reason,
                 "silent_after_bot": silent_after_bot,
-                "has_first_message": len(msgs) <= 2,
+                "has_first_message": len(deduped) <= 2,
                 "updated_at": _iso_utc(last_ts),
                 "messages": window,
                 "context_summary": ctx_sum,
                 "target_turn_indices": tgt_idx,
                 "media_attachments": media_att,
-                "turn_count": len(msgs),
+                "turn_count": len(deduped),
             })
     except sqlite3.Error:
         return []
