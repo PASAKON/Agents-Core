@@ -15,7 +15,7 @@ Success: `{"ok":true,"result":{...}}`. Failure:
 | op | args | result fields |
 | --- | --- | --- |
 | `list` | `query` (Gmail search, default empty), `limit` (1–50, default 20), optional `page_token` | `messages`: objects with `id`, `thread_id`, `from`, `to`, `subject`, `date`, `snippet`, `labels`, `security_withheld`, `untrusted`; `next_page_token` (null at end), `untrusted` |
-| `read` | `id` | `id`, `thread_id`, `from`, `to`, `cc`, `subject`, `date`, `message_id_header`, `labels`, `body_text`, `truncated`, `attachments`, `security_withheld`, `untrusted` |
+| `read` | `id`, optional `offset` (default 0) | `id`, `thread_id`, `from`, `to`, `cc`, `subject`, `date`, `message_id_header`, `labels`, `body_text` (one page), `next_offset` (null at end), `truncated`, `attachments`, `security_withheld`, `untrusted` |
 | `attachment` | `id`, `att_id` | `filename`, `mime_type`, `size`, `data_b64` |
 | `draft_create` | `to` array, optional `cc` array, `subject`, `reply_to_id`, `attachments`; required `body` text | `draft_id`, `message_id`, `thread_id` |
 | `draft_update` | `draft_id`, any of `to`, `cc`, `subject`, `body`, `attachments` | `draft_id`, `message_id`, `thread_id` |
@@ -24,7 +24,8 @@ Success: `{"ok":true,"result":{...}}`. Failure:
 | `label` | `id`, `add` array, `remove` array | `id`, `labels` |
 
 All list/read/draft-list results carry `untrusted: true`, including items in lists.
-Read attachment descriptors are `{att_id, filename, mime_type, size}`. Draft
+Read attachment descriptors are `{att_id, filename, mime_type, size}`. `att_id` is the
+part number (`part-2`), because Gmail issues a new attachment id on every fetch. Draft
 attachments are `{filename, mime_type, data_b64}`. Attachment output uses standard
 base64; input accepts standard or URL-safe base64. Download cap: 15 MiB decoded,
 checked against metadata and actual bytes. Draft attachments: 10 MiB decoded in
@@ -32,7 +33,8 @@ aggregate, independently of the wire cap. A filename is a basename with separato
 control characters and leading dots removed, at most 120 characters.
 
 Bodies are converted from HTML to text, stripped of zero-width/bidi format controls,
-then limited to 50,000 characters with `truncated`. Security checks examine sender,
+then limited to 50,000 characters with `truncated`. `read` returns that text in pages of
+about 6 KB so the result stays inline in AGY; ask again with `offset` = `next_offset`. Security checks examine sender,
 subject, snippet and the first 2,048 body characters (at least the requested first
 2 KiB for UTF-8). `SECURITY_PATTERNS` is the single English/Thai pattern constant;
 known identity senders are also withheld. Security messages retain headers/IDs and
