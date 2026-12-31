@@ -11,11 +11,12 @@ from tools import drive_privacy as dp
 ME = {"type": "user", "role": "owner"}
 EDITOR = {"type": "user", "role": "writer"}
 LINK = {"type": "anyone", "role": "writer"}
+NAME_ONLY = {"type": "anyone", "role": "reader", "view": "metadata"}     # a limited-access folder under an open one
 
 
 def client(answers: dict):
     def api(url, params=None):
-        assert "permissions" in params["fields"]
+        assert "permissions(type,role,view)" in params["fields"]
         got = answers[url.rsplit("/", 1)[1]]
         if isinstance(got, BaseException):
             raise got
@@ -32,6 +33,12 @@ def client(answers: dict):
     ([ME, {"type": "anyone", "role": "reader"}], True, dp.OPEN),
     ([ME, {"type": "domain", "role": "reader"}], True, dp.OPEN),
     ([ME, {"type": "robot", "role": "reader"}], True, dp.UNKNOWN),
+    ([ME, EDITOR, NAME_ONLY], True, dp.NAMED),
+    ([ME, NAME_ONLY], True, dp.NAMED),           # the name shows, so never "owner only"
+    ([ME, NAME_ONLY], False, dp.NAMED),
+    ([ME, NAME_ONLY, LINK], True, dp.OPEN),
+    ([ME, {"type": "anyone", "role": "reader", "view": "published"}], True, dp.OPEN),
+    ([NAME_ONLY], True, dp.UNKNOWN),
     ([ME], True, dp.UNKNOWN),      # Drive says shared but lists nobody: do not guess
     ([], False, dp.UNKNOWN),
     (None, False, dp.UNKNOWN),

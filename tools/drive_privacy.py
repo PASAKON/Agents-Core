@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-FIELDS = "id,shared,permissions(type,role)"
+FIELDS = "id,shared,permissions(type,role,view)"
 OWNER, NAMED, OPEN, UNKNOWN = "owner_only", "named_people", "open", "unknown"
 
 
@@ -31,12 +31,14 @@ def audience(meta: Any) -> str:
     perms = meta.get("permissions") if isinstance(meta, dict) else None
     if not isinstance(perms, list) or not perms or not all(isinstance(p, dict) for p in perms):
         return UNKNOWN      # Drive leaves the list out when this account may not read it
-    kinds = {p.get("type") for p in perms}
+    # A limited-access folder still lists what its parent shares, as view=metadata: they see its name, not its files.
+    opens = [p for p in perms if p.get("view") != "metadata"]
+    kinds = {p.get("type") for p in opens}
     if kinds & {"anyone", "domain"}:
         return OPEN
-    if not kinds <= {"user", "group"}:
+    if not kinds or not kinds <= {"user", "group"}:
         return UNKNOWN
-    if any(p.get("role") != "owner" for p in perms):
+    if len(opens) != len(perms) or any(p.get("role") != "owner" for p in opens):
         return NAMED
     return OWNER if meta.get("shared") is False else UNKNOWN
 
