@@ -926,6 +926,8 @@ def test_item3_http_503_and_tts_error_keep_room_open_and_release_floor(tmp_path:
     import threading
     import urllib.error
 
+    fallback_done = threading.Event()
+
     class _ScriptedSidecar:
         pid = 888101
 
@@ -945,6 +947,10 @@ def test_item3_http_503_and_tts_error_keep_room_open_and_release_floor(tmp_path:
 
                 def __next__(self):
                     if self._items:
+                        # The next utterance cancels the failed turn, and a cancelled turn stays
+                        # silent, so hold it back until the fallback line has been spoken.
+                        if len(self._items) == 1:
+                            fallback_done.wait(timeout=1.0)
                         return self._items.pop(0)
                     self._done.wait(timeout=0.35)
                     raise StopIteration
@@ -981,6 +987,7 @@ def test_item3_http_503_and_tts_error_keep_room_open_and_release_floor(tmp_path:
     def _fake_tts(text, role, turn_id, out_stream, cancel_event=None, write_lock=None):
         fallback_spoken.append(text)
         bridge_mod._emit_jsonl(out_stream, {"type": "fallback_spoken", "turnId": turn_id}, write_lock=write_lock)
+        fallback_done.set()
         return {"first_audio_ms": 10.0, "chunks": 1, "bytes": 5, "cancelled": False}
 
     sidecar = _ScriptedSidecar([

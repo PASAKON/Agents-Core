@@ -465,7 +465,7 @@ export async function startSidecar(env = process.env) {
   const execTextRaw = String(env.DISCORD_EXEC_TEXT_CHANNEL_ID ?? '').trim();
   const textChannelId = execTextRaw ? assertValidSnowflake(execTextRaw, 'exec_text_channel_id') : channelId;
 
-  const { Client, GatewayIntentBits, PermissionFlagsBits } = await import('discord.js');
+  const { Client, Events, GatewayIntentBits, PermissionFlagsBits } = await import('discord.js');
   const voiceMod = await import('@discordjs/voice');
   const {
     joinVoiceChannel,
@@ -597,7 +597,7 @@ export async function startSidecar(env = process.env) {
     players.set(bot.role, player);
 
     const waitReady = new Promise((resolve, reject) => {
-      client.once('ready', () => resolve(client));
+      client.once(Events.ClientReady, () => resolve(client));
       client.once('error', reject);
     });
     readyPromises.push(Promise.all([client.login(token), waitReady]));
