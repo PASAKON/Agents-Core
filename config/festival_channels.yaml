@@ -1,0 +1,122 @@
+# MoonieX HQ — Scalable Multi-Channel Festival Registry (2027+)
+# Add any new LINE OpenChat group or TikTok channel here — zero engine code edits required.
+# Owner: CMO | Origin: ceo (2026-12-31 13:33 TH)
+
+schema_version: 1
+updated_at: "2026-12-31"
+
+# Shared visual themes (Brand Firewall enforced — never cross-contaminate palettes or logos)
+themes:
+  mooniex_luxury_navy_gold:
+    palette:
+      bg_primary: "#0C1C2B"
+      accent_gold: "#CDAC65"
+      text_primary: "#F8F5EE"
+    logo_path: "/opt/MoonieXHQ/Work/xmas-2026/logo-mark.png"
+    format_line_card: "1080x1350"
+    style_note: "Institutional quiet-luxury midnight navy & champagne gold"
+
+  bl_obsidian_crimson_gold:
+    palette:
+      bg_primary: "#080A0F"
+      accent_crimson: "#EF4444"
+      accent_gold: "#FACC15"
+      text_primary: "#FFFFFF"
+    brand_mark: "BLACK LIQUIDITY"
+    format_line_card: "1080x1350"
+    format_story: "1080x1920"
+    style_note: "Neo-noir obsidian black, crimson pulse & institutional gold"
+
+  mpk_warm_brown_gold:
+    palette:
+      bg_primary: "#1C140E"
+      accent_gold: "#F59E0B"
+      text_primary: "#FDF8F0"
+    brand_mark: "MyPasakon"
+    format_story: "1080x1920"
+    style_note: "Warm walnut editorial studio & amber champagne gold"
+
+# Active LINE OpenChat Groups (posted strictly via Mentor.G / G. via tools/line_group_post.py)
+# Rule: Groups sharing `shared_image_group` reuse 1 brand image, but MUST have 100% distinct text (<85% overlap).
+line_groups:
+  - id: mooniex_vip
+    group_arg: "MoonieX VIP"
+    canonical_title: "(🌙) MoonieX VIP"
+    status: active
+    account: "G."
+    theme: mooniex_luxury_navy_gold
+    shared_image_group: mooniex_main
+    voice_profile: gob_g_vip_senior
+    voice_rules:
+      skill: "CMO_Standard_GobAndG_LineVoice"
+      tone: "อบอุ่นแบบรุ่นพี่เทรดเดอร์ที่อยู่หน้าจอด้วยกัน ขอบคุณพอร์ต active และอวยพรให้คุมวินัยเติบโตไปด้วยกัน"
+      max_bubbles: 3
+      no_https_prefix: true
+      no_rebate_pct: true
+      no_profit_guarantee: true
+
+  - id: mooniex_tradetech
+    group_arg: "MoonieX TradeTech"
+    canonical_title: "(🌙) MoonieX TradeTech"
+    status: active
+    account: "G."
+    theme: mooniex_luxury_navy_gold
+    shared_image_group: mooniex_main
+    voice_profile: gob_g_tradetech_mentor
+    voice_rules:
+      skill: "CMO_Standard_GobAndG_LineVoice"
+      tone: "เป็นกันเอง ชวนพัฒนาสกิลการเทรดอย่างมีระบบสำหรับเพื่อนใหม่และสายเรียนรู้ (คนละประโยคกับ VIP 100%)"
+      max_bubbles: 3
+      no_https_prefix: true
+      no_rebate_pct: true
+      no_profit_guarantee: true
+
+  - id: black_liquidity_group
+    group_arg: "BLACK LIQUIDITY"
+    canonical_title: "BLACK LIQUIDITY | ห้องวงใน & รีวิวคืนสเปรดจริง"
+    status: active
+    account: "G."
+    theme: bl_obsidian_crimson_gold
+    shared_image_group: bl_main
+    voice_profile: bl_insider_desk
+    voice_rules:
+      skill: "CMO_Standard_BlackLiquidity_Script"
+      tone: "กระชับ คม จริงใจแบบห้องวงในสายข้อมูลจริง ขอบคุณที่ช่วยกันเช็กโบรกและต้นทุนเทรด"
+      max_bubbles: 3
+      no_https_prefix: true
+      no_rebate_pct: true
+      no_profit_guarantee: true
+
+  # Example future drop-in slot (keep status: parked until CEO activates):
+  - id: tttm
+    group_arg: "TTTM"
+    canonical_title: "Trade To The Moon"
+    status: parked
+    account: "G."
+    theme: mooniex_luxury_navy_gold
+    shared_image_group: mooniex_main
+    voice_profile: gob_g_tradetech_mentor
+
+# Active TikTok Channels (Story via tools/tiktok_story.py; Tier-1 Video via tools/mooniex_poster.py)
+tiktok_channels:
+  - id: mypasakon
+    account: "mypasakon"
+    display_name: "MyPasakon"
+    status: active
+    theme: mpk_warm_brown_gold
+    brand_hashtag: "#mypasakon"
+    voice_profile: golf_personal_warm
+    story_enabled: true
+    tier1_video_enabled: true
+    default_story_time_th: "09:00"
+
+  - id: black_liquidity
+    account: "black_liquidity"
+    display_name: "Black Liquidity"
+    status: active
+    theme: bl_obsidian_crimson_gold
+    brand_hashtag: "#blackliquidity"
+    voice_profile: bl_insider_sharp
+    story_enabled: true
+    tier1_video_enabled: true
+    default_story_time_th: "09:00"

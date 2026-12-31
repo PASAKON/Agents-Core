@@ -1,0 +1,216 @@
+# MoonieX HQ — 2027 Festival & Market Holiday Content Calendar
+# Owner: CMO | Origin: ceo (2026-12-31 13:33 TH)
+# Tier Policy:
+#   - Tier 1 (Mega / Brand-Identity): LINE Images (all active groups) + TikTok Stories (all active channels) + Special Video Clip (30-60s)
+#     -> Cron wakes CMO at D-3 (08:00 TH); CEO receives /run Review Card >= D-1 (morning)
+#   - Tier 2 (Major Thai & Cultural): LINE Images (all active groups) + TikTok Stories (all active channels), NO Feed Video (protects TikTok niche retention)
+#     -> Cron wakes CMO at D-2 (08:00 TH); CEO receives /run Review Card >= D-1 (morning)
+#   - Tier 3 (Market Trading Holiday): ForexFactory Holiday Warning Card + Mentor.G LINE Alert + Story ONLY (when XAUUSD/USD/CN liquidity is affected)
+#     -> Cron wakes CMO at D-2 (08:00 TH); CEO receives /run Review Card >= D-1 (morning)
+
+schema_version: 1
+year: 2027
+timezone: "Asia/Bangkok"
+cron_check_time_th: "08:00"
+min_review_lead_days: 1
+
+festivals:
+  - id: new_year_2027
+    date: "2027-01-01"
+    name_th: "วันขึ้นปีใหม่ 2570"
+    name_en: "Happy New Year 2027"
+    tier: 1
+    prep_lead_days: 3
+    publish_time_th: "00:00"
+    deliverables: [line_images_all_groups, tiktok_stories_all_channels, video_thankyou_2027_goals]
+    angle_note: "ขอบคุณผู้ติดตามปี 2026 + เป้าหมายและสิ่งที่จะทำให้ชุมชนในปี 2027 (ตลาดปิด 1 ม.ค.)"
+
+  - id: childrens_day_2027
+    date: "2027-01-09"
+    name_th: "วันเด็กแห่งชาติ 2570"
+    name_en: "National Children's Day"
+    tier: 2
+    prep_lead_days: 2
+    publish_time_th: "08:30"
+    deliverables: [line_images_all_groups, tiktok_stories_all_channels]
+    angle_note: "ความรู้การเงินและการวางวินัยตั้งแต่วัยเริ่มเรียนรู้ (ภาพ + Story เท่านั้น)"
+
+  - id: chinese_new_year_2027
+    date: "2027-02-06"
+    name_th: "วันตรุษจีน 2570"
+    name_en: "Chinese New Year 2027"
+    tier: 1
+    prep_lead_days: 3
+    publish_time_th: "08:30"
+    deliverables: [line_images_all_groups, tiktok_stories_all_channels, video_cny_gold_liquidity]
+    angle_note: "ซินเจียยู่อี่ + เตือนสภาพคล่องตลาดจีน Golden Week 5-11 ก.พ. 2027 สำหรับสายเทรดทอง"
+
+  - id: valentines_2027
+    date: "2027-02-14"
+    name_th: "วันวาเลนไทน์"
+    name_en: "Valentine's Day"
+    tier: 2
+    prep_lead_days: 2
+    publish_time_th: "09:00"
+    deliverables: [line_images_all_groups, tiktok_stories_all_channels]
+    angle_note: "รักพอร์ตให้เหมือนรักตัวเอง ตั้ง SL และพักหน้าจอให้คนที่รัก (BL: เตือนภัย Romance/Pig-Butchering Scam)"
+
+  - id: makha_bucha_2027
+    date: "2027-02-21"
+    name_th: "วันมาฆบูชา"
+    name_en: "Makha Bucha Day"
+    tier: 2
+    prep_lead_days: 2
+    publish_time_th: "08:00"
+    deliverables: [line_images_all_groups, tiktok_stories_all_channels]
+    angle_note: "ใจนิ่ง สติมา วินัยการเทรดไม่แกว่งตามอารมณ์ (ภาพ + Story เท่านั้น)"
+
+  - id: good_friday_2027
+    date: "2027-03-26"
+    name_th: "ตลาดโลกปิดวัน Good Friday"
+    name_en: "Good Friday Market Closure"
+    tier: 3
+    prep_lead_days: 2
+    publish_time_th: "09:00"
+    deliverables: [line_images_all_groups, tiktok_stories_all_channels]
+    angle_note: "เตือนตลาด XAUUSD/US/EU ปิดทำการ สเปรดถ่างช่วงเปิดใหม่"
+
+  - id: chakri_day_2027
+    date: "2027-04-06"
+    name_th: "วันจักรี"
+    name_en: "Chakri Memorial Day"
+    tier: 2
+    prep_lead_days: 2
+    publish_time_th: "08:30"
+    deliverables: [line_images_all_groups, tiktok_stories_all_channels]
+    angle_note: "วันหยุดธนาคารไทย ตลาดโลกยังเปิดวิ่งปกติ เตือนเช็กเวลาฝากถอน"
+
+  - id: songkran_2027
+    date: "2027-04-13"
+    name_th: "วันสงกรานต์ 2570"
+    name_en: "Songkran Thai New Year"
+    tier: 1
+    prep_lead_days: 3
+    publish_time_th: "08:30"
+    deliverables: [line_images_all_groups, tiktok_stories_all_channels, video_songkran_travel_portfolio]
+    angle_note: "สวัสดีปีใหม่ไทย เดินทางปลอดภัย + คลิปสั้นวิธีจัดการออเดอร์ก่อนหยุดยาวสงกรานต์"
+
+  - id: labour_day_2027
+    date: "2027-05-01"
+    name_th: "วันแรงงานแห่งชาติ"
+    name_en: "National Labour Day"
+    tier: 2
+    prep_lead_days: 2
+    publish_time_th: "08:30"
+    deliverables: [line_images_all_groups, tiktok_stories_all_channels]
+    angle_note: "ให้กำลังใจคนทำงานประจำที่แบ่งเวลามาเรียนรู้การลงทุนอย่างมีระบบ"
+
+  - id: visakha_bucha_2027
+    date: "2027-05-20"
+    name_th: "วันวิสาขบูชา"
+    name_en: "Visakha Bucha Day"
+    tier: 2
+    prep_lead_days: 2
+    publish_time_th: "08:00"
+    deliverables: [line_images_all_groups, tiktok_stories_all_channels]
+    angle_note: "ภาพสุภาพสงบ ให้สติและกำลังใจสมาชิกทุกห้อง"
+
+  - id: us_independence_2027
+    date: "2027-07-04"
+    name_th: "วันชาติสหรัฐ (ตลาดเมกาปิด)"
+    name_en: "US Independence Day Holiday"
+    tier: 3
+    prep_lead_days: 2
+    publish_time_th: "09:00"
+    deliverables: [line_images_all_groups, tiktok_stories_all_channels]
+    angle_note: "เตือนตลาดสหรัฐปิด/ปิดเร็ว สภาพคล่องทองคำบางช่วงดึก (5 ก.ค. ชดเชย)"
+
+  - id: asahna_bucha_2027
+    date: "2027-07-18"
+    name_th: "วันอาสาฬหบูชาและวันเข้าพรรษา"
+    name_en: "Asahna Bucha & Buddhist Lent"
+    tier: 2
+    prep_lead_days: 2
+    publish_time_th: "08:00"
+    deliverables: [line_images_all_groups, tiktok_stories_all_channels]
+    angle_note: "ภาพสุภาพอวยพรและเตือนวันหยุดยาวธนาคารไทย"
+
+  - id: mothers_day_2027
+    date: "2027-08-12"
+    name_th: "วันแม่แห่งชาติ"
+    name_en: "Thai Mother's Day"
+    tier: 2
+    prep_lead_days: 2
+    publish_time_th: "08:00"
+    deliverables: [line_images_all_groups, tiktok_stories_all_channels]
+    angle_note: "ภาพอบอุ่นโทนสุภาพ อวยพรคุณแม่และครอบครัวสมาชิก"
+
+  - id: china_golden_week_oct_2027
+    date: "2027-10-01"
+    name_th: "วันชาติจีน Golden Week"
+    name_en: "China National Day Golden Week"
+    tier: 3
+    prep_lead_days: 2
+    publish_time_th: "09:00"
+    deliverables: [line_images_all_groups, tiktok_stories_all_channels]
+    angle_note: "ตลาดเซี่ยงไฮ้ปิด 1-7 ต.ค. เตือนสภาพคล่องทองช่วงเอเชีย"
+
+  - id: halloween_2027
+    date: "2027-10-31"
+    name_th: "วันฮาโลวีน"
+    name_en: "Halloween"
+    tier: 2
+    prep_lead_days: 2
+    publish_time_th: "18:00"
+    deliverables: [line_images_all_groups, tiktok_stories_all_channels]
+    angle_note: "ธีมสนุกเข้ากับเทรดเดอร์ (BL: หลอนกว่าผีคือโบรกเถื่อนถอนเงินไม่ได้ / MPK: หลอนกว่าผีคือลืมตั้ง SL)"
+
+  - id: loy_krathong_2027
+    date: "2027-11-14"
+    name_th: "วันลอยกระทง 2570"
+    name_en: "Loy Krathong"
+    tier: 2
+    prep_lead_days: 2
+    publish_time_th: "17:00"
+    deliverables: [line_images_all_groups, tiktok_stories_all_channels]
+    angle_note: "ลอยความผิดพลาดของพอร์ตทิ้งไป เริ่มรอบวินัยใหม่ด้วยกัน"
+
+  - id: us_thanksgiving_2027
+    date: "2027-11-25"
+    name_th: "วันขอบคุณพระเจ้าสหรัฐ (ตลาดเมกาปิด)"
+    name_en: "US Thanksgiving Early Close"
+    tier: 3
+    prep_lead_days: 2
+    publish_time_th: "09:00"
+    deliverables: [line_images_all_groups, tiktok_stories_all_channels]
+    angle_note: "เตือนตลาดสหรัฐปิด + ปิดเร็ว Black Friday ระวังสเปรดทองถ่าง"
+
+  - id: fathers_day_2027
+    date: "2027-12-05"
+    name_th: "วันพ่อแห่งชาติ"
+    name_en: "Thai Father's Day"
+    tier: 2
+    prep_lead_days: 2
+    publish_time_th: "08:00"
+    deliverables: [line_images_all_groups, tiktok_stories_all_channels]
+    angle_note: "ภาพสุภาพอบอุ่น อวยพรคุณพ่อและครอบครัวสมาชิกทุกกลุ่ม"
+
+  - id: christmas_2027
+    date: "2027-12-25"
+    name_th: "วันคริสต์มาส 2027"
+    name_en: "Christmas Day 2027"
+    tier: 1
+    prep_lead_days: 3
+    publish_time_th: "09:00"
+    deliverables: [line_images_all_groups, tiktok_stories_all_channels, video_xmas_yearend_liquidity]
+    angle_note: "อวยพรคริสต์มาส + เตือนตลาดโลกปิดและสภาพคล่องบางสัปดาห์สุดท้ายของปี"
+
+  - id: new_year_eve_2027
+    date: "2027-12-31"
+    name_th: "ส่งท้ายปีเก่า 2027 ต้อนรับปี 2028"
+    name_en: "New Year's Eve 2027 -> 2028"
+    tier: 1
+    prep_lead_days: 3
+    publish_time_th: "00:00"
+    deliverables: [line_images_all_groups, tiktok_stories_all_channels, video_thankyou_2028_goals]
+    angle_note: "ส่งท้ายปี 2027 + คลิปขอบคุณและแผนปี 2028 เตรียมส่งตรวจล่วงหน้า 28-29 ธ.ค."

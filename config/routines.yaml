@@ -57,3 +57,23 @@ entries:
     schedule: hourly
     unit: org-systemd-health.timer
     enabled: true
+
+  - id: cmo-festival-calendar
+    lane: cmo
+    kind: routine
+    origin: ceo
+    order_ref: O-20261231-1344-e936
+    title: "2027 Festival and Market Holiday prep wake (D-3/D-2 -> CEO review >= D-1)"
+    schedule: "08:00 TH"
+    unit: org-cmo-festival-wake.timer
+    enabled: true
+
+  - id: coo-line-group-post-scheduled
+    lane: coo
+    kind: routine
+    origin: ceo
+    order_ref: O-20261231-1344-e936
+    title: Scheduled pre-approved LINE OpenChat post dispatcher
+    schedule: every 1m
+    unit: org-line-group-post-scheduled.timer
+    enabled: true

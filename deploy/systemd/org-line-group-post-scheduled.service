@@ -1,0 +1,20 @@
+[Unit]
+Description=Dispatch due scheduled pre-approved LINE OpenChat posts (Mentor.G)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+UMask=0027
+WorkingDirectory=/opt/MoonieXHQ/Agents/Core
+Environment=HOME=/root
+Environment=PYTHONUNBUFFERED=1
+Environment=ORG_HOST=contabo
+Environment=PYTHONPATH=/opt/MoonieXHQ/Agents/Core
+Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/bin/flock -n /run/org-line-group-post-scheduled.lock /bin/bash /opt/MoonieXHQ/Agents/Core/scripts/hub/with-org-db-env.sh /opt/MoonieXHQ/Agents/Core/.venv/bin/python tools/line_group_post.py drain-scheduled
+TimeoutStartSec=25min
+Nice=10
+CPUQuota=30%
+MemoryMax=384M
