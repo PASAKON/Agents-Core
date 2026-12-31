@@ -1605,6 +1605,110 @@ def check_lipsync_temporal_sync_gate(
     return findings
 
 
+def check_ui_callout_centering_gate(
+    *,
+    spec: dict[str, Any],
+    timeline: dict[str, Any],
+    rule_meta: dict[str, Any],
+    version: str,
+) -> list[dict[str, Any]]:
+    """CEO O-20261231-1245-df34 (Q-20261231-0535-b44a): block off-center highlight boxes, detached pointers, and interior overlap."""
+    try:
+        from tools import ui_callout
+    except ImportError:
+        import ui_callout  # type: ignore[no-redef]
+
+    items: list[tuple[str, dict[str, Any]]] = []
+    for src in (spec, timeline):
+        if not isinstance(src, dict):
+            continue
+        for key in ("ui_callouts", "callout_specs", "callout_manifest"):
+            raw = src.get(key)
+            if isinstance(raw, list):
+                for idx, entry in enumerate(raw):
+                    if isinstance(entry, dict):
+                        items.append((str(entry.get("id") or f"{key}_{idx}"), entry))
+            elif isinstance(raw, dict):
+                nested = raw.get("callouts") if isinstance(raw.get("callouts"), list) else raw.get("items")
+                if isinstance(nested, list):
+                    for idx, entry in enumerate(nested):
+                        if isinstance(entry, dict):
+                            items.append((str(entry.get("id") or f"{key}_{idx}"), entry))
+                elif "target_box" in raw:
+                    items.append((str(raw.get("id") or key), raw))
+
+    if not items:
+        return []
+
+    max_center_offset_px = float(rule_meta.get("max_center_offset_px", 2.5))
+    max_center_offset_pct = float(rule_meta.get("max_center_offset_pct", 3.0))
+    max_anchor_gap_px = float(rule_meta.get("max_anchor_gap_px", 14.0))
+    forbid_interior_overlap = bool(rule_meta.get("forbid_interior_overlap", True))
+    check_safe_zone = bool(rule_meta.get("check_safe_zone", True))
+    owner = str(rule_meta.get("owner") or "cto")
+
+    findings: list[dict[str, Any]] = []
+    checked = 0
+    for label, entry in items:
+        checked += 1
+        img_raw = entry.get("frame_path") or entry.get("image_path")
+        img_arg: Path | None = None
+        if img_raw:
+            cand = Path(str(img_raw))
+            if cand.is_file():
+                img_arg = cand
+        res = ui_callout.verify_callout_spec(
+            img_arg,
+            entry,
+            max_center_offset_px=max_center_offset_px,
+            max_center_offset_pct=max_center_offset_pct,
+            max_anchor_gap_px=max_anchor_gap_px,
+            forbid_interior_overlap=forbid_interior_overlap,
+            check_safe_zone=check_safe_zone,
+        )
+        tr = entry.get("time_range")
+        if not (isinstance(tr, (list, tuple)) and len(tr) == 2):
+            if entry.get("start_s") is not None and entry.get("end_s") is not None:
+                tr = [float(entry["start_s"]), float(entry["end_s"])]
+            else:
+                tr = None
+        if not res["ok"]:
+            findings.append(make_finding(
+                result="BLOCK",
+                rule_id="UI_CALLOUT_CENTERING_GATE",
+                version=version,
+                scope="core",
+                shot_or_layer=label,
+                time_range=tr,
+                expected=(
+                    f"centered target_box (offset<={max_center_offset_px:.1f}px or <={max_center_offset_pct:.1f}%, "
+                    f"symmetric pad<=1px), pointer anchor gap<={max_anchor_gap_px:.1f}px, zero interior overlap"
+                ),
+                actual="; ".join(res["errors"]),
+                method="ui_callout_centering_gate",
+                owner=owner,
+                fix_action=(
+                    "Generate highlight boxes and vector pointers with tools/ui_callout.py "
+                    "(measure | render | verify) instead of hand-guessed coordinates."
+                ),
+            ))
+
+    if checked > 0 and not findings:
+        findings.append(make_finding(
+            result="PASS",
+            rule_id="UI_CALLOUT_CENTERING_GATE",
+            version=version,
+            scope="core",
+            shot_or_layer="ui_callouts",
+            time_range=None,
+            expected="centered target_box, clean vector pointer anchors, zero interior overlap",
+            actual=f"verified {checked} ui callout(s)",
+            method="ui_callout_centering_gate",
+            owner=owner,
+        ))
+    return findings
+
+
 def _boxes_overlap(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> bool:
     ax0, ay0, ax1, ay1 = a
     bx0, by0, bx1, by1 = b
@@ -2880,6 +2984,15 @@ def evaluate_qc(
             version=ver,
             video_path=Path(video_path) if video_path else None,
             run_media_probes=run_media_probes,
+        ))
+
+    uc_meta = rules.get("UI_CALLOUT_CENTERING_GATE") or {}
+    if uc_meta.get("enabled", False):
+        findings.extend(check_ui_callout_centering_gate(
+            spec=sp,
+            timeline=tl_data,
+            rule_meta=uc_meta,
+            version=ver,
         ))
 
     # Extra pluggable detectors (always wrapped fail-closed)

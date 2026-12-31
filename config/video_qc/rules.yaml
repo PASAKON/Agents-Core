@@ -1,7 +1,7 @@
 # Unified Video QC Rule Registry (VQC-1228)
 # Zero-churn owner config: separate rule versions allow deterministic replay & 1-flag rollback.
 schema_version: "video_qc_rules.v1"
-default_rules_version: "1.3.1"
+default_rules_version: "1.3.2"
 
 versions:
   "1.0.0":
@@ -107,3 +107,16 @@ versions:
         min_audio_corr: 0.70
         min_face_corr: 0.65
         forbid_modulo_wrap: true
+  "1.3.2":
+    description: "CEO O-20261231-1245-df34 (Q-20261231-0535-b44a): deterministic UI_CALLOUT_CENTERING_GATE blocking off-center highlight boxes, asymmetric padding, detached pointers, and interior icon/card overlap."
+    inherits: "1.3.1"
+    rules:
+      UI_CALLOUT_CENTERING_GATE:
+        scope: core
+        severity: BLOCK
+        enabled: true
+        owner: cto
+        max_center_offset_px: 2.5
+        max_center_offset_pct: 3.0
+        max_anchor_gap_px: 14.0
+        forbid_interior_overlap: true
