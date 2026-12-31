@@ -851,6 +851,7 @@ class LunarGatewayService:
         crm_store: CentralCrmStore | None = None,
         video_catalog_store: ChannelVideoCatalogStore | None = None,
         video_sync_fn: Callable[..., dict[str, Any]] | None = None,
+        activation_fn: Callable[..., dict[str, Any]] | None = None,
     ) -> None:
         if not api_key or len(api_key.strip()) < 16:
             raise ValueError("api_key must be at least 16 characters")
@@ -879,6 +880,7 @@ class LunarGatewayService:
             sqlite_path=proposals_db.parent / "channel_videos.sqlite3"
         )
         self.video_sync_fn = video_sync_fn
+        self.activation_fn = activation_fn
 
     def _check_auth(self, headers: Mapping[str, str]) -> bool:
         lowered = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
@@ -1210,6 +1212,25 @@ class LunarGatewayService:
                 res = self.xm_lookup_fn(acct, deep=deep_flag)  # type: ignore[call-arg]
             except TypeError:
                 res = self.xm_lookup_fn(acct)
+            return (200 if res.get("ok") else 502), res
+
+        if m in ("GET", "POST") and path == "/internal/lunar/verify-activation":
+            broker = str(
+                (query.get("broker") or [""])[0] if m == "GET" else (payload.get("broker") or "")
+            ).strip().lower()
+            acct = str(
+                (query.get("account") or query.get("account_id") or [""])[0]
+                if m == "GET"
+                else (payload.get("account_id") or payload.get("client_account") or "")
+            ).strip()
+            if broker not in ("xm", "exness"):
+                return 422, {"ok": False, "error": "broker must be 'xm' or 'exness'", "code": "invalid_broker"}
+            if not _ACCOUNT_ID_RE.match(acct):
+                return 422, {"ok": False, "error": "account_id must be 5-14 digits", "code": "invalid_account_id"}
+            from lib.ib_activation import classify_ib_activation
+
+            fn = self.activation_fn or classify_ib_activation
+            res = fn(broker, acct)
             return (200 if res.get("ok") else 502), res
 
         # 3. Settled Customer History & Queue Poll Endpoint
@@ -1633,7 +1654,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--key-file", default=str(DEFAULT_GATEWAY_KEY_FILE))
     p.add_argument("--proposals-db", default=str(DEFAULT_PROPOSALS_DB))
     p.add_argument("--cos-box", "--coo-box", dest="cos_box", default=os.environ.get("LUNAR_COS_BOX") or os.environ.get("LUNAR_COO_BOX", DEFAULT_COS_AGY_BOX))
+    p.add_argument("--verify-activation", nargs=2, metavar=("BROKER", "ACCOUNT_ID"), default=None,
+                   help="read-only 3-state IB activation check (xm|exness <account_id>); prints sanitized JSON and exits")
     args = p.parse_args(argv)
+
+    if args.verify_activation:
+        from lib.ib_activation import classify_ib_activation
+
+        verdict = classify_ib_activation(args.verify_activation[0], args.verify_activation[1])
+        print(json.dumps(verdict, ensure_ascii=False, indent=2))
+        return 0 if verdict.get("ok") else 1
 
     if args.host not in ("127.0.0.1", "localhost", "::1"):
         raise SystemExit(f"Refusing non-loopback bind host {args.host!r} for internal LuNar Gateway")

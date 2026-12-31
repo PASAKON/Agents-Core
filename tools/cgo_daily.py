@@ -1002,6 +1002,29 @@ def build_daily_digest(
         rebate_leads_summary = {"available": False, "path": str(rl_path), "reason": f"missing {rl_name}"}
         missing_data.append({"source": "rebate_leads", "field": rl_name, "reason": f"missing {rl_name}"})
 
+    ibf_name = "ib_activation_funnel.json"
+    ibf_path = daily_dir / ibf_name
+    ibf_data = _read_json(ibf_path)
+    if ibf_data is not None:
+        try:
+            from tools import ib_activation_funnel
+
+            ib_activation_funnel.validate_funnel_artifact(ibf_data)
+            ib_funnel_summary: dict[str, Any] = {
+                "available": True,
+                "path": str(ibf_path),
+                "schema_version": ibf_data.get("schema_version"),
+                "sources": ibf_data.get("sources"),
+                "totals": ibf_data.get("totals"),
+                "by_campaign": ibf_data.get("by_campaign"),
+                "wave1_pilots": ibf_data.get("wave1_pilots"),
+            }
+        except Exception as exc:  # noqa: BLE001 -- never abort digest on invalid funnel artifact
+            ib_funnel_summary = {"available": False, "path": str(ibf_path), "reason": f"invalid:{exc}"}
+            missing_data.append({"source": "ib_activation_funnel", "field": ibf_name, "reason": str(exc)})
+    else:
+        ib_funnel_summary = {"available": False, "path": str(ibf_path), "reason": f"missing {ibf_name}"}
+
     # [e] Knowledge #124 experiments due / 14d unstarted TTL / EVERGREEN_WATCH shield / >3d non-video overdue
     store_dir = _resolve_path(root, str(cfg.get("intel_store_dir") or "state/cgo/store"))
     exp_result: dict[str, Any] = {
@@ -1068,6 +1091,7 @@ def build_daily_digest(
         "exp_evergreen_shielded": exp_result["evergreen_shielded"],
         "top_retention_drops": top_drops,
         "rebate_leads": rebate_leads_summary,
+        "ib_activation_funnel": ib_funnel_summary,
         "missing_data": missing_data,
         "out_of_scope": {
             "competitor_channels": "pending_ceo_list_and_g1",
