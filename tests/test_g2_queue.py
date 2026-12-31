@@ -119,3 +119,68 @@ def test_main_sets_queue_dir_modes(box):
     for sub_name in ("done", "failed", "logs"):
         assert stat.S_IMODE(os.stat(q.WORK / "queue" / sub_name).st_mode) == 0o2755
     assert stat.S_IMODE(os.stat(inbox()[0]).st_mode) == 0o644
+
+
+@pytest.mark.parametrize("by,rc,expect_acl", [("coo", 0, True), ("coo", 1, False), ("cmo", 0, False)])
+def test_coo_transcribe_acl_runs_only_on_success(box, by, rc, expect_acl):
+    assert q.main(["add", "--by", by, "--url", "https://www.tiktok.com/@x/video/123", "--name", "vid-acl"]) == 0
+    out_dir = q.WORK / "transcripts" / "vid-acl"
+    acl_calls, sent = [], []
+
+    def runner(cmd, **kw):
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "transcript.md").write_text("ok\n", encoding="utf-8")
+        return types.SimpleNamespace(returncode=rc)
+
+    def acl_runner(cmd, **kw):
+        acl_calls.append(cmd)
+        assert not sent, "ACL must be applied before notifying COO"
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    ok = q.run_one(inbox()[0], send=lambda *a: sent.append(a), runner=runner, acl_runner=acl_runner)
+    assert ok is (rc == 0)
+    if expect_acl:
+        assert acl_calls == [["setfacl", "-R", "-m", "u:sompong:rX", str(out_dir)]]
+    else:
+        assert acl_calls == []
+
+
+@pytest.mark.parametrize("mode", ["nonzero", "missing_bin"])
+def test_coo_acl_failure_logs_without_failing_job(box, mode, capsys):
+    assert q.main(["add", "--by", "coo", "--url", "https://www.tiktok.com/@x/video/456", "--name", "vid-fail"]) == 0
+    out_dir = q.WORK / "transcripts" / "vid-fail"
+    sent = []
+
+    def runner(cmd, **kw):
+        out_dir.mkdir(parents=True, exist_ok=True)
+        return types.SimpleNamespace(returncode=0)
+
+    def acl_runner(cmd, **kw):
+        if mode == "missing_bin":
+            raise FileNotFoundError("setfacl")
+        return types.SimpleNamespace(returncode=1, stdout="", stderr="operation not supported")
+
+    ok = q.run_one(inbox()[0], send=lambda *a: sent.append(a), runner=runner, acl_runner=acl_runner)
+    assert ok is True
+    assert len(list((q.WORK / "queue" / "done").glob("*.json"))) == 1
+    assert sent and sent[0][0] == "coo"
+    captured = capsys.readouterr().out
+    assert "ACL grant failed" in captured
+
+
+def test_coo_acl_skips_symlink_dir(box, tmp_path, capsys):
+    assert q.main(["add", "--by", "coo", "--url", "https://www.tiktok.com/@x/video/789", "--name", "vid-sym"]) == 0
+    real_dir = tmp_path / "elsewhere"
+    real_dir.mkdir()
+    out_dir = q.WORK / "transcripts" / "vid-sym"
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    out_dir.symlink_to(real_dir)
+    acl_calls = []
+
+    def runner(cmd, **kw):
+        return types.SimpleNamespace(returncode=0)
+
+    ok = q.run_one(inbox()[0], send=lambda *a: None, runner=runner, acl_runner=lambda cmd, **kw: acl_calls.append(cmd))
+    assert ok is True
+    assert acl_calls == []
+    assert "ACL skipped" in capsys.readouterr().out

@@ -188,7 +188,35 @@ def notify(by: str, subject: str, text: str) -> None:
         print(f"letter to {by} failed: {(r.stderr or r.stdout)[-300:]}", flush=True)
 
 
-def run_one(path: Path, send=notify, runner=subprocess.run) -> bool:
+def _grant_coo_read_acl(out_dir: Path, acl_runner=subprocess.run, label: str = "") -> bool:
+    """Grant read-only recursive ACL to sompong after a --by coo job succeeds; never fails the job."""
+    prefix = f"{label}: " if label else ""
+    try:
+        if out_dir.is_symlink() or not out_dir.is_dir():
+            print(f"{prefix}ACL skipped (not a regular directory): {out_dir}", flush=True)
+            return False
+        if not out_dir.resolve().is_relative_to(WORK.resolve()):
+            print(f"{prefix}ACL skipped (outside WORK): {out_dir}", flush=True)
+            return False
+        r = acl_runner(
+            ["setfacl", "-R", "-m", "u:sompong:rX", str(out_dir)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if r.returncode != 0:
+            detail = (r.stderr or r.stdout or f"rc={r.returncode}").strip()[:200]
+            print(f"{prefix}ACL grant failed for {out_dir}: {detail}", flush=True)
+            return False
+        return True
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"{prefix}ACL grant failed for {out_dir}: {type(exc).__name__}: {exc}", flush=True)
+        return False
+
+
+def run_one(path: Path, send=notify, runner=subprocess.run, acl_runner=subprocess.run) -> bool:
     raw: dict = {}
     t0 = time.monotonic()
     log = WORK / "queue" / "logs" / f"{path.stem}.log"
@@ -207,8 +235,11 @@ def run_one(path: Path, send=notify, runner=subprocess.run) -> bool:
     _write(dest_dir / path.name, {**job, "minutes": mins, "error": error[:1500]})
     path.unlink()
     if job.get("by") in ROLES:
+        name = str(job.get("name") or "")
         if job.get("type") == "transcribe":
-            out = WORK / "transcripts" / str(job.get("name") or "")
+            out = WORK / "transcripts" / name
+            if not error and job.get("by") == "coo" and name:
+                _grant_coo_read_acl(out, acl_runner=acl_runner, label=path.stem)
             if error:
                 send(job["by"], f"transcript failed: {job.get('name')}", f"{error[:600]}\nLog: {log}")
             else:
@@ -220,7 +251,9 @@ def run_one(path: Path, send=notify, runner=subprocess.run) -> bool:
                 send(job["by"], f"transcript ready: {job.get('name')}",
                      f"Folder: {out}\n{tail_note} Took {mins} min.")
         else:
-            out = WORK / str(job.get("name") or "")
+            out = WORK / name
+            if not error and job.get("by") == "coo" and name:
+                _grant_coo_read_acl(out, acl_runner=acl_runner, label=path.stem)
             if error:
                 send(job["by"], f"clip breakdown failed: {job.get('name')}", f"{error[:600]}\nLog: {log}")
             else:
