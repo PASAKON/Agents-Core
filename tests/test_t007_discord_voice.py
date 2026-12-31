@@ -304,6 +304,7 @@ def test_breaker5_host_fill_and_systemd_template():
     assert "enable --now" not in runbook
     assert "systemctl enable" not in runbook
     assert "ci --ignore-scripts --omit=dev" in runbook
+    assert "install -d -m 0700 -o root -g root /opt/MoonieXHQ/Agents/Core/state/voice-bridge" in runbook
     assert "visudo -cf" in runbook
     assert "sompong ALL=(root) NOPASSWD: /usr/bin/systemctl start org-discord-voice.service, /usr/bin/systemctl stop org-discord-voice.service, /usr/bin/systemctl is-active org-discord-voice.service" in runbook
     assert "generativelanguage.googleapis.com" in runbook
@@ -1432,10 +1433,10 @@ def test_followup_nonroot_sompong_uses_sudo_n_and_public_status_is_0644_nonsecre
         return orig_read(path)
 
     monkeypatch.setattr(bridge_mod, "read_private_json", _deny_session)
-    assert mgr.status()["state"] == "active"
+    assert mgr.status(euid_fn=lambda: 994, systemctl_fn=_fake_sc)["state"] == "active"
     st_res = mgr.stop_session(euid_fn=lambda: 994, systemctl_fn=_fake_sc)
     assert st_res["ok"] is True
-    assert calls[2] == ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", "org-discord-voice.service"]
+    assert calls[3] == ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", "org-discord-voice.service"]
 
 
 def test_followup_serve_stdio_writes_preflight_error_codes_to_public_status(tmp_path: Path):
@@ -1571,3 +1572,110 @@ def test_followup_dispatch_ready_replies_runs_tts_outside_write_lock(tmp_path: P
     release_tts.set()
     sup_t.join(timeout=2.0)
     assert res_box["res"]["stop_reason"] == "max_session_reached"
+
+
+# --- CTO #1441 Review Regression Tests (Faults 1, 2, 3, 5) ---
+
+def test_fault1_default_bridge_uses_public_status_path_created_at_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import types
+
+    runtime_status = tmp_path / "run" / "org-discord-voice" / "status.json"
+    monkeypatch.delenv("DISCORD_VOICE_PUBLIC_STATUS_PATH", raising=False)
+    monkeypatch.setattr(bridge_mod, "PUBLIC_STATUS_PATH", runtime_status)
+    assert not runtime_status.parent.exists()
+
+    # Construct manager with default bridge dir BEFORE /run/org-discord-voice exists.
+    mgr = bridge_mod.VoiceSessionManager()
+    assert mgr.public_status_path == runtime_status
+
+    def _fake_systemctl(cmd, **_kw):
+        if cmd[-2] == "start":
+            # Runtime dir is created ONLY inside the fake start call (like systemd RuntimeDirectory=).
+            mgr.write_public_status("active", session_id="vs-boot-1")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        if cmd[-2] == "is-active":
+            return types.SimpleNamespace(returncode=0, stdout="active\n", stderr="")
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    res = mgr.start_session(
+        wait_s=1.0,
+        poll_interval_s=0.01,
+        euid_fn=lambda: 0,
+        systemctl_fn=_fake_systemctl,
+        sleep_fn=lambda _s: None,
+    )
+    assert res["ok"] is True
+    assert res["state"] == "active"
+    assert res["status"]["session_id"] == "vs-boot-1"
+
+
+def test_fault2_start_ignores_stale_preflight_errors_when_unit_dies_before_writing(tmp_path: Path):
+    import types
+
+    pub = tmp_path / "run" / "status.json"
+    mgr = bridge_mod.VoiceSessionManager(tmp_path / "b-stale", public_status_path=pub)
+    mgr.write_public_status("preflight_failed", preflight_errors=["host_disk_high: 90.5%"])
+
+    def _die_without_writing(cmd, **_kw):
+        if cmd[-2] == "start":
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        if cmd[-2] == "is-active":
+            return types.SimpleNamespace(returncode=3, stdout="failed\n", stderr="")
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    res = mgr.start_session(
+        wait_s=1.0,
+        poll_interval_s=0.01,
+        euid_fn=lambda: 0,
+        systemctl_fn=_die_without_writing,
+        sleep_fn=lambda _s: None,
+    )
+    assert res["ok"] is False
+    assert res["reason"] == "unit_exited"
+    assert res["errors"] == []
+
+
+def test_fault3_status_verifies_unit_is_active_after_oom_or_sigkill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import types
+
+    pub = tmp_path / "run" / "status.json"
+    mgr = bridge_mod.VoiceSessionManager(tmp_path / "b-oom", public_status_path=pub)
+    mgr.write_public_status("active", session_id="vs-oom")
+
+    orig_read = bridge_mod.read_private_json
+
+    def _deny_session(path: Path):
+        if Path(path) == mgr.session_path:
+            raise PermissionError("Permission denied")
+        return orig_read(path)
+
+    monkeypatch.setattr(bridge_mod, "read_private_json", _deny_session)
+    dead = mgr.status(
+        euid_fn=lambda: 994,
+        systemctl_fn=lambda *_a, **_k: types.SimpleNamespace(returncode=3, stdout="failed\n", stderr=""),
+    )
+    assert dead["state"] == "stopped"
+    assert dead["stop_reason"] == "unit_not_active"
+    assert dead["alive"] is False
+
+    alive = mgr.status(
+        euid_fn=lambda: 994,
+        systemctl_fn=lambda *_a, **_k: types.SimpleNamespace(returncode=0, stdout="active\n", stderr=""),
+    )
+    assert alive["state"] == "active"
+
+
+def test_fault5_timeout_expired_returns_json_instead_of_traceback(tmp_path: Path):
+    def _timeout(cmd, **_kw):
+        raise subprocess.TimeoutExpired(cmd, timeout=5)
+
+    mgr = bridge_mod.VoiceSessionManager(tmp_path / "b-to", public_status_path=tmp_path / "run" / "status.json")
+    assert mgr._query_unit_state(euid_fn=lambda: 994, systemctl_fn=_timeout) == "unknown"
+
+    s_res = mgr.start_session(euid_fn=lambda: 994, systemctl_fn=_timeout)
+    assert s_res["ok"] is False
+    assert s_res["reason"] == "systemctl_timeout"
+
+    st_res = mgr.stop_session(euid_fn=lambda: 994, systemctl_fn=_timeout)
+    assert st_res["ok"] is True
+    assert st_res["systemctl_rc"] is None

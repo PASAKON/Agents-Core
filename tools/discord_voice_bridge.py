@@ -1263,6 +1263,8 @@ def _resolve_public_status_path(bridge_dir: Path, environ: Mapping[str, str] | N
     explicit = str(env.get("DISCORD_VOICE_PUBLIC_STATUS_PATH") or "").strip()
     if explicit:
         return Path(explicit)
+    if os.name != "nt" and Path(bridge_dir).resolve() == DEFAULT_BRIDGE_DIR.resolve():
+        return PUBLIC_STATUS_PATH
     if os.name != "nt" and (PUBLIC_STATUS_PATH.exists() or PUBLIC_STATUS_PATH.parent.is_dir()):
         return PUBLIC_STATUS_PATH
     return Path(bridge_dir) / "public_status.json"
@@ -1303,18 +1305,42 @@ class VoiceSessionManager:
         except OSError:
             return None
 
-    def status(self, *, alive_fn: Callable[[int | None], bool] = _pid_alive) -> dict[str, Any]:
+    def status(
+        self,
+        *,
+        alive_fn: Callable[[int | None], bool] = _pid_alive,
+        systemctl_bin: str = SYSTEMCTL_BIN,
+        sudo_bin: str = SUDO_BIN,
+        euid_fn: Callable[[], int] | None = None,
+        systemctl_fn: Callable[..., Any] = subprocess.run,
+        check_unit: bool = True,
+    ) -> dict[str, Any]:
+        def _verify_live(out: dict[str, Any]) -> dict[str, Any]:
+            if check_unit and out.get("state") in ("active", "starting"):
+                unit_state = self._query_unit_state(
+                    systemctl_bin=systemctl_bin,
+                    sudo_bin=sudo_bin,
+                    euid_fn=euid_fn,
+                    systemctl_fn=systemctl_fn,
+                )
+                out["unit_state"] = unit_state
+                if unit_state != "active":
+                    out["state"] = "stopped"
+                    out["stop_reason"] = "unit_not_active"
+                    out["alive"] = False
+            return out
+
         try:
             rec = read_private_json(self.session_path)
         except PermissionError:
             pub = self.read_public_status()
             if pub:
-                return dict(pub)
+                return _verify_live(dict(pub))
             return {"state": "unknown", "unit": self.unit_name, "alive": None, "reason": "permission_denied"}
         if not rec:
             pub = self.read_public_status()
             if pub:
-                return dict(pub)
+                return _verify_live(dict(pub))
             return {"state": "stopped", "pid": None, "sidecar_pid": None, "alive": False, "unit": self.unit_name}
         pid = rec.get("pid")
         spid = rec.get("sidecar_pid")
@@ -1327,7 +1353,7 @@ class VoiceSessionManager:
         out["alive"] = bridge_alive or sidecar_alive
         if out.get("state") in ("starting", "active") and not bridge_alive:
             out["stale"] = True
-        return out
+        return _verify_live(out)
 
     def mark_active(
         self,
@@ -1415,7 +1441,7 @@ class VoiceSessionManager:
         )
         try:
             res = systemctl_fn(cmd, check=False, capture_output=True, text=True, timeout=5)
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             return "unknown"
         return (getattr(res, "stdout", "") or "").strip().lower() or "unknown"
 
@@ -1442,8 +1468,9 @@ class VoiceSessionManager:
         )
         try:
             res = systemctl_fn(cmd, check=False, capture_output=True, text=True, timeout=15)
-        except OSError as exc:
-            return {"ok": False, "reason": "systemctl_unavailable", "error": type(exc).__name__, "unit": self.unit_name}
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            reason = "systemctl_timeout" if isinstance(exc, subprocess.TimeoutExpired) else "systemctl_unavailable"
+            return {"ok": False, "reason": reason, "error": type(exc).__name__, "unit": self.unit_name}
         rc = getattr(res, "returncode", 1)
         if rc != 0:
             err = (getattr(res, "stderr", "") or "").strip()[:240]
@@ -1489,7 +1516,8 @@ class VoiceSessionManager:
                 }
             if last_unit_state in ("failed", "inactive", "deactivating", "dead"):
                 pub = self.read_public_status()
-                errors = extract_error_codes(pub.get("preflight_errors") or []) if isinstance(pub, dict) else []
+                is_fresh = pub is not None and pub != prev_pub
+                errors = extract_error_codes(pub.get("preflight_errors") or []) if is_fresh and isinstance(pub, dict) else []
                 return {
                     "ok": False,
                     "unit": self.unit_name,
@@ -1545,7 +1573,7 @@ class VoiceSessionManager:
                     timeout=15,
                 )
                 systemctl_rc = int(getattr(sres, "returncode", 1))
-            except OSError:
+            except (OSError, subprocess.TimeoutExpired):
                 systemctl_rc = None
 
         try:

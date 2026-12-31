@@ -69,6 +69,7 @@ Run once on Contabo after Infisical `/discord-voice` is populated and disk is `<
 ```bash
 set -euo pipefail
 PATH=/opt/node-v22/bin:$PATH /opt/node-v22/bin/npm --prefix /opt/MoonieXHQ/Agents/Core/tools/discord_voice ci --ignore-scripts --omit=dev
+install -d -m 0700 -o root -g root /opt/MoonieXHQ/Agents/Core/state/voice-bridge
 install -m 0644 /opt/MoonieXHQ/Agents/Core/deploy/systemd/org-discord-voice.service /etc/systemd/system/org-discord-voice.service
 systemctl daemon-reload
 tmp_sudo="$(mktemp)"
