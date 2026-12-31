@@ -92,6 +92,13 @@ tools/flow_edit_card.py --max-credits
 # Worst case on a lost connection or overrun: one in-flight chunk may be billed by ElevenLabs (no retry).
 tools/elevenlabs_tts.py --max-credits
 
+# ElevenLabs Voice Design card (synthetic voices from a description; never sends reference audio): shares the key
+# handling, ledger and .sent lock of tools/elevenlabs_tts.py and starts no child process. Prices each call at 1 char
+# of preview text = 1 credit before sending (ElevenLabs charges the text once for its three previews), stops before
+# --max-credits, adds any character-cost overrun to the ledger, stops on 401/403 or 2 HTTP 5xx in a row, no retry.
+# Worst case on a lost connection or overrun: the one call in flight (at most 1,000 characters of text).
+tools/elevenlabs_voice_design.py --max-credits
+
 # LuNar A/B replay (CTO review 27 Dec 2026): 10 made-up chats, two Gemini calls each, no send path. Before every
 # call it adds the call's worst case (full output + thinking tokens) to the real spend so far and stops above the
 # cap; every call is reserved and settled in the spend ledger. Only the priced model may run.
