@@ -44,14 +44,16 @@ def test_build_policy_minute_classes_label_resolution_and_cos_protection(tmp_pat
     paseo_home.mkdir()
     (paseo_home / "org-coo.json").write_text(json.dumps({"agent": COS_AID}), encoding="utf-8")
 
+    DESK2_AID = "ffffffff-ffff-ffff-ffff-ffffffffffff"
     agents = [
         {"id": COS_AID, "labels": {"org.role": "coo", "org.sid": "cos1"}},
         {"id": CTO_AID, "labels": {"org.role": "cto", "org.sid": "cto1"}},
         {"id": BL_AID, "labels": {"org.role": "project_head", "org.sid": "bl1", "org.project": "BlackLiquidity"}},
         {"id": DESK_AID, "labels": {"org.sid": "desk1"}},
+        {"id": DESK2_AID, "labels": {"org.role": "project_head", "org.sid": "desk1"}},  # older unarchived record sharing org.sid
         {"id": MISC_AID, "labels": {}},
     ]
-    # CtoDesk resolved via `label:<sid>` claim + project fallback!
+    # CtoDesk resolved via `label:<sid>` claim + project fallback for BOTH records sharing org.sid!
     claims = [
         {"role": "project_head", "sid": "desk1", "claim": "label:desk1", "project": "CtoDesk"},
     ]
@@ -67,6 +69,7 @@ def test_build_policy_minute_classes_label_resolution_and_cos_protection(tmp_pat
     assert payload["rooms"][CTO_AID] == {"minutes": 20}
     assert payload["rooms"][BL_AID] == {"minutes": 15}
     assert payload["rooms"][DESK_AID] == {"minutes": 10}
+    assert payload["rooms"][DESK2_AID] == {"minutes": 10}
     assert MISC_AID not in payload["rooms"]  # unclassified -> daemon default 60m
 
     out_file = paseo_home / "room-lifecycle.json"
@@ -119,7 +122,19 @@ def test_report_reads_rotated_logs_dedupes_and_flags_cos(tmp_path: Path) -> None
         "sessionId": "s2", "msg": "Collected idle agent runtime",
     })
     (paseo_home / "20261231-0407-01-daemon.log").write_text(ev_desk + "\n" + ev_old + "\n", encoding="utf-8")
-    (paseo_home / "daemon.log").write_text(ev_desk + "\nnot json\n", encoding="utf-8")  # duplicate + noise
+    ev_policy_old = json.dumps({
+        "level": 30, "time": t_old, "msg": "Loaded room lifecycle policy",
+        "policyPath": "/opt/mooniex-paseo/home/room-lifecycle.json",
+        "rooms": 4, "never": 1, "defaultMinutes": 60,
+    })
+    ev_policy_new = json.dumps({
+        "level": 40, "time": t_recent + 500, "msg": "Room lifecycle policy unavailable; using fallback",
+        "policyPath": "/opt/mooniex-paseo/home/room-lifecycle.json",
+        "reason": "SyntaxError", "fallback": "last_good", "cosFallbackCount": 1,
+    })
+    (paseo_home / "daemon.log").write_text(
+        ev_desk + "\n" + ev_policy_old + "\n" + ev_policy_new + "\nnot json\n", encoding="utf-8"
+    )  # duplicate + policy lines + noise
     (paseo_home / "daemon.log.txt").write_text(ev_old + "\n", encoding="utf-8")  # ignored
 
     rep = rh.build_daemon_report(paseo_home=paseo_home, since_hours=24, now=now)
@@ -128,6 +143,9 @@ def test_report_reads_rotated_logs_dedupes_and_flags_cos(tmp_path: Path) -> None
     assert rep["cos_collected_count"] == 0
     assert rep["critical_cos_alert"] is False
     assert rep["by_provider"] == {"antigravity": 1}
+    assert rep["last_policy_event"]["msg"] == "Room lifecycle policy unavailable; using fallback"
+    assert rep["last_policy_event"]["fallback"] == "last_good"
+    assert rep["last_policy_event"]["cos_fallback_count"] == 1
 
     # COS collection must alert and return exit code 1.
     ev_cos = json.dumps({
@@ -219,7 +237,13 @@ function mkRuntime(id, opts = {{}}) {{
   }};
   return r;
 }}
-const noopLog = {{ debug() {{}}, info() {{}}, warn() {{}} }};
+const infoLogs = [];
+const warnLogs = [];
+const noopLog = {{
+  debug() {{}},
+  info(obj, msg) {{ infoLogs.push({{ ...obj, msg }}); }},
+  warn(obj, msg) {{ warnLogs.push({{ ...obj, msg }}); }},
+}};
 
 // Phase 1: cold start with bad JSON -> 59m collects nothing; 61m collects unclassified, NOT COS.
 const rCos1 = mkRuntime("{COS_AID}");
@@ -238,6 +262,10 @@ clock = 61 * 60000;
 const s1 = await c1.sweep();
 assert.deepEqual(s1.collected.map(e => e.agentId), ["{MISC_AID}"]);
 assert.equal(rCos1.closed, false);
+// Warn emitted ONCE across two sweeps (no per-sweep spam).
+assert.equal(warnLogs.filter(e => e.msg === "Room lifecycle policy unavailable; using fallback").length, 1);
+assert.equal(warnLogs[0].fallback, "stock_60m");
+assert.equal(warnLogs[0].cosFallbackCount, 1);
 
 // Phase 2: valid policy with 20 / 15 / 10 / clamp(2->5) / clamp(9999->1440) + vetoes.
 clock = 0;
@@ -293,7 +321,81 @@ assert.deepEqual((await c2.sweep()).collected.map(e => e.agentId), ["high-id"]);
 assert.equal(rCos2.closed, false);
 assert.equal(rPerm.closed, false);
 assert.equal(rVeto.closed, false);
+// Info emitted ONCE for valid policy; warn emitted ONCE when corrupted later (fallback=last_good).
+const policyInfos = infoLogs.filter(e => e.msg === "Loaded room lifecycle policy");
+assert.equal(policyInfos.length, 1);
+assert.equal(policyInfos[0].rooms, 5);
+assert.equal(policyInfos[0].never, 1);
+const c2Warns = warnLogs.filter(e => e.msg === "Room lifecycle policy unavailable; using fallback");
+assert.equal(c2Warns.length, 2);
+assert.equal(c2Warns[1].fallback, "last_good");
 console.log("PATCHED_DAEMON_TESTS_OK");
 """, encoding="utf-8")
     r_run = subprocess.run(["node", str(driver)], capture_output=True, text=True, timeout=15)
     assert r_run.returncode == 0 and "PATCHED_DAEMON_TESTS_OK" in r_run.stdout, (r_run.stdout, r_run.stderr)
+
+
+def test_generated_contabo_unit_and_mac_launcher_set_org_paseo_home(tmp_path: Path) -> None:
+    base = tmp_path / "paseo-base"
+    base.mkdir()
+    sysd = tmp_path / "systemd"
+    sysd.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "systemctl").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (bin_dir / "systemctl").chmod(0o755)
+
+    # Extract and run contabo.sh host_write_service in isolation (zero host changes).
+    contabo_src = ROOT / "scripts" / "paseo" / "contabo.sh"
+    contabo_test = f"""
+set -euo pipefail
+source_body="$(sed -n '/^write_port_lock()/,/^host_running()/p' '{contabo_src}' | sed '$d')"
+BASE='{base}'
+UNIT='{sysd}/mooniex-paseo.service'
+ANCHOR_UNIT='{sysd}/mooniex-tmux-anchor.service'
+WAKE_UNIT='{sysd}/mooniex-paseo-wake.service'
+PATH_DROPIN='$UNIT.d/path.conf'
+NFT_FILE='{base}/port-lock.nft'
+NFT_TABLE='mooniex_paseo'
+NFT='/usr/sbin/nft'
+PORT='6767'
+PHONES=('100.64.0.10')
+ORG_CODE='{ROOT}'
+NODE='{base}/node22/bin/node'
+MEMORY_HIGH='2048M'
+MEMORY_MAX='2560M'
+SWAP_MAX='256M'
+ANCHOR_NAME='mooniex-tmux-anchor.service'
+WAKE_NAME='mooniex-paseo-wake.service'
+UNIT_NAME='mooniex-paseo.service'
+service_path() {{ printf '/usr/bin:/bin'; }}
+remove_path_dropin() {{ :; }}
+PATH='{bin_dir}':"$PATH"
+eval "$source_body"
+host_write_service
+"""
+    rc = subprocess.run(["bash", "-c", contabo_test], capture_output=True, text=True, timeout=15)
+    assert rc.returncode == 0, rc.stderr
+    unit_text = (sysd / "mooniex-paseo.service").read_text(encoding="utf-8")
+    wake_text = (sysd / "mooniex-paseo-wake.service").read_text(encoding="utf-8")
+    assert f"Environment=ORG_PASEO_HOME={base}/home" in unit_text
+    assert wake_text.count(f"Environment=ORG_PASEO_HOME={base}/home") == 1
+
+    # Extract and run mac.sh host_write_service in isolation.
+    mac_src = ROOT / "scripts" / "paseo" / "mac.sh"
+    mac_test = f"""
+set -euo pipefail
+source_body="$(sed -n '/^agent_path()/,/^host_running()/p' '{mac_src}' | sed '$d')"
+BASE='{base}'
+LABEL='com.mooniex.paseo'
+NODE='/opt/homebrew/bin/node'
+HOME='{tmp_path}'
+eval "$source_body"
+host_write_service
+"""
+    rm = subprocess.run(["bash", "-c", mac_test], capture_output=True, text=True, timeout=15)
+    assert rm.returncode == 0, rm.stderr
+    run_sh = (base / "run.sh").read_text(encoding="utf-8")
+    plist = (base / "com.mooniex.paseo.plist").read_text(encoding="utf-8")
+    assert f'export ORG_PASEO_HOME="{base}/home"' in run_sh
+    assert f"<key>ORG_PASEO_HOME</key><string>{base}/home</string>" in plist

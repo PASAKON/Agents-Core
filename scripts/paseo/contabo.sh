@@ -181,6 +181,7 @@ Type=simple
 User=root
 WorkingDirectory=/root
 Environment=HOME=/root
+Environment=ORG_PASEO_HOME=$BASE/home
 Environment=PATH=$path
 Environment=GIT_TERMINAL_PROMPT=0
 Environment=GIT_ASKPASS=/bin/false

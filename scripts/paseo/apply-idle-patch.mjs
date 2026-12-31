@@ -92,18 +92,35 @@ const REPLACEMENTS = [
         `    const isProtected = options.isProtected ?? (() => false);\n` +
         `    const now = options.now ?? Date.now;\n` +
         `    let lastGoodPolicy = null;\n` +
+        `    let lastPolicyLogKey = "";\n` +
         `    function loadLifecyclePolicy() {\n` +
         `        const policyPath = lifecyclePolicyPath();\n` +
+        `        let reason = "invalid_policy";\n` +
         `        try {\n` +
         `            const parsed = JSON.parse(readFileSync(policyPath, "utf8"));\n` +
         `            const validated = parseLifecyclePolicy(parsed, policyPath);\n` +
         `            if (validated) {\n` +
         `                lastGoodPolicy = validated;\n` +
+        `                const defaultMinutes = validated.defaultMs / 60000;\n` +
+        `                const sig = \`ok:\${policyPath}:\${validated.roomsMs.size}:\${validated.never.size}:\${defaultMinutes}\`;\n` +
+        `                if (sig !== lastPolicyLogKey) {\n` +
+        `                    lastPolicyLogKey = sig;\n` +
+        `                    options.logger.info({ policyPath, rooms: validated.roomsMs.size, never: validated.never.size, defaultMinutes }, "Loaded room lifecycle policy");\n` +
+        `                }\n` +
         `                return validated;\n` +
         `            }\n` +
         `        }\n` +
-        `        catch { }\n` +
-        `        return lastGoodPolicy ?? { defaultMs: IDLE_PERIOD_MS, roomsMs: new Map(), never: readCosFallback(policyPath) };\n` +
+        `        catch (err) {\n` +
+        `            reason = (err && typeof err === "object" && "code" in err && err.code) ? String(err.code) : (err instanceof Error ? err.name : "read_error");\n` +
+        `        }\n` +
+        `        const fallback = lastGoodPolicy ?? { defaultMs: IDLE_PERIOD_MS, roomsMs: new Map(), never: readCosFallback(policyPath) };\n` +
+        `        const mode = lastGoodPolicy ? "last_good" : "stock_60m";\n` +
+        `        const sig = \`err:\${policyPath}:\${reason}:\${mode}:\${fallback.never.size}\`;\n` +
+        `        if (sig !== lastPolicyLogKey) {\n` +
+        `            lastPolicyLogKey = sig;\n` +
+        `            options.logger.warn({ policyPath, reason, fallback: mode, cosFallbackCount: fallback.never.size }, "Room lifecycle policy unavailable; using fallback");\n` +
+        `        }\n` +
+        `        return fallback;\n` +
         `    }`,
     ],
     [

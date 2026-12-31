@@ -52,6 +52,7 @@ host_write_service() {
 #!/bin/bash
 # Written by scripts/paseo/mac.sh. Refuses to start without relay off, Tailscale bind and a password.
 unset ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY GOOGLE_API_KEY OPENROUTER_API_KEY ORG_DB_URL PASEO_PASSWORD PASEO_LISTEN
+export ORG_PASEO_HOME="$BASE/home"
 "$NODE" "$BASE/kit.mjs" check-config "$BASE/home/config.json" || exit 1
 # At login Tailscale may not be up yet. A failed exit makes launchd try again (KeepAlive).
 "$NODE" "$BASE/kit.mjs" wait-address "$BASE/home/config.json" 300 || exit 1
@@ -64,7 +65,7 @@ EOF
 <plist version="1.0"><dict>
   <key>Label</key><string>$LABEL</string>
   <key>ProgramArguments</key><array><string>/bin/bash</string><string>$(xml "$BASE/run.sh")</string></array>
-  <key>EnvironmentVariables</key><dict><key>PATH</key><string>$(xml "$(agent_path)")</string></dict>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>$(xml "$(agent_path)")</string><key>ORG_PASEO_HOME</key><string>$(xml "$BASE/home")</string></dict>
   <key>WorkingDirectory</key><string>$(xml "$HOME")</string>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>

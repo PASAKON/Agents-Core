@@ -47,6 +47,10 @@ MAX_MINUTES = 1440
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _SAFE_BOX_RE = re.compile(r"^[a-z][a-z0-9_]*-[A-Za-z0-9_-]{1,40}$")
 _COLLECTED_MSG = "Collected idle agent runtime"
+_POLICY_MSGS = (
+    "Loaded room lifecycle policy",
+    "Room lifecycle policy unavailable; using fallback",
+)
 
 
 def _default_state_dir(repo_root: Path = ROOT) -> Path:
@@ -198,6 +202,16 @@ def build_policy_map(
     agents = (agents_fn or _default_paseo_agents)()
     claims = (claims_fn or _read_lock_claims)(eff_locks)
     claim_meta = _index_claims(claims, agents)
+    project_by_sid = {
+        str(c.get("sid") or "").strip(): str(c.get("project") or "").strip()
+        for c in claims
+        if str(c.get("sid") or "").strip() and str(c.get("project") or "").strip()
+    }
+    role_by_sid = {
+        str(c.get("sid") or "").strip(): str(c.get("role") or "").strip().lower()
+        for c in claims
+        if str(c.get("sid") or "").strip() and str(c.get("role") or "").strip()
+    }
 
     rooms_out: dict[str, dict[str, int]] = {}
     for agent in agents:
@@ -207,9 +221,12 @@ def build_policy_map(
         if not aid:
             continue
         labels = agent.get("labels") if isinstance(agent.get("labels"), dict) else {}
+        lsid = str(labels.get("org.sid") or "").strip()
         cm = claim_meta.get(aid, {})
-        role = str(labels.get("org.role") or cm.get("role") or "").strip().lower()
-        project = str(labels.get("org.project") or cm.get("project") or "").strip()
+        role = str(labels.get("org.role") or cm.get("role") or role_by_sid.get(lsid) or "").strip().lower()
+        project = str(labels.get("org.project") or cm.get("project") or project_by_sid.get(lsid) or "").strip()
+        if not project and role and lsid:
+            project = _read_project_label(eff_locks, role, lsid)
         if role == "coo":
             never.add(aid)
             continue
@@ -297,6 +314,8 @@ def build_daemon_report(
     by_provider: Counter[str] = Counter()
     by_hour_th: Counter[str] = Counter()
     cos_events: list[dict[str, Any]] = []
+    last_policy_ts: float = -1.0
+    last_policy_event: dict[str, Any] | None = None
 
     for fpath in files:
         try:
@@ -304,16 +323,38 @@ def build_daemon_report(
         except OSError:
             continue
         for line in lines:
-            if _COLLECTED_MSG not in line:
+            has_collected = _COLLECTED_MSG in line
+            has_policy = any(pm in line for pm in _POLICY_MSGS)
+            if not has_collected and not has_policy:
                 continue
             try:
                 rec = json.loads(line)
             except ValueError:
                 continue
-            if not isinstance(rec, dict) or rec.get("msg") != _COLLECTED_MSG:
+            if not isinstance(rec, dict):
                 continue
             ts_ms = rec.get("time")
             if not isinstance(ts_ms, (int, float)) or isinstance(ts_ms, bool):
+                continue
+            msg = rec.get("msg")
+            if has_policy and msg in _POLICY_MSGS:
+                if float(ts_ms) >= last_policy_ts:
+                    last_policy_ts = float(ts_ms)
+                    dt_p = datetime.fromtimestamp(float(ts_ms) / 1000.0, tz=TH)
+                    last_policy_event = {
+                        "time_th": dt_p.isoformat(timespec="seconds"),
+                        "msg": msg,
+                        "policy_path": rec.get("policyPath"),
+                        "rooms": rec.get("rooms"),
+                        "never": rec.get("never"),
+                        "default_minutes": rec.get("defaultMinutes"),
+                        "reason": rec.get("reason"),
+                        "fallback": rec.get("fallback"),
+                        "cos_fallback_count": rec.get("cosFallbackCount"),
+                        "log_file": fpath.name,
+                    }
+                continue
+            if not has_collected or msg != _COLLECTED_MSG:
                 continue
             if float(ts_ms) < cutoff_ms:
                 continue
@@ -351,6 +392,7 @@ def build_daemon_report(
         "by_provider": dict(sorted(by_provider.items())),
         "by_agent": dict(by_agent.most_common()),
         "by_hour_th": dict(sorted(by_hour_th.items())),
+        "last_policy_event": last_policy_event,
     }
 
 
@@ -365,6 +407,22 @@ def _print_report(rep: Mapping[str, Any], *, as_json: bool) -> None:
     )
     if rep["critical_cos_alert"]:
         print(f"CRITICAL: COS agent {rep['cos_agent_id']} was collected", flush=True)
+    lp = rep.get("last_policy_event")
+    if isinstance(lp, dict):
+        if lp.get("msg") == "Loaded room lifecycle policy":
+            print(
+                f"  last_policy={lp['time_th']} LOADED path={lp.get('policy_path')} "
+                f"rooms={lp.get('rooms')} never={lp.get('never')} default={lp.get('default_minutes')}m",
+                flush=True,
+            )
+        else:
+            print(
+                f"  last_policy={lp['time_th']} FALLBACK path={lp.get('policy_path')} "
+                f"reason={lp.get('reason')} fallback={lp.get('fallback')} cos_fallback={lp.get('cos_fallback_count')}",
+                flush=True,
+            )
+    else:
+        print("  last_policy=none", flush=True)
     for prov, cnt in rep["by_provider"].items():
         print(f"  provider={prov:<14} count={cnt}", flush=True)
     for aid, cnt in rep["by_agent"].items():
