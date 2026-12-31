@@ -4959,6 +4959,7 @@ def main(argv: list[str] | None = None) -> int:
 def _print(payload: dict[str, Any]) -> None:
     json.dump(payload, sys.stdout, ensure_ascii=False, indent=2, default=str)
     sys.stdout.write("\n")
+    sys.stdout.flush()
 
 
 # Legacy aliases kept until Phase C completes (O-20261227-0235-6bba).

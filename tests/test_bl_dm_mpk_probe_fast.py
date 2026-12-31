@@ -143,3 +143,60 @@ def test_tiktok_keywords_sync_attributions_in_rebate_leads_export() -> None:
         hit = rle.match_keyword(text, cfg)
         assert hit is not None, f"expected match for {text}"
         assert hit["clip_id"] == expected_clip, f"{text} matched {hit['clip_id']} != {expected_clip}"
+
+
+def test_close_bounds_blocking_cdp_teardown_and_releases_lock() -> None:
+    import threading
+    import time
+
+    unblock = threading.Event()
+    released = False
+    browser_close_called = False
+    removed_listeners: list[str] = []
+
+    class _BlockingPage:
+        def remove_listener(self, event: str, fn: object) -> None:
+            removed_listeners.append(event)
+
+        def close(self) -> None:
+            unblock.wait(timeout=30.0)
+
+    class _BlockingPw:
+        def stop(self) -> None:
+            unblock.wait(timeout=30.0)
+
+    class _NoCloseBrowser:
+        def close(self) -> None:
+            nonlocal browser_close_called
+            browser_close_called = True
+
+    b = BlDmBrowser(page=_BlockingPage(), dry_run=True)
+    b._pw = _BlockingPw()
+    b._browser = _NoCloseBrowser()
+    b._own_page = True
+    b._lock_held = True
+    b._close_timeout_s = 0.25
+
+    orig_release = b._release_home_lock
+
+    def _track_release() -> None:
+        nonlocal released
+        released = True
+        b._lock_held = False
+
+    b._release_home_lock = _track_release  # type: ignore[method-assign]
+    t0 = time.monotonic()
+    try:
+        b.close()
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.5, f"close() hung for {elapsed:.2f}s"
+        assert released is True
+        assert browser_close_called is False
+        assert removed_listeners == ["response"]
+        # Second close() is a fast idempotent no-op.
+        t1 = time.monotonic()
+        b.close()
+        assert (time.monotonic() - t1) < 0.2
+    finally:
+        b._release_home_lock = orig_release  # type: ignore[method-assign]
+        unblock.set()
