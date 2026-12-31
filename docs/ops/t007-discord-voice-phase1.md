@@ -3,7 +3,7 @@
 Template service and read-only bridge for the MoonieX Discord voice meeting room (CEO GO `Q-20261230-2051-8d63`).
 
 ## Safety Guarantees (7 CFO / Security Circuit Breakers)
-1. **Isolated Gemini Key & Budget:** Reads only `GEMINI_DISCORD_VOICE_API_KEY` (alias `DISCORD_VOICE_GEMINI_KEY`) from Infisical `Agents-Core/prod` folder `/discord-voice`; refuses reuse of `CARE_GEMINI_API_KEY` or `GEMINI_API_KEY`. Strict allowlist: `gemini-2.5-flash-lite`, `gemini-3-flash-preview`, `gemini-3-flash`. Sliding context `<= 12` turns (`<= 1,200`-char rolling summary). Monthly list-credit cap `<= $10.00` (`$0.00` real cash) tracked in `state/voice-bridge/usage.json` (`0600`, `O_NOFOLLOW`). Paid LLM/TTS providers are hard-banned in code.
+1. **Isolated Gemini Key & Budget:** Reads only `GEMINI_DISCORD_VOICE_API_KEY` (alias `DISCORD_VOICE_GEMINI_KEY`) from Infisical `Agents-Core/prod` folder `/discord-voice`; refuses reuse of `CARE_GEMINI_API_KEY` or `GEMINI_API_KEY`. Strict allowlist: `gemini-3.5-flash-lite` (default, `$0.30` input/audio, `$2.50` output incl. `thoughtsTokenCount` per 1M tokens), `gemini-2.5-flash-lite`, `gemini-3-flash-preview` (`gemini-3-flash` removed). Thinking is capped at `thinkingLevel: minimal` (or `thinkingBudget: 0` on 2.5) with `maxOutputTokens` `512` (Brain) / `384` (STT) so reasoning never starves short replies. Sliding context `<= 12` turns (`<= 1,200`-char rolling summary). Monthly list-credit cap `<= $10.00` (`$0.00` real cash) tracked in `state/voice-bridge/usage.json` (`0600`, `O_NOFOLLOW`). Paid LLM/TTS providers are hard-banned in code.
 2. **Colab Guard Disabled:** `COLAB_VOICE_ENABLED = False` in Phase 1.
 3. **Single Ear & Anti-Loop:** Dynamic `2..5` bot loader; only `cos` joins with `selfDeaf: false`. All other bots (`cto`, optional `cmo`/`cgo`/`cfo`) join with `selfDeaf: true`. Audio packets are accepted only from `DISCORD_CEO_USER_ID` (numeric snowflake). Floor Lock enforces 1 speaker at a time, immediate barge-in (`<200ms`), `max_consecutive_agent_turns = 2`, and `120` LLM calls/hour.
 4. **Read-Only 2-Layer Architecture:** Layer 1 serves zero-model snapshots (`docs/plans/*-STATUS.md`, latest CGO funnel JSON, host fill, portfolio summary) and `edge-tts` Thai presets. Layer 2 writes `0600` `O_NOFOLLOW` JSON queries stamped `[VOICE-ADVISORY READ-ONLY NO-EXEC]` under `state/voice-bridge/queries/`, wakes at most 1 explicitly named CXO only when `idle` (`>= 60s` cooldown), and blocks merge/deploy/git/spend/secret/delete/customer-send commands with a `/run` advisory refusal.
@@ -37,15 +37,42 @@ Template service and read-only bridge for the MoonieX Discord voice meeting room
    - `DISCORD_COS_BOT_TOKEN`, `DISCORD_CTO_BOT_TOKEN`
    - Optional (zero code change): `DISCORD_CMO_BOT_TOKEN`, `DISCORD_CGO_BOT_TOKEN`, `DISCORD_CFO_BOT_TOKEN`
 
+## Conversation Loop (Ear, Brain, Mouth, Latency)
+- **Ear (`sidecar.mjs` + `floor_lock.mjs`):** `cos` (only `selfDeaf: false` bot) decodes Opus packets via `prism-media` + `opusscript` (no native build; pinned in `package.json`, startup probes decoder and exits hard if unavailable) strictly for `DISCORD_CEO_USER_ID` (all bot and other human IDs dropped at entry). `SpeakingMap` `'end'` (`100ms`) does not flush or drop the floor; `AfterSilence` (`DISCORD_VOICE_SILENCE_MS`, default `700ms`) ends the utterance, downsamples in memory to 16kHz mono WAV, wipes its audio chunk buffers immediately, and emits `ceo_utterance`.
+- **Minimal Sidecar Env:** Python spawns `/opt/node-v22/bin/node sidecar.mjs` with only Discord bot tokens, Discord IDs, and minimal runtime vars (`PATH`, `HOME`, `TZ`, `NODE_ENV`, `DISCORD_VOICE_SILENCE_MS`). No Gemini key or org database env is passed to Node.
+- **STT Policy (explicit disclosure):**
+  - **Provider:** `Google Gemini API (generateContent)` via allow-listed model (default `gemini-3.5-flash-lite`).
+  - **Destination:** CEO audio goes directly over HTTPS to `generativelanguage.googleapis.com` only (API key sent via `x-goog-api-key` header, never in URLs or logs). No third-party STT vendor is used.
+  - **Cost:** Uses the isolated `GEMINI_DISCORD_VOICE_API_KEY` inside the `$10.00/mo` list-credit cap (`$0.00` real cash). Official `gemini-3.5-flash-lite` paid-tier rates: `$0.30/1M` input (incl. audio), `$2.50/1M` output (incl. `thoughtsTokenCount`). Per-call estimated spend is recorded in `state/voice-bridge/usage.json` (`0600`, `O_NOFOLLOW`).
+  - **Audio Retention:** **In-memory only — zero audio is written to or kept on disk after the turn.**
+- **Brain (`discord_voice_bridge.py`):** Runs each turn on a worker thread so the supervisor stays responsive to `ceo_speaking_start` barge-in (dropping stale LLM answers mid-stream) and API/TTS errors (caught per turn, logs error type only, speaks a short Thai retry prompt, always releases floor, keeps room open). Streams answers via Gemini `:streamGenerateContent?alt=sse` from the zero-model read-only status snapshot + `<= 12`-turn sliding window (`<= 1,200`-char rolling summary). Enforces HumanVoice Rule 8 (short, plain spoken Thai, `1-2` short sentences, zero markdown/URLs/AI-banned characters, short posts) and blocks exec/spend/send actions before calling the LLM.
+- **Mouth (streamed `edge-tts`):** Uses `edge_tts.Communicate.stream()` (`0.27-0.35s` first audio vs `1.3s` whole-file CLI), streaming MP3 chunks into a Node `PassThrough` `AudioResource` (`speak_stream_start`/`chunk`/`end`). Barge-in destroys the active stream immediately (`speak_stream_cancel`). Async `sendText` rejections are caught and emitted as `send_text_error` without killing Node.
+- **Latency Logging:** Appends numeric-only per-stage timings (`turn_id`, `eos_ts_ms`, `stt_ms`, `llm_first_token_ms`, `first_audio_ms`, `played_ms`, `total_ms`, `model`, `role` — zero chat text, audio, or tokens) to `state/voice-bridge/latency.jsonl` (`0600`, `O_NOFOLLOW`). Summarize median and p95 (target `20+` turns) with:
+  `.venv/bin/python tools/discord_voice_bridge.py latency-report --json`
+
+## On-Demand Room Control (Never Enabled at Boot)
+- `start` and `stop` drive `org-discord-voice.service` via `/usr/bin/systemctl` only (never direct `Popen`), so `MemoryMax=384M`, `CPUQuota=40%`, `RuntimeMaxSec=7200`, cgroup isolation, and Infisical `/discord-voice` always apply. The systemd template has **no `[Install]` section** and `Restart=no`.
+- **Proposed narrowest COS permission (NOT installed — CTO review + CEO card required):**
+  `/etc/sudoers.d/org-discord-voice-cos` (`0440`, check with `visudo -cf`; verify COS Linux user before install):
+  `sompong ALL=(root) NOPASSWD: /usr/bin/systemctl start org-discord-voice.service, /usr/bin/systemctl stop org-discord-voice.service, /usr/bin/systemctl is-active org-discord-voice.service`
+- **PID-verified crash-safe `stop`:** Calls `systemctl stop org-discord-voice.service` first. Any fallback PID cleanup compares `/proc/<pid>/stat` field 22 (`starttime`) and `/proc/<pid>/cmdline` stored in `state/voice-bridge/session.json`; on mismatch it refuses to signal and just marks `stopped`.
+- **Independent max-session timer:** Owned by the Python supervisor (`deadline_ts` checked in the non-blocking loop plus an independent `threading.Timer`), so the room tears down at the deadline even if `sidecar.mjs` hangs or dies.
+- **Auto-stop on CEO leave & cancel on rejoin:** `sidecar.mjs` emits `ceo_left` and `ceo_joined` on `voiceStateUpdate`; `ceo_joined` clears the leave timer immediately even if the CEO stays quiet.
+- Commands:
+  - Start: `.venv/bin/python tools/discord_voice_bridge.py start --json`
+  - Status: `.venv/bin/python tools/discord_voice_bridge.py session-status --json`
+  - Stop: `.venv/bin/python tools/discord_voice_bridge.py stop --json`
+
 ## Install & Preflight (Contabo)
-1. Install Node sidecar dependencies locally outside git (never commit `node_modules/`):
-   `npm --prefix tools/discord_voice install --omit=dev`
-2. Run preflight via Infisical (prints pass/fail checks only, never secret values):
+1. Install Node sidecar dependencies on the host via an approved CEO Run card outside git (never commit `node_modules/`; commit `package-lock.json` after running `install` once on a networked host):
+   `PATH=/opt/node-v22/bin:$PATH /opt/node-v22/bin/npm --prefix tools/discord_voice install --omit=dev`
+2. Run preflight via Infisical (checks Node `>= 22`, required `node_modules` incl. `opusscript`, `ffmpeg`, and all 7 breakers; never prints secrets):
    `python3 tools/infisical_setup.py run Agents-Core prod --path /discord-voice --as contabo -- .venv/bin/python tools/discord_voice_bridge.py preflight --json`
-3. Only after preflight returns `"ok": true`:
+3. Only after preflight returns `"ok": true` (disk must be `< 89.5%`):
    - Copy `deploy/systemd/org-discord-voice.service` to `/etc/systemd/system/org-discord-voice.service`
-   - Run `systemctl daemon-reload` and `systemctl enable --now org-discord-voice.service`
+   - Run `systemctl daemon-reload` (do **not** enable at boot)
+   - Start on demand via `discord_voice_bridge.py start` or `systemctl start org-discord-voice.service`
 
 ## Rollback
-1. Run `systemctl disable --now org-discord-voice.service`.
+1. Run `.venv/bin/python tools/discord_voice_bridge.py stop --json` (and `systemctl stop org-discord-voice.service` if started via systemd).
 2. Reset bot tokens in the Discord Developer Portal if compromise is suspected.
