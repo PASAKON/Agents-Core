@@ -120,19 +120,35 @@ def main(argv=None):
         sub.add_argument("--reviewer-fix", action="store_true")
         sub.add_argument("--pct-done", type=int)
         sub.add_argument("--dry-run", action="store_true")
-    subs.add_parser("list").add_argument("--since")
+    list_p = subs.add_parser("list")
+    list_p.add_argument("--since")
+    list_p.add_argument("--json", action="store_true", help="Emit a JSON array of payload objects")
+    se_p = subs.add_parser("status-events", help="Read-only status_* event kind and timestamp list per task")
+    se_p.add_argument("task_id")
+    se_p.add_argument("--json", action="store_true", help="Emit a JSON array of {kind, ts} objects")
     args = vars(parser.parse_args(argv))
     command = args.pop("command")
     try:
         if command == "list":
             since = args["since"]
+            as_json = args["json"]
             if since:
                 datetime.strptime(since, "%Y-%m-%d")
             with db.get_conn() as conn:
                 rows = conn.execute("SELECT payload FROM events WHERE kind=?" + (" AND ts>=?" if since else "") + " ORDER BY ts, id", (KIND, since) if since else (KIND,)).fetchall()
-            for row in rows:
-                payload = row["payload"]
-                print(json.dumps(json.loads(payload) if isinstance(payload, str) else payload))
+            payloads = [json.loads(row["payload"]) if isinstance(row["payload"], str) else row["payload"] for row in rows]
+            if as_json:
+                print(json.dumps(payloads))
+            else:
+                for payload in payloads:
+                    print(json.dumps(payload))
+            return 0
+        if command == "status-events":
+            task_id = args["task_id"]
+            with db.get_conn() as conn:
+                rows = status_events(conn, task_id)
+            out = [{"kind": row["kind"], "ts": row["ts"]} for row in rows]
+            print(json.dumps(out))
             return 0
         task_id = args.pop("task_id")
         dry_run = args.pop("dry_run")

@@ -1046,6 +1046,7 @@ CAWO_TOOLS: dict[str, set[str] | None] = {
     "portfolio": {"show", "report", "monitor", "eta-stats"},
     "ask_run": {"ask", "wait", "list", "tail", "cancel"},
     "cgo_experiments": {"list", "due"},
+    "runner_fit": {"list", "status-events"},
 }
 CLEVEL_TOOLS: dict[str, set[str] | None] = {
     "spawn_ph": None,
