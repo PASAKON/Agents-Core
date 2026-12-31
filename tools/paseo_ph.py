@@ -459,6 +459,8 @@ def wake_detail(
     NEVER reloads a `running` or `idle` room, and never reloads twice concurrently.
     """
     def _call_run(*args: str, timeout: float = 20) -> tuple[subprocess.CompletedProcess | None, str | None]:
+        if text == RESTARTED:
+            timeout = max(timeout, 120 if args[:2] == ("agent", "reload") else 60)
         if _run is _DEFAULT_RUN:
             return _run_detail(*args, timeout=timeout)
         res = _run(*args, timeout=timeout)

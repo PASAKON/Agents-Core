@@ -371,6 +371,67 @@ def test_gate6_full_send_partial_send_pause_and_unsend_rollback(tmp_path: Path) 
     assert send_incidents.is_pipe_paused(lgp.PIPE_ID, state_dir=inc_dir) is True
 
 
+def test_toolbar_ocr_and_wrong_room(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from PIL import Image
+
+    path = tmp_path / "open.png"
+    Image.new("RGB", (1920, 1040), "white").save(path)
+    readings = iter(["=", "=", "(~ ) MoonieX VIP (850)"])
+
+    def read(cmd, **kwargs):
+        value = next(readings)
+        if "VIP" in value:
+            with Image.open(cmd[1]) as cropped:
+                assert cropped.size == (960, 62)
+        return SimpleNamespace(returncode=0, stdout=value)
+
+    header = helper.ocr_header_from_window_image(path, run_fn=read)
+    for slug in ("mooniex_vip", "mooniex_tradetech", "black_liquidity"):
+        ok, _ = send_incidents.verify_line_room_match(
+            expected_room=slug, observed_peek=f"OK {header}", state_dir=tmp_path / slug,
+        )
+        assert ok == (slug == "mooniex_vip")
+
+
+def test_posts_require_final_send_proof(tmp_path: Path) -> None:
+    folder = tmp_path / "0123456789abcdef"
+    folder.mkdir()
+    (folder / "job.json").write_text("{}")
+    result = folder / "result.json"
+    result.write_text(json.dumps({"ok": True, "header_text": "="}))
+    assert lgp.list_posts(tmp_path)[0]["ok"] is False
+    proof = dict(FakeWinbox().post_result, post_key=folder.name)
+    result.write_text(json.dumps(proof))
+    assert lgp.list_posts(tmp_path)[0]["ok"] is False
+    (folder / "shot-sent.png").write_bytes(b"proof")
+    assert lgp.list_posts(tmp_path)[0]["ok"] is True
+    result.write_text(json.dumps(dict(proof, partial=True)))
+    assert lgp.list_posts(tmp_path)[0]["ok"] is False
+
+
+@pytest.mark.parametrize("bad_room", [False, True])
+def test_live_check_never_posts_or_clears_pause(tmp_path: Path, bad_room: bool, monkeypatch) -> None:
+    class Probe(FakeWinbox):
+        def open_group(self, pf, staged, local_dir):
+            (local_dir / "shot-open.png").write_bytes(b"proof")
+            return {"ok": True, "header_text": "Keep Memo" if bad_room else pf.canonical_group}
+
+    ops = Probe()
+    monkeypatch.setattr(send_incidents, "clear_pipe_pause", lambda *args, **kwargs: pytest.fail("unpaused"))
+    if bad_room:
+        with pytest.raises(lgp.PipeError, match="Room check failed"):
+            lgp.check_rooms(ops=ops, root=tmp_path, home_lock_fn=lambda _: {})
+    else:
+        assert lgp.check_rooms(ops=ops, root=tmp_path, home_lock_fn=lambda _: {}) == [
+            "mooniex_vip", "mooniex_tradetech", "black_liquidity",
+        ]
+    assert "keep_memo:True" in ops.calls
+    assert "stage_payload" not in ops.calls
+    assert not any(call.startswith("post_group:") for call in ops.calls)
+    assert ops.calls[-1] == "lease_give_back"
+
+
 def test_windows_helper_pure_guards(tmp_path: Path) -> None:
     assert helper.needs_qr_refresh(["This QR code is no longer valid"]) is True
     assert helper.needs_qr_refresh(["Scan QR code"]) is False

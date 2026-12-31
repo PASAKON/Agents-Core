@@ -294,6 +294,7 @@ def _run_header_ocr_crop(
         [tesseract_exe, str(tmp_crop), "stdout", "-l", "eng+tha", "--psm", "7"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=20,
         check=False,
     )
@@ -329,6 +330,7 @@ def ocr_header_from_window_image(
                 image_cls=Image,
             )
             if not text or not any(ch.isalnum() for ch in text):
+                toolbar = text == "="
                 fallback_box = _clamp_crop((398, 12, min(im.width, 900), 52), im.width, im.height)
                 text = _run_header_ocr_crop(
                     im,
@@ -338,6 +340,11 @@ def ocr_header_from_window_image(
                     runner=runner,
                     image_cls=Image,
                 )
+                if toolbar and text == "=" and im.height >= 97:
+                    text = _run_header_ocr_crop(
+                        im, (395, 66, min(im.width, 875), 97), tmp_crop,
+                        tesseract_exe=tesseract_exe, runner=runner, image_cls=Image,
+                    )
             return text
     except Exception:  # noqa: BLE001
         return ""
@@ -1040,7 +1047,7 @@ def run_ocr_header(job: dict[str, Any]) -> int:
         tesseract_exe=str(job.get("tesseract_exe") or DEFAULT_TESSERACT_EXE),
     )
     _write_json_atomic(result_path, {
-        "ok": bool(text),
+        "ok": any(ch.isalnum() for ch in text),
         "header_text": text,
         "image_path": str(img_path),
         "ts": _utc_now_iso(),

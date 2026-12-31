@@ -35,6 +35,27 @@ def _seed_ph_locks(
     )
 
 
+def test_handoff_quoting_an_old_error_does_not_rotate_a_healthy_room(tmp_path: Path):
+    error = "expected tool step at index 6145, got CORTEX_STEP_TYPE_ERROR_MESSAGE"
+    locks = tmp_path / "locks"
+    brain = tmp_path / "brain"
+    _seed_ph_locks(
+        locks, brain, sid="42d94121", project="CtoTools",
+        agent_id="fee48401-f5bf-4a9b-ac90-ffc8ca62726d", conv_id="fresh",
+        transcript_lines=[
+            {"step_index": 3, "type": "GENERIC", "content": f"Error snippet: {error}"},
+            {"step_index": 19, "type": "PLANNER_RESPONSE", "content": "Done"},
+        ],
+    )
+    info = {"status": "idle", "lastMessage": error}
+    result = ph_cortex_guard.inspect_ph("42d94121", locks_dir=locks, brain_dir=brain, inspect_fn=lambda _: info)
+    assert result["action_needed"] == "none"
+    assert result["max_step_index"] == 19
+    info["lastError"] = error
+    result = ph_cortex_guard.inspect_ph("42d94121", locks_dir=locks, brain_dir=brain, inspect_fn=lambda _: info)
+    assert result["action_needed"] == "auto_heal"
+
+
 def test_auto_heals_cortex_step_type_error_even_when_wedged_running(tmp_path: Path):
     locks = tmp_path / "state" / "locks"
     brain = tmp_path / "brain"
