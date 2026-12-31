@@ -19,5 +19,5 @@ ExecStart=/bin/bash /opt/MoonieXHQ/Agents/Core/scripts/hub/with-org-db-env.sh /o
 TimeoutStartSec=30min
 Nice=10
 CPUQuota=50%
-MemoryHigh=384M
-MemoryMax=512M
+MemoryHigh=1280M
+MemoryMax=1536M

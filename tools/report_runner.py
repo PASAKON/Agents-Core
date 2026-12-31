@@ -31,15 +31,18 @@ Guarantees:
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
-from typing import Any, Callable, Mapping, Protocol, Sequence
+import time
+from typing import Any, Callable, Iterator, Mapping, Protocol, Sequence
 
 import yaml
 
@@ -90,6 +93,15 @@ class RunStore(Protocol):
     def mark_waiting(self, row_id: int, missing_inputs: list[dict[str, str]], reason: str, now_utc: datetime) -> None: ...
     def mark_failed(self, row_id: int, reason: str, now_utc: datetime) -> None: ...
     def mark_done(self, row_id: int, drive_file_id: str, md5_hex: str, generated_at: datetime) -> None: ...
+    def upsert_manual_done(
+        self,
+        lane: str,
+        cadence: str,
+        period_key: str,
+        drive_file_id: str,
+        md5_hex: str,
+        generated_at: datetime,
+    ) -> dict[str, Any]: ...
     def list_unnotified_backfills(self, lane: str) -> list[dict[str, Any]]: ...
     def list_lane_rows(self, lane: str) -> list[dict[str, Any]]: ...
     def set_card_id(self, row_ids: Sequence[int], card_id: str, now_utc: datetime) -> None: ...
@@ -246,6 +258,61 @@ class PostgresRunStore:
                     (str(drive_file_id).strip(), md5_clean, generated_at, generated_at, int(row_id)),
                 )
             conn.commit()
+
+    def upsert_manual_done(
+        self,
+        lane: str,
+        cadence: str,
+        period_key: str,
+        drive_file_id: str,
+        md5_hex: str,
+        generated_at: datetime,
+    ) -> dict[str, Any]:
+        md5_clean = str(md5_hex or "").strip().lower()
+        fid_clean = str(drive_file_id or "").strip()
+        if not MD5_RE.fullmatch(md5_clean):
+            raise ValueError("invalid_md5")
+        if not fid_clean:
+            raise ValueError("invalid_drive_file_id")
+        if not validate_period_key(cadence, period_key):
+            raise ValueError("invalid_period_key")
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM public.report_runs WHERE lane=%s AND cadence=%s AND period_key=%s",
+                    (lane, cadence, period_key),
+                )
+                existing = cur.fetchone()
+                if existing is not None and existing["status"] == "done":
+                    if existing["drive_file_id"] == fid_clean and str(existing["md5"] or "").lower() == md5_clean:
+                        return dict(existing)
+                    raise ValueError("period_already_done_different_file")
+                cur.execute(
+                    """
+                    INSERT INTO public.report_runs
+                        (lane, cadence, period_key, status, is_backfill, drive_file_id, md5, generated_at, line_status, updated_at)
+                    VALUES (%s, %s, %s, 'done', FALSE, %s, %s, %s, 'none', %s)
+                    ON CONFLICT (lane, cadence, period_key) DO UPDATE
+                    SET status = 'done',
+                        drive_file_id = EXCLUDED.drive_file_id,
+                        md5 = EXCLUDED.md5,
+                        generated_at = EXCLUDED.generated_at,
+                        last_error = NULL,
+                        missing_inputs = '[]'::jsonb,
+                        claimed_by = NULL,
+                        claimed_at = NULL,
+                        lease_expires_at = NULL,
+                        updated_at = EXCLUDED.updated_at
+                    WHERE public.report_runs.status <> 'done'
+                    RETURNING *
+                    """,
+                    (lane, cadence, period_key, fid_clean, md5_clean, generated_at, generated_at),
+                )
+                row = cur.fetchone()
+            conn.commit()
+        if row is None:
+            raise ValueError("period_already_done_different_file")
+        return dict(row)
 
     def list_unnotified_backfills(self, lane: str) -> list[dict[str, Any]]:
         with self._conn() as conn:
@@ -521,6 +588,78 @@ def _sanitize_missing_inputs(raw: Any) -> list[dict[str, str]]:
             rsn = re.sub(r"\s+", " ", str(item.get("reason") or "missing")).strip()[:120]
             out.append({"source": src, "reason": rsn})
     return out
+
+
+@contextmanager
+def _shared_render_lock(lock_path: Path | None, *, wait_s: float = 600.0) -> Iterator[None]:
+    """Serialize PDF renders across CFO and COS timers on the same host via flock."""
+    if lock_path is None:
+        yield
+        return
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        deadline = time.monotonic() + max(wait_s, 0.0)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("render_lock_timeout")
+                time.sleep(0.25)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def mark_done_manual(
+    lane: str,
+    cadence: str,
+    period_key: str,
+    file_id: str,
+    expected_md5: str,
+    *,
+    now_utc: datetime | None = None,
+    store: RunStore | None = None,
+    drive_ops: cdf.DriveOps | None = None,
+) -> dict[str, Any]:
+    """Record a hand-filed report as done ONLY after reading matching md5 back from Drive by file id.
+
+    Never sends LINE. Refuses overwriting an already-done row with a different file id or md5.
+    """
+    if lane not in VALID_LANES:
+        raise ValueError("invalid_lane")
+    if not validate_period_key(cadence, period_key):
+        raise ValueError("invalid_period_key")
+    fid = str(file_id or "").strip()
+    want_md5 = str(expected_md5 or "").strip().lower()
+    if not fid:
+        raise ValueError("invalid_drive_file_id")
+    if not MD5_RE.fullmatch(want_md5):
+        raise ValueError("invalid_md5")
+
+    eff_drive = drive_ops or cdf.RestDriveOps()
+    meta = eff_drive.get_file_meta(fid)
+    got_md5 = str((meta or {}).get("md5Checksum") or "").strip().lower()
+    if not got_md5 or got_md5 != want_md5:
+        raise ValueError("drive_md5_mismatch")
+
+    eff_now = datetime.now(timezone.utc) if now_utc is None else now_utc.astimezone(timezone.utc)
+    eff_store = store or PostgresRunStore()
+    row = eff_store.upsert_manual_done(lane, cadence, period_key, fid, want_md5, eff_now)
+    return {
+        "status": "done",
+        "lane": lane,
+        "cadence": cadence,
+        "period_key": period_key,
+        "drive_file_id": row["drive_file_id"],
+        "md5": row["md5"],
+        "line_status": row.get("line_status", "none"),
+    }
 
 
 def _default_pdf_runner(
@@ -878,6 +1017,8 @@ def run_lane(
     folder_id = str(lane_cfg.get("drive_folder_id") or "").strip() or (
         str(eff_env.get(folder_env) or "").strip() if folder_env else ""
     )
+    cfg_lock_path = lane_cfg.get("render_lock_path")
+    render_lock_path = Path(str(cfg_lock_path)) if cfg_lock_path else None
 
     eff_store.ensure_rows(lane, due)
     processed: list[dict[str, Any]] = []
@@ -904,7 +1045,11 @@ def run_lane(
             processed.append({"cadence": item.cadence, "period_key": item.period_key, "outcome": "failed", "reason": "missing_drive_folder_id"})
             continue
 
-        rc, payload, call_err = eff_pdf(lane_cfg, eff_item)
+        try:
+            with _shared_render_lock(render_lock_path):
+                rc, payload, call_err = eff_pdf(lane_cfg, eff_item)
+        except TimeoutError:
+            rc, payload, call_err = 124, None, "render_lock_timeout"
         if call_err is not None:
             eff_store.mark_failed(row_id, call_err, eff_now_utc)
             processed.append({"cadence": item.cadence, "period_key": item.period_key, "outcome": "failed", "reason": call_err})
@@ -1035,6 +1180,25 @@ def wake_billing_harvest(*, sender: Callable[..., bool] | None = None) -> dict[s
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "mark-done":
+        mp = argparse.ArgumentParser(prog="report_runner.py mark-done")
+        mp.add_argument("--lane", required=True, choices=VALID_LANES)
+        mp.add_argument("--cadence", required=True, choices=CADENCES)
+        mp.add_argument("--period", required=True)
+        mp.add_argument("--file-id", required=True)
+        mp.add_argument("--md5", required=True)
+        mp.add_argument("--json", action="store_true")
+        margs = mp.parse_args(raw_argv[1:])
+        try:
+            out = mark_done_manual(margs.lane, margs.cadence, margs.period, margs.file_id, margs.md5)
+        except Exception as exc:  # noqa: BLE001
+            code = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+            print(json.dumps({"status": "error", "error": _trim_err(code)}), file=sys.stderr)
+            return 1
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lane", default=None, choices=VALID_LANES)
     parser.add_argument("--wake-billing-harvest", action="store_true", help="Send monthly Gmail billing harvest wake to COS (no CXO_ROLE needed)")
@@ -1043,7 +1207,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--owner", default=None)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--json", action="store_true")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
 
     if args.wake_billing_harvest:
         try:

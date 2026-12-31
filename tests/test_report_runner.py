@@ -164,6 +164,39 @@ class MemoryRunStore:
         )
         self.conn.commit()
 
+    def upsert_manual_done(
+        self,
+        lane: str,
+        cadence: str,
+        period_key: str,
+        drive_file_id: str,
+        md5_hex: str,
+        generated_at: datetime,
+    ) -> dict[str, Any]:
+        md5_clean = md5_hex.strip().lower()
+        fid_clean = drive_file_id.strip()
+        existing = self.get_row(lane, cadence, period_key)
+        if existing is not None and existing["status"] == "done":
+            if existing["drive_file_id"] == fid_clean and str(existing["md5"] or "").lower() == md5_clean:
+                return existing
+            raise ValueError("period_already_done_different_file")
+        self.conn.execute(
+            """
+            INSERT INTO report_runs (lane, cadence, period_key, status, is_backfill, drive_file_id, md5, generated_at, line_status, updated_at)
+            VALUES (?, ?, ?, 'done', 0, ?, ?, ?, 'none', ?)
+            ON CONFLICT (lane, cadence, period_key) DO UPDATE
+            SET status='done', drive_file_id=excluded.drive_file_id, md5=excluded.md5,
+                generated_at=excluded.generated_at, last_error=NULL, missing_inputs='[]',
+                claimed_by=NULL, claimed_at=NULL, lease_expires_at=NULL, updated_at=excluded.updated_at
+            WHERE status <> 'done'
+            """,
+            (lane, cadence, period_key, fid_clean, md5_clean, generated_at.isoformat(), generated_at.isoformat()),
+        )
+        self.conn.commit()
+        row = self.get_row(lane, cadence, period_key)
+        assert row is not None
+        return row
+
     def list_unnotified_backfills(self, lane: str) -> list[dict[str, Any]]:
         cur = self.conn.execute(
             """
@@ -519,6 +552,14 @@ def test_coo_lane_disabled_and_config_timers_and_ddl_parity():
     cfg = rr.load_config(ROOT / "config" / "report-runs.yaml")
     assert cfg["lanes"]["cfo"]["drive_folder_id"] == "156Iv885P4jcfpquKkoiH7WHgO18hw2h_"
     assert cfg["lanes"]["cfo"]["line_target"] == "ceo"
+    assert cfg["lanes"]["cfo"]["first_period"] == {
+        "daily": "2027-01-01",
+        "weekly": "2027-W01",
+        "monthly": "2027-01",
+        "quarterly": "2027-Q1",
+        "annual": "2027",
+    }
+    assert cfg["lanes"]["cfo"]["render_lock_path"] == cfg["lanes"]["coo"]["render_lock_path"]
     assert cfg["lanes"]["coo"]["enabled"] is False
     assert cfg["lanes"]["coo"]["drive_folder_id"] == "1rgD2lh8pK9Wkjhh560JcoqZ8WPbMKY34"
     assert "tools/cos_report_pdf.py" in cfg["lanes"]["coo"]["pdf_cmd"]
@@ -654,3 +695,53 @@ def test_silent_failure_alerts_deduped_and_harvest_works_without_cxo_role(tmp_pa
     res_h = rr.wake_billing_harvest()
     assert res_h == {"status": "ok", "target": "coo"}
     assert sent_harvest == [("coo", "4da7cfa6", "system", "gmail-billing-harvest", "ask")]
+
+
+def test_mark_done_manual_verifies_drive_md5_and_never_sends_line(tmp_path: Path):
+    store = MemoryRunStore()
+    drive = FakeDriveOps()
+    pdf, md5 = _make_pdf(tmp_path, "2026-12.pdf", b"manual-december-report")
+    uploaded = drive.upload_file(pdf, pdf.name, "fld_cfo")
+    fid = uploaded["id"]
+
+    # Wrong MD5 -> refused, nothing written to DB.
+    with pytest.raises(ValueError, match="drive_md5_mismatch"):
+        rr.mark_done_manual("cfo", "monthly", "2026-12", fid, "f" * 32, store=store, drive_ops=drive)
+    assert store.get_row("cfo", "monthly", "2026-12") is None
+
+    # Matching MD5 -> done, line_status remains 'none' (never sends LINE).
+    out = rr.mark_done_manual("cfo", "monthly", "2026-12", fid, md5, store=store, drive_ops=drive)
+    assert out["status"] == "done" and out["drive_file_id"] == fid and out["line_status"] == "none"
+    row = store.get_row("cfo", "monthly", "2026-12")
+    assert row is not None and row["status"] == "done" and row["line_status"] == "none"
+
+    # Re-marking same file id + md5 is idempotent.
+    out2 = rr.mark_done_manual("cfo", "monthly", "2026-12", fid, md5, store=store, drive_ops=drive)
+    assert out2["drive_file_id"] == fid
+
+    # Overwriting with a different file id is refused.
+    pdf2, md5_2 = _make_pdf(tmp_path, "2026-12-other.pdf", b"other")
+    fid2 = drive.upload_file(pdf2, pdf2.name, "fld_cfo")["id"]
+    with pytest.raises(ValueError, match="period_already_done_different_file"):
+        rr.mark_done_manual("cfo", "monthly", "2026-12", fid2, md5_2, store=store, drive_ops=drive)
+
+
+def test_shared_render_lock_blocks_second_holder_until_timeout(tmp_path: Path):
+    import fcntl
+    import os
+
+    lock_file = tmp_path / "render.lock"
+    fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(TimeoutError, match="render_lock_timeout"):
+            with rr._shared_render_lock(lock_file, wait_s=0.3):
+                pass
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+    # After release, lock acquires cleanly.
+    entered = False
+    with rr._shared_render_lock(lock_file, wait_s=0.5):
+        entered = True
+    assert entered is True
