@@ -1550,7 +1550,7 @@ def _run_pull_pipeline_locked(
                     sender_fn=alert_sender,
                 )
             else:
-                tail = " ".join(str(getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").split())[:160]
+                tail = " ".join(str(getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").split())[-400:]
                 step_statuses[step_key] = {"status": "failed", "exit_code": rc, "reason": tail or f"exit_{rc}"}
         except subprocess.TimeoutExpired:
             step_statuses[step_key] = {"status": "failed", "exit_code": None, "reason": f"timeout_after_{int(step_timeout)}s"}
@@ -1592,7 +1592,7 @@ def _run_pull_pipeline_locked(
                 _write_json_atomic(daily_dir / f"yt-{ch_name}.json", parsed)
                 step_statuses[step_key] = {"status": "ok", "exit_code": 0, "reason": None}
             else:
-                tail = " ".join(str(getattr(proc, "stderr", "") or "").split())[:160]
+                tail = " ".join(str(getattr(proc, "stderr", "") or "").split())[-400:]
                 step_statuses[step_key] = {"status": "failed", "exit_code": rc, "reason": tail or f"exit_{rc}"}
         except subprocess.TimeoutExpired:
             step_statuses[step_key] = {"status": "failed", "exit_code": None, "reason": f"timeout_after_{int(yt_timeout)}s"}
@@ -1620,6 +1620,7 @@ def _run_pull_pipeline_locked(
                     out_path=daily_dir / rl_name,
                     keywords_config=rl_kw_cfg,
                     root=root,
+                    channel="all",
                 )
                 rl_statuses = {k: (v.get("status") if isinstance(v, Mapping) else None) for k, v in (rl_payload.get("sources") or {}).items()}
                 has_err = any(s in ("error", "stale") for s in rl_statuses.values())

@@ -121,7 +121,10 @@ EXIT_SIGNED_OUT = 4
 _VERIFICATION_MARKERS = (
     "verify to continue",
     "captcha",
-    "ยืนยันตัวตน",
+    # Never the bare "ยืนยันตัวตน": clip 7720336115638652181's own caption says "ไม่ต้อง...ยืนยันตัวตนใหม่".
+    "ยืนยันตัวตนเพื่อดำเนินการต่อ",
+    "ยืนยันเพื่อดำเนินการต่อ",
+    "ลากตัวเลื่อนเพื่อ",
     "security check",
     "slide to verify",
     "เลื่อนเพื่อยืนยัน",
