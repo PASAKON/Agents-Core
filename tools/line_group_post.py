@@ -517,6 +517,13 @@ def wait_for_lunar_clear(
 
 # ---- Gate 1: Preflight & /run Card Builders -------------------------------------------------
 
+@dataclass(frozen=True)
+class RoomProbe:
+    canonical_group: str
+    slug: str
+    post_key: str
+
+
 @dataclass
 class PreflightResult:
     alias: str
@@ -824,6 +831,7 @@ def _run_session1_task(
     poll_s: float = 4.0,
 ) -> dict[str, Any]:
     fwd = win_dir.replace("\\", "/")
+    result_path = local_dir / f"{task_name}.result.json"
     _win_ps(f"""$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'
 $a=New-ScheduledTaskAction -Execute '{exe}' -Argument '{arguments.replace("'", "''")}' -WorkingDirectory '{WIN_REPO}'
 $p=New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive
@@ -834,8 +842,8 @@ Start-ScheduledTask {task_name}
     if not wait_for_result:
         time.sleep(5.0)
         try:
-            _win_scp(f"winbox:{fwd}/result.json", str(local_dir / "result.json"))
-            return json.loads((local_dir / "result.json").read_text(encoding="utf-8-sig"))
+            _win_scp(f"winbox:{fwd}/result.json", str(result_path))
+            return json.loads(result_path.read_text(encoding="utf-8-sig"))
         except (subprocess.SubprocessError, OSError, ValueError):
             return {"ok": True}
     ended = False
@@ -849,8 +857,8 @@ Start-ScheduledTask {task_name}
             break
     try:
         if ended:
-            _win_scp(f"winbox:{fwd}/result.json", str(local_dir / "result.json"))
-            return json.loads((local_dir / "result.json").read_text(encoding="utf-8-sig"))
+            _win_scp(f"winbox:{fwd}/result.json", str(result_path))
+            return json.loads(result_path.read_text(encoding="utf-8-sig"))
         return {"ok": False, "error": "task_timeout"}
     except (subprocess.SubprocessError, OSError, ValueError) as exc:
         return {"ok": False, "error": f"result_missing:{exc}"}
@@ -963,7 +971,7 @@ class WinboxOps:
 
     def keep_memo_drytest(
         self,
-        pf: PreflightResult,
+        pf: PreflightResult | RoomProbe,
         staged: dict[str, Any],
         local_dir: Path,
         *,
@@ -999,7 +1007,7 @@ class WinboxOps:
                 pass
         return res
 
-    def build_open_group_job(self, pf: PreflightResult, win_dir: str, *, now: datetime | None = None) -> dict[str, Any]:
+    def build_open_group_job(self, pf: PreflightResult | RoomProbe, win_dir: str, *, now: datetime | None = None) -> dict[str, Any]:
         ref = now or datetime.now(timezone.utc)
         return {
             "mode": "open",
@@ -1030,9 +1038,9 @@ class WinboxOps:
             max_polls=12,
             poll_s=2.0,
         )
-        return str(res.get("header_text") or "").strip()
+        return str(res.get("header_text") or "").strip() if res.get("ok") else ""
 
-    def open_group(self, pf: PreflightResult, staged: dict[str, Any], local_dir: Path) -> dict[str, Any]:
+    def open_group(self, pf: PreflightResult | RoomProbe, staged: dict[str, Any], local_dir: Path) -> dict[str, Any]:
         win_dir = f"{staged['win_dir']}\\open"
         fwd = win_dir.replace("\\", "/")
         job = self.build_open_group_job(pf, win_dir)
@@ -1083,7 +1091,7 @@ class WinboxOps:
             "result_json": win_dir + "\\result.json",
             "env_file": WIN_REPO + "\\.env",
         }
-        job_path = local_dir / "job.json"
+        job_path = local_dir / "post.job.json"
         job_path.write_text(json.dumps(job, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         _win_scp(str(job_path), f"winbox:{fwd}/job.json")
         res = _run_session1_task(
@@ -1148,6 +1156,48 @@ class WinboxOps:
 
 
 # ---- End-to-End Safe Send & Unsend Orchestrators -------------------------------------------
+
+def check_rooms(
+    *, ops: WinboxOps | None = None, root: Path = WORK_ROOT,
+    home_lock_fn: Callable[[str], dict[str, Any]] | None = None,
+) -> list[str]:
+    """Check the live UI without staging a post, sending or changing the incident state."""
+    win = ops or WinboxOps()
+    wait_for_lunar_clear(home_lock_fn=home_lock_fn, winbox_tasks_busy_fn=win.tasks_busy)
+    win.check_ceo_hold()
+    key = secrets.token_hex(8)
+    folder = root / f"room-check-{key}"
+    folder.mkdir(mode=0o700)
+    checked = []
+    win.take_lease(f"{PIPE_ID}:check:{key}", minutes=15)
+    try:
+        win.deploy_helper()
+        peek = win.peek(key, folder, 1)
+        if not peek.get("ok") or peek.get("line_state") != "logged_in_ready":
+            raise PipeError("LINE is not ready for a room check", EXIT_REFUSED)
+        assert_account_mentor_g(peek.get("account_sentinel") or "")
+        for canonical, slug in ALLOWED_OPENCHATS.values():
+            win.check_ceo_hold()
+            target = RoomProbe(canonical, slug, secrets.token_hex(8))
+            local = folder / slug
+            local.mkdir(mode=0o700)
+            staged = {"win_dir": f"{WIN_REPO}\\state\\jobs\\pipe-check-{target.post_key}"}
+            if not checked:
+                memo = win.keep_memo_drytest(target, staged, local, no_send=True)
+                if not memo.get("ok") or memo.get("canary_sent") or str(memo.get("header_text")).strip().lower() != "keep memo":
+                    raise PipeError("Keep Memo dry check failed", EXIT_KEEP_MEMO_FAILED)
+            opened = win.open_group(target, staged, local)
+            header = str(opened.get("header_text") or "").casefold()
+            matches = [name for name, titles in send_incidents.LINE_ROOM_ALLOWLIST.items()
+                       if any(title.casefold() in header for title in titles)]
+            if not opened.get("ok") or matches != [slug] or not (local / "shot-open.png").is_file():
+                raise PipeError(f"Room check failed: {slug}; evidence: {local}", EXIT_WRONG_ROOM)
+            checked.append(slug)
+            print(f"Verified {slug}: {local / 'shot-open.png'}", flush=True)
+    finally:
+        win.give_back_lease()
+    return checked
+
 
 def execute_send(
     pf: PreflightResult,
@@ -1432,7 +1482,16 @@ def list_posts(posts_dir: Path = POSTS_DIR, *, limit: int = 20) -> list[dict[str
         res_path = entry / "result.json"
         if res_path.is_file():
             try:
-                res_ok = json.loads(res_path.read_text(encoding="utf-8-sig")).get("ok")
+                result = json.loads(res_path.read_text(encoding="utf-8-sig"))
+                res_ok = (
+                    isinstance(result, dict)
+                    and result.get("post_key") == entry.name
+                    and result.get("ok") is True
+                    and not result.get("partial")
+                    and result.get("account_confirmed") in ("G.", "Mentor.G")
+                    and bool(result.get("shot_sent"))
+                    and (entry / "shot-sent.png").is_file()
+                )
             except (OSError, ValueError):
                 res_ok = None
         rows.append({
@@ -1766,6 +1825,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_un.add_argument("--lunar-wait-s", type=float, default=180.0)
     p_un.add_argument("--offline-test", action="store_true")
 
+    sub.add_parser("check-rooms", help="Check Keep Memo and all live OpenChat headers without posting")
     p_posts = sub.add_parser("posts", help="List recorded OpenChat posts")
     p_posts.add_argument("--limit", type=int, default=20)
     p_posts.add_argument("--json", action="store_true")
@@ -1786,6 +1846,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        if args.cmd == "check-rooms":
+            check_rooms()
+            return EXIT_OK
         if args.cmd == "preflight":
             pf = run_preflight(
                 group=args.group,

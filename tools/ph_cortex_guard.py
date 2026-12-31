@@ -57,7 +57,6 @@ STANDING_PH_PROJECTS = frozenset({
 TAIL_READ_BYTES = 65536
 SID_FILE_RE = re.compile(rf"^{re.escape(PH_ROLE)}-([0-9a-f]{{8}})\.paseo$")
 REMOTE_FILE_RE = re.compile(rf"^{re.escape(PH_ROLE)}-([0-9a-f]{{8}})\.remote$")
-STEP_INDEX_RE = re.compile(r'"step_index"\s*:\s*(\d+)')
 CORTEX_ERROR_RE = re.compile(
     r"(?:expected tool step at index \d+,\s*got CORTEX_STEP_TYPE_ERROR_MESSAGE"
     r"|CORTEX_STEP_TYPE_ERROR_MESSAGE)",
@@ -91,10 +90,25 @@ def _scan_transcript(conv_id: str, brain_dir: Path) -> tuple[int, bool, str]:
     tail = _read_tail_text(tpath)
     if not tail:
         return 0, False, ""
-    steps = [int(m.group(1)) for m in STEP_INDEX_RE.finditer(tail)]
-    max_step = max(steps) if steps else 0
-    m_err = CORTEX_ERROR_RE.search(tail)
-    return max_step, bool(m_err), (m_err.group(0)[:160] if m_err else "")
+    max_step = 0
+    snippet = ""
+    for line in tail.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        step = event.get("step_index")
+        if isinstance(step, int):
+            max_step = max(max_step, step)
+        kind = str(event.get("type", "")).upper()
+        if kind not in {"ERROR", "ERROR_MESSAGE", "CORTEX_STEP_TYPE_ERROR_MESSAGE"}:
+            continue
+        match = CORTEX_ERROR_RE.search(line)
+        if match:
+            snippet = match.group(0)[:160]
+    return max_step, bool(snippet), snippet
 
 
 def _transcript_max_bytes(conv_id: str, brain_dir: Path) -> int:
@@ -130,9 +144,7 @@ def _extract_paseo_error(info: dict[str, Any]) -> str:
             msg = str(val.get("message") or val.get("detail") or "")
             if msg.strip():
                 return msg.strip()
-    raw_dump = json.dumps(info, ensure_ascii=False)
-    m = CORTEX_ERROR_RE.search(raw_dump)
-    return m.group(0) if m else ""
+    return ""
 
 
 def inspect_ph(
