@@ -24,10 +24,10 @@ lanes:
     max_attempts: 5
     pdf_timeout_s: 300
     # Runner owns none of 2026-12 / 2026-Q4 / 2026 (CFO files by hand + mark-done).
-    # Note: Sat 2 Jan 2027 is ISO week 2026-W53; awaiting CFO confirmation on 2027-W01 vs 2026-W53.
+    # Weekly confirmed as 2026-W53 by CFO (Sat 2 Jan 2027 is ISO week 2026-W53).
     first_period:
       daily: "2027-01-01"
-      weekly: "2027-W01"
+      weekly: "2026-W53"
       monthly: "2027-01"
       quarterly: "2027-Q1"
       annual: "2027"

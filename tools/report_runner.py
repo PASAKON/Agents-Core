@@ -290,8 +290,9 @@ class PostgresRunStore:
                 cur.execute(
                     """
                     INSERT INTO public.report_runs
-                        (lane, cadence, period_key, status, is_backfill, drive_file_id, md5, generated_at, line_status, updated_at)
-                    VALUES (%s, %s, %s, 'done', FALSE, %s, %s, %s, 'none', %s)
+                        (lane, cadence, period_key, status, is_backfill, drive_file_id, md5, generated_at,
+                         claimed_by, line_status, updated_at)
+                    VALUES (%s, %s, %s, 'done', FALSE, %s, %s, %s, 'manual', 'none', %s)
                     ON CONFLICT (lane, cadence, period_key) DO UPDATE
                     SET status = 'done',
                         drive_file_id = EXCLUDED.drive_file_id,
@@ -299,7 +300,7 @@ class PostgresRunStore:
                         generated_at = EXCLUDED.generated_at,
                         last_error = NULL,
                         missing_inputs = '[]'::jsonb,
-                        claimed_by = NULL,
+                        claimed_by = 'manual',
                         claimed_at = NULL,
                         lease_expires_at = NULL,
                         updated_at = EXCLUDED.updated_at
@@ -337,7 +338,7 @@ class PostgresRunStore:
                 cur.execute(
                     """
                     SELECT id, cadence, period_key, status, is_backfill, attempts,
-                           last_error, line_status, card_id, drive_file_id
+                           last_error, claimed_by, line_status, card_id, drive_file_id
                     FROM public.report_runs
                     WHERE lane = %s
                     ORDER BY cadence, period_key
@@ -884,7 +885,9 @@ def _emit_silent_failure_alerts(
             if due_it.due_at_bkk.date() < now_bkk.date() or (due_it.due_at_bkk.date() == now_bkk.date() and past_last_wake_today):
                 problems.append(("due_day_not_done", _safe_reason_word(row.get("last_error"), st)))
         if st == "done" and cad in ("daily", "weekly") and not is_bf and line_st in ("none", "claimed", "unknown"):
-            problems.append(("line_not_sent", f"line_{_safe_reason_word(line_st, 'missing')}"))
+            # Hand-filed rows recorded via mark-done intentionally skip LINE (claimed_by='manual', line_status='none').
+            if not (line_st == "none" and str(row.get("claimed_by") or "") == "manual"):
+                problems.append(("line_not_sent", f"line_{_safe_reason_word(line_st, 'missing')}"))
 
         for kind, reason_word in problems:
             dedup_key = f"{lane}:{cad}:{pkey}:{kind}"

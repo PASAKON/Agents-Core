@@ -182,12 +182,12 @@ class MemoryRunStore:
             raise ValueError("period_already_done_different_file")
         self.conn.execute(
             """
-            INSERT INTO report_runs (lane, cadence, period_key, status, is_backfill, drive_file_id, md5, generated_at, line_status, updated_at)
-            VALUES (?, ?, ?, 'done', 0, ?, ?, ?, 'none', ?)
+            INSERT INTO report_runs (lane, cadence, period_key, status, is_backfill, drive_file_id, md5, generated_at, claimed_by, line_status, updated_at)
+            VALUES (?, ?, ?, 'done', 0, ?, ?, ?, 'manual', 'none', ?)
             ON CONFLICT (lane, cadence, period_key) DO UPDATE
             SET status='done', drive_file_id=excluded.drive_file_id, md5=excluded.md5,
                 generated_at=excluded.generated_at, last_error=NULL, missing_inputs='[]',
-                claimed_by=NULL, claimed_at=NULL, lease_expires_at=NULL, updated_at=excluded.updated_at
+                claimed_by='manual', claimed_at=NULL, lease_expires_at=NULL, updated_at=excluded.updated_at
             WHERE status <> 'done'
             """,
             (lane, cadence, period_key, fid_clean, md5_clean, generated_at.isoformat(), generated_at.isoformat()),
@@ -213,7 +213,7 @@ class MemoryRunStore:
         cur = self.conn.execute(
             """
             SELECT id, cadence, period_key, status, is_backfill, attempts,
-                   last_error, missing_inputs, line_status, card_id, drive_file_id
+                   last_error, missing_inputs, claimed_by, line_status, card_id, drive_file_id
             FROM report_runs
             WHERE lane=?
             ORDER BY cadence, period_key
@@ -554,11 +554,12 @@ def test_coo_lane_disabled_and_config_timers_and_ddl_parity():
     assert cfg["lanes"]["cfo"]["line_target"] == "ceo"
     assert cfg["lanes"]["cfo"]["first_period"] == {
         "daily": "2027-01-01",
-        "weekly": "2027-W01",
+        "weekly": "2026-W53",
         "monthly": "2027-01",
         "quarterly": "2027-Q1",
         "annual": "2027",
     }
+    assert cfg["lanes"]["coo"]["first_period"]["weekly"] == "2027-W01"
     assert cfg["lanes"]["cfo"]["render_lock_path"] == cfg["lanes"]["coo"]["render_lock_path"]
     assert cfg["lanes"]["coo"]["enabled"] is False
     assert cfg["lanes"]["coo"]["drive_folder_id"] == "1rgD2lh8pK9Wkjhh560JcoqZ8WPbMKY34"
@@ -724,6 +725,76 @@ def test_mark_done_manual_verifies_drive_md5_and_never_sends_line(tmp_path: Path
     fid2 = drive.upload_file(pdf2, pdf2.name, "fld_cfo")["id"]
     with pytest.raises(ValueError, match="period_already_done_different_file"):
         rr.mark_done_manual("cfo", "monthly", "2026-12", fid2, md5_2, store=store, drive_ops=drive)
+
+
+def test_mark_done_daily_weekly_suppresses_false_line_alert_only_for_manual_none(tmp_path: Path):
+    cfg = _write_cfg(tmp_path, first_daily="2027-01-03")
+    raw_cfg = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    raw_cfg["lanes"]["cfo"]["first_period"].update({
+        "weekly": "2026-W53",
+        "monthly": "2027-01",
+        "quarterly": "2027-Q1",
+        "annual": "2027",
+    })
+    cfg.write_text(yaml.safe_dump(raw_cfg), encoding="utf-8")
+
+    store = MemoryRunStore()
+    drive = FakeDriveOps()
+    alerts: list[tuple[str, str, str]] = []
+    alert_file = tmp_path / "alerts-manual.json"
+    pdf_d, md5_d = _make_pdf(tmp_path, "d-manual.pdf", b"daily-manual")
+    fid_d = drive.upload_file(pdf_d, pdf_d.name, "fld_cfo")["id"]
+    pdf_w, md5_w = _make_pdf(tmp_path, "w-manual.pdf", b"weekly-manual")
+    fid_w = drive.upload_file(pdf_w, pdf_w.name, "fld_cfo")["id"]
+
+    # Mark daily + weekly hand-filed: claimed_by='manual', is_backfill=False, line_status='none'.
+    rr.mark_done_manual("cfo", "daily", "2027-01-03", fid_d, md5_d, store=store, drive_ops=drive)
+    rr.mark_done_manual("cfo", "weekly", "2026-W53", fid_w, md5_w, store=store, drive_ops=drive)
+    assert store.get_row("cfo", "daily", "2027-01-03")["claimed_by"] == "manual"
+    assert store.get_row("cfo", "daily", "2027-01-03")["is_backfill"] is False
+    assert store.get_row("cfo", "weekly", "2026-W53")["claimed_by"] == "manual"
+
+    out = rr.run_lane(
+        "cfo", config_path=cfg, now_utc=datetime(2027, 1, 4, 17, 30, tzinfo=TH),
+        store=store, drive_ops=drive,
+        alert_sender=lambda r, s, b: alerts.append((r, s, b)) or True,
+        card_sender=lambda *a: (_ for _ in ()).throw(AssertionError("no backfill card expected")),
+        alert_state_path=alert_file, env={},
+    )
+    assert alerts == []
+    assert out["backfill_card_id"] is None
+
+    # Runner-done daily row (claimed_by=NULL) with line_status='none' MUST still alert line_not_sent.
+    st2 = MemoryRunStore()
+    rr.mark_done_manual("cfo", "weekly", "2026-W53", fid_w, md5_w, store=st2, drive_ops=drive)
+    st2.ensure_rows("cfo", [rr.DuePeriod("daily", "2027-01-03", datetime(2027, 1, 4, 9, 0, tzinfo=TH), False)])
+    row2 = st2.get_row("cfo", "daily", "2027-01-03")
+    assert row2 is not None
+    st2.mark_done(int(row2["id"]), fid_d, md5_d, datetime(2027, 1, 4, 9, 5, tzinfo=TH))
+    assert st2.get_row("cfo", "daily", "2027-01-03")["claimed_by"] is None
+    alerts2: list[tuple[str, str, str]] = []
+    rr.run_lane(
+        "cfo", config_path=cfg, now_utc=datetime(2027, 1, 4, 17, 30, tzinfo=TH),
+        store=st2, drive_ops=drive,
+        alert_sender=lambda r, s, b: alerts2.append((r, s, b)) or True,
+        alert_state_path=tmp_path / "alerts-runner-none.json", env={},
+    )
+    assert len(alerts2) == 1 and "line_not_sent" in alerts2[0][1]
+
+    # Defense-in-depth: manual row whose line_status somehow reached 'unknown' still alerts.
+    st3 = MemoryRunStore()
+    rr.mark_done_manual("cfo", "weekly", "2026-W53", fid_w, md5_w, store=st3, drive_ops=drive)
+    rr.mark_done_manual("cfo", "daily", "2027-01-03", fid_d, md5_d, store=st3, drive_ops=drive)
+    st3.conn.execute("UPDATE report_runs SET line_status='unknown' WHERE cadence='daily' AND period_key='2027-01-03'")
+    st3.conn.commit()
+    alerts3: list[tuple[str, str, str]] = []
+    rr.run_lane(
+        "cfo", config_path=cfg, now_utc=datetime(2027, 1, 4, 17, 30, tzinfo=TH),
+        store=st3, drive_ops=drive,
+        alert_sender=lambda r, s, b: alerts3.append((r, s, b)) or True,
+        alert_state_path=tmp_path / "alerts-manual-unk.json", env={},
+    )
+    assert len(alerts3) == 1 and "line_not_sent" in alerts3[0][1]
 
 
 def test_shared_render_lock_blocks_second_holder_until_timeout(tmp_path: Path):
