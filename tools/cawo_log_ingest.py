@@ -667,6 +667,23 @@ def collect_usage_for_day(
     }
 
 
+def _is_missing_table_error(exc: BaseException) -> bool:
+    """Return True when Postgres/SQLite reports that cawo_usage_daily does not exist yet."""
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if getattr(cur, "sqlstate", None) == "42P01" or type(cur).__name__ == "UndefinedTable":
+            return True
+        msg = str(cur).lower()
+        if "cawo_usage_daily" in msg and ("does not exist" in msg or "no such table" in msg or "undefined table" in msg):
+            return True
+        if "no such table" in msg or "relation \"public.cawo_usage_daily\" does not exist" in msg:
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--day", required=True, help="UTC day YYYY-MM-DD")
@@ -690,8 +707,20 @@ def main(argv: list[str] | None = None) -> int:
         )
         result["mode"] = "write" if args.write else "dry-run"
         if args.write:
-            with db.get_conn() as conn:
-                result["rows_written"] = upsert_usage_rows(conn, result["rows"])
+            try:
+                with db.get_conn() as conn:
+                    conn.execute("SELECT 1 FROM public.cawo_usage_daily LIMIT 0")
+                    result["rows_written"] = upsert_usage_rows(conn, result["rows"])
+            except Exception as exc:  # noqa: BLE001
+                if _is_missing_table_error(exc):
+                    print(
+                        "ERROR: table public.cawo_usage_daily does not exist yet. "
+                        "Apply docs/design/cawo-usage-ddl.sql via scripts/hub/apply-ddl.sh "
+                        "(requires CEO card) before running --write.",
+                        file=sys.stderr,
+                    )
+                    return 3
+                raise
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     except ValueError as exc:

@@ -246,3 +246,57 @@ def test_aggregate_runner_fit_rows_constraints():
     assert r["n_total"] == r["n_pass"] + r["n_redo"] + r["n_fail"] == 3
     assert r["n_first_pass"] == 1 <= r["n_pass"]
     assert r["minutes_sum"] == 6.5
+
+
+def test_ddl_file_matches_design_doc_byte_for_byte():
+    design_text = (ROOT / "docs" / "plans" / "cawo-184-phase1-design.md").read_text(encoding="utf-8")
+    marker_start = "```sql\n"
+    idx = design_text.index(marker_start) + len(marker_start)
+    end = design_text.index("```", idx)
+    expected = design_text[idx:end]
+    actual = (ROOT / "docs" / "design" / "cawo-usage-ddl.sql").read_text(encoding="utf-8")
+    assert actual == expected
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: sqlite3.OperationalError("no such table: public.cawo_usage_daily"),
+        lambda: type("UndefinedTable", (Exception,), {"sqlstate": "42P01"})(
+            'relation "public.cawo_usage_daily" does not exist'
+        ),
+    ],
+)
+def test_write_fails_cleanly_when_table_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    exc_factory,
+):
+    from contextlib import contextmanager
+
+    class _MissingTableConn:
+        def execute(self, sql: str, params=()):
+            raise exc_factory()
+
+    @contextmanager
+    def _fake_get_conn():
+        yield _MissingTableConn()
+
+    monkeypatch.setattr(ingest.db, "get_conn", _fake_get_conn)
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    rc = ingest.main([
+        "--day", "2027-01-01",
+        "--host", "contabo",
+        "--claude-dir", str(empty_dir),
+        "--codex-dir", str(empty_dir),
+        "--agy-dir", str(empty_dir),
+        "--write",
+    ])
+    captured = capsys.readouterr()
+    assert rc == 3
+    assert "docs/design/cawo-usage-ddl.sql" in captured.err
+    assert "does not exist yet" in captured.err
+    assert "Traceback" not in captured.err
+    assert captured.out == ""
