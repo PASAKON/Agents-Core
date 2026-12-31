@@ -1,0 +1,10 @@
+[Unit]
+Description=Run COS Non-Family Scheduled Checkpoint Dispatcher every 60 seconds
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+Persistent=true
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,23 @@
+# Safe non-family COS scheduled checkpoint dispatcher (never uses 172.18.0.1:8644/v1/wake).
+# Runs every 60s; sends due items via lib.mailbox.send + agent_transport.paseo_wake (COS-CHECKPOINT).
+[Unit]
+Description=COS Non-Family Scheduled Checkpoint Dispatcher
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+UMask=0007
+WorkingDirectory=/opt/MoonieXHQ/Agents/Core
+Environment=HOME=/root
+Environment=PYTHONUNBUFFERED=1
+Environment=ORG_HOST=contabo
+Environment=PYTHONPATH=/opt/MoonieXHQ/Agents/Core
+Environment=ORG_COS_CHECKPOINTS_PATH=/opt/MoonieXHQ/Agents/Core/state/cos-checkpoints/checkpoints.json
+Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/bin/bash /opt/MoonieXHQ/Agents/Core/scripts/hub/with-org-db-env.sh /opt/MoonieXHQ/Agents/Core/.venv/bin/python -m tools.cos_checkpoint tick --json
+TimeoutStartSec=120s
+Nice=10
+CPUQuota=20%
+MemoryMax=128M

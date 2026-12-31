@@ -1004,6 +1004,8 @@ _LEAD_MAGNET_BIND_SUBCMDS = frozenset({"list", "check", "bind"})
 _LINE_GROUP_POST_ROLES = frozenset(r for r in CLEVELS if r not in ("cgo", "cfo"))
 _LINE_GROUP_POST_SUBCMDS = frozenset({"preflight", "card", "raise", "card-unsend", "raise-unsend", "posts", "queue"})
 _CGO_PIPE_ROLES = frozenset({"cgo", "cto"})
+_COS_CHECKPOINT_ROLES = frozenset({"coo", "cto"})
+_COS_CHECKPOINT_SUBCMDS = frozenset({"add", "list", "cancel"})
 _EA_LINE_PROXY_PH_SESSION = "d2edb2cf"
 _EA_LINE_PROXY_SUBCMDS = frozenset({"status", "bot-info", "validate-flex", "richmenu-tester", "mock-reset", "logs"})
 _EA_LINE_PROXY_DENIED_FLAGS = frozenset({
@@ -1091,6 +1093,17 @@ def org_python(words: list[str], cwd: str, role: str, *, session_id: str = "", h
         if role == "cfo" and _valid_cfo_broker_revenue_args(rest):
             return
         raise No("broker_revenue runs only as cfo: bash scripts/hub/org-python.sh tools/broker_revenue.py --month YYYY-MM [--broker xm|exness|all] [--api-only]")
+    if name == "cos_checkpoint":
+        if role not in _COS_CHECKPOINT_ROLES:
+            raise No("cos_checkpoint runs only as coo or cto")
+        if not rest or rest[0] not in (_COS_CHECKPOINT_SUBCMDS | {"--help", "-h"}):
+            raise No(f"cos_checkpoint {rest[0] if rest else ''} is not on the list for rooms")
+        for w in rest[1:]:
+            opt, _eq, _value = w.partition("=")
+            if opt == "--store" or (opt.startswith("--") and len(opt) > 3 and "--store".startswith(opt)):
+                raise No("cos_checkpoint --store override is not allowed in rooms")
+        words_readable(rest, cwd, files_only=True, role=role)
+        return
     if name == "g2_queue":
         if role not in _G2_QUEUE_ROLES:
             raise No("g2_queue runs only as a C-level session")
