@@ -139,3 +139,114 @@ export class FloorLock {
     };
   }
 }
+
+/**
+ * Breaker 7: Verify a Discord voice channel on a shared community guild is strictly isolated
+ * to `DISCORD_CEO_USER_ID` + `knownBotIds`. `@everyone` MUST explicitly deny ViewChannel and Connect.
+ */
+export function verifyPrivateExecutiveChannel(channelSnapshot, { guildId, ceoUserId, knownBotIds = [] } = {}) {
+  let expectedGuild;
+  let expectedCeo;
+  try {
+    expectedGuild = assertValidSnowflake(guildId, 'guild_id');
+    expectedCeo = assertValidSnowflake(ceoUserId, 'ceo_user_id');
+  } catch (err) {
+    return { ok: false, reason: String(err?.message ?? 'invalid_expected_id'), unauthorizedMembers: [] };
+  }
+  if (!channelSnapshot || typeof channelSnapshot !== 'object') {
+    return { ok: false, reason: 'missing_channel_snapshot', unauthorizedMembers: [] };
+  }
+  if (String(channelSnapshot.guildId ?? '').trim() !== expectedGuild) {
+    return { ok: false, reason: 'cross_guild_mismatch', unauthorizedMembers: [] };
+  }
+  if (channelSnapshot.everyoneCanView !== false || channelSnapshot.everyoneCanConnect !== false) {
+    return { ok: false, reason: 'public_channel_refused', unauthorizedMembers: [] };
+  }
+  const allowed = new Set([expectedCeo, ...(knownBotIds ?? []).map((id) => String(id).trim())]);
+  const overwrites = Array.isArray(channelSnapshot.overwrites) ? channelSnapshot.overwrites : [];
+  const badOverwrites = overwrites
+    .filter((ow) => ow && String(ow.id ?? '').trim() !== expectedGuild && (ow.allowView === true || ow.allowConnect === true))
+    .map((ow) => String(ow.id).trim())
+    .filter((id) => !allowed.has(id));
+  if (badOverwrites.length > 0) {
+    return {
+      ok: false,
+      reason: 'unauthorized_overwrite_refused',
+      unauthorizedMembers: badOverwrites,
+    };
+  }
+  const memberIds = Array.isArray(channelSnapshot.memberIds) ? channelSnapshot.memberIds : [];
+  const unauthorizedMembers = memberIds
+    .map((id) => String(id).trim())
+    .filter((id) => id && !allowed.has(id));
+  if (unauthorizedMembers.length > 0) {
+    return {
+      ok: false,
+      reason: 'unauthorized_member_in_voice',
+      unauthorizedMembers,
+    };
+  }
+  return { ok: true, reason: 'ok', unauthorizedMembers: [] };
+}
+
+/**
+ * Stateful Breaker 7 runtime guard combining pre-join check, pre-send text check,
+ * and real-time `voiceStateUpdate` intruder kill-switch.
+ */
+export function createSecurityGuard({
+  guildId,
+  voiceChannelId,
+  ceoUserId,
+  knownBotIds = [],
+  stopAll = () => {},
+  destroyConnections = () => {},
+  emit = () => {},
+} = {}) {
+  let locked = false;
+  let lockReason = null;
+
+  const lockDown = (reason, extra = {}) => {
+    locked = true;
+    lockReason = reason;
+    stopAll();
+    destroyConnections();
+    emit({ type: 'security_lockdown', reason, ...extra });
+  };
+
+  return {
+    isLocked: () => locked,
+    reason: () => lockReason,
+    verifyJoin(channelSnapshot) {
+      if (locked) return { ok: false, reason: lockReason || 'intruder_locked' };
+      const res = verifyPrivateExecutiveChannel(channelSnapshot, { guildId, ceoUserId, knownBotIds });
+      if (!res.ok) {
+        lockDown(res.reason, res.unauthorizedMembers.length ? { unauthorizedMembers: res.unauthorizedMembers } : {});
+      }
+      return res;
+    },
+    canSendText(channelSnapshot) {
+      if (locked) return { ok: false, reason: 'intruder_locked' };
+      if (!channelSnapshot || String(channelSnapshot.guildId ?? '').trim() !== String(guildId ?? '').trim()) {
+        lockDown('cross_guild_mismatch');
+        return { ok: false, reason: 'cross_guild_mismatch' };
+      }
+      if (channelSnapshot.everyoneCanView !== false) {
+        lockDown('public_channel_refused');
+        return { ok: false, reason: 'public_channel_refused' };
+      }
+      return { ok: true, reason: 'ok' };
+    },
+    onVoiceStateUpdate(newState) {
+      if (!newState || String(newState.channelId ?? '').trim() !== String(voiceChannelId ?? '').trim()) {
+        return { locked, triggered: false };
+      }
+      const uid = String(newState.id ?? '').trim();
+      const allowed = new Set([String(ceoUserId ?? '').trim(), ...(knownBotIds ?? []).map((id) => String(id).trim())]);
+      if (!uid || !allowed.has(uid)) {
+        lockDown('unauthorized_member_in_exec_voice', { userId: uid });
+        return { locked: true, triggered: true };
+      }
+      return { locked, triggered: false };
+    },
+  };
+}
