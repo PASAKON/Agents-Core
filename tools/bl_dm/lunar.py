@@ -1161,6 +1161,55 @@ def _extract_mt5_id(text: str) -> str | None:
     return ids[0] if ids else None
 
 
+_EBOOK_WORD_RE = re.compile(r"อี\s*-?\s*บุ[๊๋]?[กค]|e-?\s*book", re.IGNORECASE)
+
+
+def _clip_keyword_decision(
+    channel_slug: str,
+    typed_peer_text: str,
+    turns: Sequence[Turn],
+    *,
+    facts_summary: dict[str, Any] | None = None,
+    clip_keywords_path: Any = None,
+) -> LunarDecision | None:
+    """A clip keyword gets what the clip promised first (#180, CMO texts in config/tiktok-keywords.yaml);
+    any question about the broker comes after it. Sent once per chat, then the E-Book handoff applies."""
+    entry = None
+    if typed_peer_text:
+        try:
+            from lib import clip_keywords
+
+            entry = clip_keywords.match_clip_dm_reply(
+                typed_peer_text, channel=channel_slug, config_path=clip_keywords_path
+            )
+        except Exception:  # noqa: BLE001 -- a bad keyword file keeps the normal planner running
+            entry = None
+    if entry is not None:
+        bubbles = tuple(entry["dm_reply"])
+        sent_before = any(t.direction == "out" and bubbles[0] in t.text for t in turns)
+        if not sent_before:
+            return LunarDecision(
+                action="reply",
+                stage="clip_keyword_value_first",
+                reply_text="\n".join(bubbles),
+                bubbles=bubbles,
+                reason=f"clip_keyword:{entry['clip_id']}",
+                intent=entry["intent"],
+                facts=dict(facts_summary or {}),
+            )
+    # The value text offers "just the E-Book": asking for it then must not start the broker questions.
+    if (
+        typed_peer_text
+        and len(typed_peer_text) <= 40
+        and _EBOOK_WORD_RE.search(typed_peer_text)
+        and any(t.direction == "out" and "รับแค่อีบุ๊กก็ได้" in t.text for t in turns)
+    ):
+        typed_peer_text = "ชีททอง1"
+    return _mpk_sheet_gold1_decision(
+        channel_slug, typed_peer_text, facts_summary=facts_summary, clip_keywords_path=clip_keywords_path
+    )
+
+
 def _mpk_sheet_gold1_decision(
     channel_slug: str,
     typed_peer_text: str,
@@ -2038,9 +2087,10 @@ def _plan_lunar_turn_inner(
     typed_latest_peer = "\n".join(
         m.text.strip() for m in last_turn.messages if m.text.strip() and not VISION_READ_PREFIX_RE.match(m.text)
     ).strip()
-    mpk_sg1 = _mpk_sheet_gold1_decision(
+    mpk_sg1 = _clip_keyword_decision(
         channel_slug,
         typed_latest_peer,
+        turns,
         facts_summary={"had_admin_turn": had_admin_turn},
     )
     if mpk_sg1 is not None:
@@ -2124,7 +2174,7 @@ def _plan_lunar_turn_inner(
     typed_latest_peer = "\n".join(
         m.text.strip() for m in last_turn.messages if m.text.strip() and not VISION_READ_PREFIX_RE.match(m.text)
     ).strip()
-    mpk_sg1 = _mpk_sheet_gold1_decision(channel_slug, typed_latest_peer, facts_summary=facts_summary)
+    mpk_sg1 = _clip_keyword_decision(channel_slug, typed_latest_peer, turns, facts_summary=facts_summary)
     if mpk_sg1 is not None:
         return mpk_sg1
 
@@ -3241,9 +3291,10 @@ def _plan_lunar_turn_or_agno_inner(
     typed_latest_peer = "\n".join(
         m.text.strip() for m in last_turn.messages if m.text.strip() and not VISION_READ_PREFIX_RE.match(m.text)
     ).strip()
-    mpk_sg1 = _mpk_sheet_gold1_decision(
+    mpk_sg1 = _clip_keyword_decision(
         channel_slug,
         typed_latest_peer,
+        turns,
         facts_summary={"had_admin_turn": had_admin_turn},
     )
     if mpk_sg1 is not None:

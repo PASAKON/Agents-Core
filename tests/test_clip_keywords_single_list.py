@@ -41,6 +41,7 @@ def test_seeded_yaml_and_fail_safe_loader(tmp_path: Path) -> None:
     assert [e["keyword"] for e in bl] == [
         "ตรุษจีน88",
         "รีเบต31",
+        "แฉW1",
         "สเปรด01",
         "เช็กโบรก02",
         "รีเบต03",
@@ -55,6 +56,8 @@ def test_seeded_yaml_and_fail_safe_loader(tmp_path: Path) -> None:
 
     assert [e["keyword"] for e in mpk] == [
         "ทองตรุษจีน",
+        "เช็กจุดW1",
+        "ตั้งค่าW1",
         "อินดี้01",
         "เสี่ยง02",
         "กราฟทอง03",

@@ -37,6 +37,17 @@ settings:
 #     keyword: "คืนสเปรด86"
 #     intent: rebate
 #     fuzzy_aliases: ["BL86", "คืนเสปรด86"]
+# `route` must be rebate, sheet_gold_1, value_magnet or mpk_wave1_stack. After an edit run
+# `python -m lib.clip_keywords`: it lists every bad value and exits 1 (the tests run it too).
+#
+# TikTok DM text per route, one line = one message, no link or domain. `dm_reply` on a keyword wins over it.
+# The chat gets this text first, once; the broker question comes after it. Source: CMO CHAT_REPLY.txt, #180.
+route_dm_replies:
+  mpk_wave1_stack:
+    - "ได้รับคำว่า {keyword} แล้วครับ ได้ฟรีทันที: อีบุ๊กอ่านกราฟทอง กับคอร์สบทแรก"
+    - "MoonRush V2 กับ MoonFlow SMC ใช้ได้เมื่อผูกพอร์ตกับทีมเราและเทรดครบ 0.01 ล็อต ถ้ายังไม่พร้อมเทรด รับแค่อีบุ๊กก็ได้ครับ"
+    - "รับอีบุ๊กกับขั้นตอนเต็มได้ทาง LINE @mooniex ลิงก์อยู่หน้าโปรไฟล์ช่องครับ ทักไปแล้วพิมพ์ {keyword} ได้เลย"
+
 unique_clip_keywords:
   - channel: black_liquidity
     clip_id: K-20261230-005
@@ -69,6 +80,38 @@ unique_clip_keywords:
     fuzzy_aliases: []
     route: rebate
     enabled: true
+  - channel: black_liquidity
+    clip_id: K-20261231-003
+    video_id: null
+    arm: K-20261231-003
+    keyword: "แฉW1"
+    intent: rebate
+    fuzzy_aliases: []
+    route: rebate
+    enabled: true
+  # Same routine, @mypasakon side (K-20261231-004).
+  - channel: mypasakon
+    clip_id: K-20261231-004
+    video_id: null
+    arm: K-20261231-004
+    keyword: "เช็กจุดW1"
+    intent: value_magnet
+    fuzzy_aliases: []
+    route: mpk_wave1_stack
+    lead_magnet_keyword: "ชีททอง1"
+    ebook_confirmed: true
+    enabled: true
+  - channel: mypasakon
+    clip_id: K-20261231-004
+    video_id: null
+    arm: K-20261231-004
+    keyword: "ตั้งค่าW1"
+    intent: value_magnet
+    fuzzy_aliases: []
+    route: mpk_wave1_stack
+    lead_magnet_keyword: "ชีททอง1"
+    ebook_confirmed: true
+    enabled: true
   # #180 @black_liquidity 5 clips (K-20261231-001, starting Sat 2 Jan 19:30 TH).
   - channel: black_liquidity
     clip_id: K-20261231-001-C1
@@ -78,6 +121,10 @@ unique_clip_keywords:
     intent: rebate
     fuzzy_aliases: []
     route: rebate
+    dm_reply:
+      - "วิธีเช็กต้นทุนต่อไม้ใน MT5 ครับ เปิดเส้น Ask Price Line ในตั้งค่ากราฟ ช่องว่างระหว่าง Bid กับ Ask คือสเปรด ส่วนคอมมิชชันกับสวอปดูที่หน้าประวัติ เลือก 1 เดือนล่าสุด"
+      - "สูตรทอง: จำนวนล็อต x 100 x สเปรด เช่น 0.1 ล็อต สเปรด 0.20 = 2 ดอลลาร์ต่อไม้ครับ"
+      - "ได้ตัวเลขแล้วส่งมาได้เลย เดี๋ยวช่วยดูว่าก้อนไหนหนักสุด ตอนนี้เทรดกับโบรกไหนอยู่ครับ"
     enabled: true
   - channel: black_liquidity
     clip_id: K-20261231-001-C2
@@ -124,6 +171,8 @@ unique_clip_keywords:
     intent: value_magnet
     fuzzy_aliases: []
     route: mpk_wave1_stack
+    lead_magnet_keyword: "ชีททอง1"
+    ebook_confirmed: true
     enabled: true
   - channel: mypasakon
     clip_id: K-20261231-002-C2
@@ -133,6 +182,8 @@ unique_clip_keywords:
     intent: value_magnet
     fuzzy_aliases: []
     route: mpk_wave1_stack
+    lead_magnet_keyword: "ชีททอง1"
+    ebook_confirmed: true
     enabled: true
   - channel: mypasakon
     clip_id: K-20261231-002-C3
@@ -153,6 +204,8 @@ unique_clip_keywords:
     intent: value_magnet
     fuzzy_aliases: []
     route: mpk_wave1_stack
+    lead_magnet_keyword: "ชีททอง1"
+    ebook_confirmed: true
     enabled: true
   - channel: mypasakon
     clip_id: K-20261231-002-C5
@@ -162,6 +215,8 @@ unique_clip_keywords:
     intent: value_magnet
     fuzzy_aliases: []
     route: mpk_wave1_stack
+    lead_magnet_keyword: "ชีททอง1"
+    ebook_confirmed: true
     enabled: true
 
   # #175 / T006 Lo-Fi Story pilot, 2-16 Jan 2027 (CEO Q-20261231-1216-405c). Story-only keywords.
@@ -182,6 +237,8 @@ unique_clip_keywords:
     intent: value_magnet
     fuzzy_aliases: []
     route: mpk_wave1_stack
+    lead_magnet_keyword: "ชีททอง1"
+    ebook_confirmed: true
     enabled: true
 
 # Generic overlapping keywords mapped to clip_id "unattributed_generic".
