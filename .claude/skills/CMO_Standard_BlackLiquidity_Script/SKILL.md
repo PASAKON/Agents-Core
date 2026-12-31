@@ -108,7 +108,7 @@ This is where "telling" turns into "soliciting". A content CTA is fine —
 |---|---|
 | เปิดผ่านลิงก์ผม · ลิงก์ใต้คลิป | nothing — no link at all |
 | รีเบท $x ต่อ Lot · deal ตรง | never mention what the channel earns |
-| ทักมา · ทักใต้คลิป | "คอมเมนต์คำว่า …" for a piece of content |
+| ทักมาเปิดบัญชี · ทักมาสมัคร · ทักใต้คลิป | "ทักแชทพิมพ์คำว่า …" for a piece of content: messaging to get content is fine, messaging to open an account is not |
 | ใช้เจ้านี้ · แนะนำเจ้านี้ | "เกณฑ์ที่ควรดูคือ…" |
 | สมัคร · เปิดบัญชี | "ก่อนตัดสินใจ ให้ตรวจ…" |
 

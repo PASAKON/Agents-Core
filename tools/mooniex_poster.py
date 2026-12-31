@@ -240,6 +240,11 @@ def cmd_submit(args: argparse.Namespace) -> int:
         raise ValueError("Provide --description or --description-file")
 
     _validate_description_hashtags(account, desc)
+    caption = _build_tiktok_caption(desc, args.tiktok_caption)
+    # The title is public too: Stage 3 caption, YouTube title and Facebook text all start with it.
+    _validate_caption_no_internal_leaks(args.title, field_name="title")
+    _validate_caption_no_internal_leaks(desc, field_name="description")
+    _validate_caption_no_internal_leaks(caption, field_name="tiktok_caption")
 
     remote_vid = f"{account}_{ep_clean}.mp4"
     remote_cov = f"{account}_{ep_clean}_cover.jpg"
@@ -263,9 +268,6 @@ def cmd_submit(args: argparse.Namespace) -> int:
 
     date_parts = args.date.strip().split()
     short_date = " ".join(date_parts[:2]) if len(date_parts) >= 2 else args.date.strip()
-    caption = _build_tiktok_caption(desc, args.tiktok_caption)
-    _validate_caption_no_internal_leaks(desc, field_name="description")
-    _validate_caption_no_internal_leaks(caption, field_name="tiktok_caption")
 
     core_root = Path(__file__).resolve().parent.parent
     if str(core_root) not in sys.path:
