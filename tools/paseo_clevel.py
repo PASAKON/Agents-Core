@@ -126,8 +126,11 @@ def engine(role: str) -> tuple[str | None, str | None]:
 
 
 def first_prompt(role: str, sid: str) -> str:
-    return (f"You are {role.upper()} #{sid}, started inside Paseo. Read roles/{role}.md in full, "
+    from lib.lessons import safe_lessons_prompt
+    base = (f"You are {role.upper()} #{sid}, started inside Paseo. Read roles/{role}.md in full, "
             "run /session-open, then wait for the CEO.")
+    block = safe_lessons_prompt(role)
+    return f"{base}\n\n{block}" if block else base
 
 
 def own_room(title: str, path: Path | None = None, *, home_screen_ph: bool = False) -> str:

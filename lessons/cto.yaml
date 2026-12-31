@@ -1,0 +1,10 @@
+role: cto
+entries:
+  - date: "2027-01-01"
+    miss: "voice samples for a persona used the wrong age"
+    rule: "read the persona's own record before making its voice or picture"
+    evidence: "Q-20261231-2044-2cf0"
+  - date: "2026-12-31"
+    miss: "T007 phase 1 PR #1439 initially lacked an Opus codec, pinned opusscript outside prism-media's peer range, and bypassed systemd and Node v22"
+    rule: "verify installable lockfile dependencies, real host runtime binaries, and systemd service boundaries before marking a runtime PR ready"
+    evidence: "PR-1439"
