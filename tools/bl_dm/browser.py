@@ -31,6 +31,7 @@ import random
 import re
 import stat
 import sys
+import threading
 from typing import Any, Iterable, Sequence
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -964,35 +965,101 @@ class BlDmBrowser:
             self._release_home_lock()
             raise
 
+    _close_timeout_s: float = 4.0
+
+    @staticmethod
+    def _extract_playwright_driver_proc(pw: Any) -> Any:
+        impl = getattr(pw, "_impl_obj", None)
+        conn = getattr(impl, "_connection", None)
+        transport = getattr(conn, "_transport", None)
+        return getattr(transport, "_proc", None)
+
     def close(self) -> None:
         # A tab we opened ourselves is closed again, so a probe leaves the Browser Home as it found
         # it; a tab we reused is left alone, because it is the human's — EXCEPT after a live send on
         # a real CDP connection, where reloading `MESSAGES_URL` deselects the active chat pane so
         # TikTok does not silently clear unread badges on split-second incoming replies while idle.
-        # The home lock is ALWAYS released in `finally`.
+        # NEVER call `browser.close()` on a shared `connect_over_cdp` Browser Home daemon.
+        # Real Playwright `SyncPlaywright` uses `greenlet` bound to the calling thread (calling
+        # `pw.stop()` from another thread raises `greenlet.error` and leaks `node run-driver`), so
+        # when a real Playwright driver process is present we run `_teardown()` on the calling thread
+        # guarded by a `threading.Timer` watchdog that kills only the ephemeral `node run-driver`
+        # child pipe helper on timeout; `_release_home_lock()` ALWAYS runs immediately in `finally`.
+        pw = self._pw
+        page = self.page
+        own_page = self._own_page
+        did_live_send = self._did_live_send
+        dry_run = self.dry_run
+        net_note = self.network.note
+        self._pw = None
+        self._browser = None
+        self._own_page = False
+        self._did_live_send = False
+        self._net_attached = False
+        timeout_s = float(getattr(self, "_close_timeout_s", 4.0) or 4.0)
+
+        def _teardown() -> None:
+            if page is not None and hasattr(page, "remove_listener"):
+                try:
+                    page.remove_listener("response", net_note)
+                except Exception:
+                    pass
+            if did_live_send and not dry_run and not own_page and pw is not None and page is not None:
+                try:
+                    page.goto(MESSAGES_URL, wait_until="domcontentloaded", timeout=3_000)
+                except Exception:
+                    pass
+            if own_page and page is not None:
+                try:
+                    page.close()
+                except Exception:
+                    pass
+            if pw is not None:
+                try:
+                    pw.stop()
+                except Exception:
+                    pass
+
         try:
-            if (
-                self._did_live_send
-                and not self.dry_run
-                and not self._own_page
-                and self._pw is not None
-                and self.page is not None
-            ):
+            driver_proc = self._extract_playwright_driver_proc(pw) if pw is not None else None
+            if driver_proc is not None:
+                timed_out = False
+
+                def _kill_wedged_driver() -> None:
+                    nonlocal timed_out
+                    timed_out = True
+                    try:
+                        if getattr(driver_proc, "returncode", None) is None:
+                            driver_proc.kill()
+                    except Exception:
+                        pass
+
+                wd = threading.Timer(timeout_s, _kill_wedged_driver)
+                wd.daemon = True
+                wd.start()
                 try:
-                    self.page.goto(MESSAGES_URL, wait_until="domcontentloaded", timeout=10_000)
+                    _teardown()
+                finally:
+                    wd.cancel()
+                if timed_out:
+                    print(
+                        f"bl_dm: CDP teardown timed out after {timeout_s:.1f}s; terminated driver helper and releasing lock",
+                        file=sys.stderr,
+                    )
+            elif pw is not None or own_page or (did_live_send and not dry_run):
+                t = threading.Thread(target=_teardown, name="bl-dm-cdp-close", daemon=True)
+                t.start()
+                t.join(timeout=timeout_s)
+                if t.is_alive():
+                    print(
+                        f"bl_dm: CDP teardown timed out after {timeout_s:.1f}s; releasing lock",
+                        file=sys.stderr,
+                    )
+            elif page is not None and hasattr(page, "remove_listener"):
+                try:
+                    page.remove_listener("response", net_note)
                 except Exception:
                     pass
-            if self._own_page and self.page is not None:
-                try:
-                    self.page.close()
-                except Exception:
-                    pass
-            try:
-                if self._pw is not None:
-                    self._pw.stop()
-            except Exception:
-                pass
-            self._pw = None
         finally:
             self._release_home_lock()
 

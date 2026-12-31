@@ -143,3 +143,107 @@ def test_tiktok_keywords_sync_attributions_in_rebate_leads_export() -> None:
         hit = rle.match_keyword(text, cfg)
         assert hit is not None, f"expected match for {text}"
         assert hit["clip_id"] == expected_clip, f"{text} matched {hit['clip_id']} != {expected_clip}"
+
+
+def test_close_bounds_blocking_cdp_teardown_and_releases_lock() -> None:
+    import threading
+    import time
+
+    unblock = threading.Event()
+    released = False
+    browser_close_called = False
+    removed_listeners: list[str] = []
+
+    class _BlockingPage:
+        def remove_listener(self, event: str, fn: object) -> None:
+            removed_listeners.append(event)
+
+        def close(self) -> None:
+            unblock.wait(timeout=30.0)
+
+    class _BlockingPw:
+        def stop(self) -> None:
+            unblock.wait(timeout=30.0)
+
+    class _NoCloseBrowser:
+        def close(self) -> None:
+            nonlocal browser_close_called
+            browser_close_called = True
+
+    b = BlDmBrowser(page=_BlockingPage(), dry_run=True)
+    b._pw = _BlockingPw()
+    b._browser = _NoCloseBrowser()
+    b._own_page = True
+    b._lock_held = True
+    b._close_timeout_s = 0.25
+
+    orig_release = b._release_home_lock
+
+    def _track_release() -> None:
+        nonlocal released
+        released = True
+        b._lock_held = False
+
+    b._release_home_lock = _track_release  # type: ignore[method-assign]
+    t0 = time.monotonic()
+    try:
+        b.close()
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.5, f"close() hung for {elapsed:.2f}s"
+        assert released is True
+        assert browser_close_called is False
+        assert removed_listeners == ["response"]
+        # Second close() is a fast idempotent no-op.
+        t1 = time.monotonic()
+        b.close()
+        assert (time.monotonic() - t1) < 0.2
+    finally:
+        b._release_home_lock = orig_release  # type: ignore[method-assign]
+        unblock.set()
+
+
+def test_close_real_sync_playwright_greenlet_and_wedged_driver_watchdog() -> None:
+    import os
+    import signal
+    import sys
+    import time
+
+    import pytest
+
+    pw_mod = pytest.importorskip("playwright.sync_api")
+
+    class _DummyPage:
+        pass
+
+    # 1. Normal stop on calling greenlet thread must exit driver cleanly (returncode == 0, no greenlet.error).
+    pw1 = pw_mod.sync_playwright().start()
+    proc1 = BlDmBrowser._extract_playwright_driver_proc(pw1)
+    assert proc1 is not None
+    b1 = BlDmBrowser(page=_DummyPage(), dry_run=True)
+    b1._pw = pw1
+    b1.close()
+    assert proc1.returncode == 0
+
+    # 2. Wedged Playwright node driver (SIGSTOP on POSIX) must be terminated by watchdog within budget.
+    if sys.platform == "win32" or not hasattr(signal, "SIGSTOP"):
+        return
+    pw2 = pw_mod.sync_playwright().start()
+    proc2 = BlDmBrowser._extract_playwright_driver_proc(pw2)
+    assert proc2 is not None
+    released2 = False
+    b2 = BlDmBrowser(page=_DummyPage(), dry_run=True)
+    b2._pw = pw2
+    b2._close_timeout_s = 0.35
+
+    def _track_rel2() -> None:
+        nonlocal released2
+        released2 = True
+
+    b2._release_home_lock = _track_rel2  # type: ignore[method-assign]
+    os.kill(proc2.pid, signal.SIGSTOP)
+    t0 = time.monotonic()
+    b2.close()
+    dt = time.monotonic() - t0
+    assert dt < 2.0, f"wedged Playwright driver hung close() for {dt:.2f}s"
+    assert released2 is True
+    assert proc2.returncode is not None
