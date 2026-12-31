@@ -1,9 +1,24 @@
-"""Tests for #186 Part A: config/room-lifecycle.yaml and plan-only tools/room_hibernate.py."""
+"""Tests for #186 Part A rework: daemon patch, policy map builder, and rotated-log report.
+
+Covers:
+  - COS never collected (via `never` and via `org-coo.json` fallback when config is bad/missing)
+  - Each minute class (20 / 15 / 10 / 60 unclassified) and clamping (5..1440)
+  - Bad/corrupted config keeps last good values in memory; cold start falls back to 60m + COS protected
+  - Wrong sha256 causes apply-idle-patch.mjs to refuse (exit 1) without modifying the file
+  - Idempotent apply when already patched (exit 0)
+  - Existing isProtected (pending-message) and canStopRuntime vetoes remain intact;
+    unread hub letters do NOT block runtime collection
+  - build-policy resolves label:<sid> claims and writes atomically
+  - report reads rotated *-daemon.log + daemon.log, deduplicates, and flags COS collection
+"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 
 import pytest
@@ -14,160 +29,271 @@ if str(ROOT) not in sys.path:
 
 from tools import room_hibernate as rh  # noqa: E402
 
-AID = "11111111-2222-3333-4444-555555555555"
-NOW = datetime(2026, 12, 31, 13, 0, tzinfo=timezone.utc).timestamp()
-OLD_ISO = "2026-12-31T12:00:00Z"     # 60 min ago
-RECENT_ISO = "2026-12-31T12:55:00Z"  # 5 min ago
+PATCHER = ROOT / "scripts" / "paseo" / "apply-idle-patch.mjs"
+VERSIONS = ROOT / "scripts" / "paseo" / "versions.conf"
+STOCK_INDEX = Path("/opt/MoonieXHQ/Work/paseo-idle-stock/index.js")
+COS_AID = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+CTO_AID = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+BL_AID = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+DESK_AID = "dddddddd-dddd-dddd-dddd-dddddddddddd"
+MISC_AID = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"
 
 
-def _clean_deps(
-    *,
-    role: str = "project_head",
-    sid: str = "19240a71",
-    project: str = "CtoDesk",
-    aid: str = AID,
-    status: str = "idle",
-    updated_at: str = OLD_ISO,
-    **overrides,
-) -> dict:
-    entry = {"role": role, "sid": sid, "box": f"{role}-{sid}", "claim": aid, "project": project}
-    deps = {
-        "list_claims": lambda _ld: [entry],
-        "paseo_agents": lambda: {aid: {"id": aid, "status": status, "updatedAt": updated_at}},
-        "paseo_inspect": lambda _a: {"Status": status, "UpdatedAt": updated_at, "Archived": False, "pendingPermissions": []},
-        "permit_ls": lambda: [],
-        "unread_letters": lambda _r, _s, _i: 0,
-        "child_check": lambda _r, _s: (False, None),
-        "owner_relay_state": lambda _p: {"pending": {}, "rewake": {}},
-        "pending_run_cards": lambda: [],
-        "pending_relay_text": lambda: "",
-        "lock_held": lambda _ld, _a, _b: (False, None),
-    }
-    deps.update(overrides)
-    return deps
+def test_build_policy_minute_classes_label_resolution_and_cos_protection(tmp_path: Path) -> None:
+    paseo_home = tmp_path / "home"
+    paseo_home.mkdir()
+    (paseo_home / "org-coo.json").write_text(json.dumps({"agent": COS_AID}), encoding="utf-8")
+
+    agents = [
+        {"id": COS_AID, "labels": {"org.role": "coo", "org.sid": "cos1"}},
+        {"id": CTO_AID, "labels": {"org.role": "cto", "org.sid": "cto1"}},
+        {"id": BL_AID, "labels": {"org.role": "project_head", "org.sid": "bl1", "org.project": "BlackLiquidity"}},
+        {"id": DESK_AID, "labels": {"org.sid": "desk1"}},
+        {"id": MISC_AID, "labels": {}},
+    ]
+    # CtoDesk resolved via `label:<sid>` claim + project fallback!
+    claims = [
+        {"role": "project_head", "sid": "desk1", "claim": "label:desk1", "project": "CtoDesk"},
+    ]
+    payload = rh.build_policy_map(
+        paseo_home=paseo_home,
+        locks_dir=tmp_path / "locks",
+        agents_fn=lambda: agents,
+        claims_fn=lambda _ld: claims,
+    )
+    assert payload["version"] == 1
+    assert payload["default_minutes"] == 60
+    assert payload["never"] == [COS_AID]
+    assert payload["rooms"][CTO_AID] == {"minutes": 20}
+    assert payload["rooms"][BL_AID] == {"minutes": 15}
+    assert payload["rooms"][DESK_AID] == {"minutes": 10}
+    assert MISC_AID not in payload["rooms"]  # unclassified -> daemon default 60m
+
+    out_file = paseo_home / "room-lifecycle.json"
+    rh.write_policy_atomic(out_file, payload)
+    loaded = json.loads(out_file.read_text(encoding="utf-8"))
+    assert loaded == payload
+    assert not list(paseo_home.glob("*.tmp"))
 
 
-def test_config_matches_matrix_and_cos_always_on() -> None:
-    cfg = rh.load_lifecycle_config()
-    assert cfg["roles"]["coo"]["always_on"] is True
-    assert cfg["roles"]["coo"]["idle_minutes"] is None
-    for role in ("cto", "cmo", "cgo", "cfo", "cawo"):
-        assert cfg["roles"][role]["tier"] == 2
-        assert cfg["roles"][role]["idle_minutes"] == 20
-    assert cfg["roles"]["cawo"]["can_spend"] is False
-    assert cfg["rooms"]["CtoDesk"]["idle_minutes"] == 10
-    assert cfg["rooms"]["CtoTools"]["idle_minutes"] == 10
-    assert cfg["rooms"]["BlackLiquidity"]["idle_minutes"] == 15
-    assert cfg["rooms"]["ExpertAdvisor"]["tier"] == 2
-    assert cfg["system_notices"]["zero_token_only"] is True
+def test_build_policy_bad_config_falls_back_and_keeps_cos(tmp_path: Path) -> None:
+    paseo_home = tmp_path / "home"
+    paseo_home.mkdir()
+    (paseo_home / "org-coo.json").write_text(json.dumps({"agent": COS_AID}), encoding="utf-8")
+    bad_cfg = tmp_path / "bad.yaml"
+    bad_cfg.write_text(":::not-yaml:::[", encoding="utf-8")
+
+    payload = rh.build_policy_map(
+        config_path=bad_cfg,
+        paseo_home=paseo_home,
+        locks_dir=tmp_path / "locks",
+        agents_fn=lambda: pytest.fail("should not call paseo on invalid config"),
+        claims_fn=lambda _ld: [],
+    )
+    assert payload == {"version": 1, "default_minutes": 60, "rooms": {}, "never": [COS_AID]}
 
 
-def test_eligible_idle_room_plans_sleep(tmp_path: Path) -> None:
-    plan = rh.build_plan(locks_dir=tmp_path / "locks", inbox_root=tmp_path / "inbox", now=NOW, deps=_clean_deps())
-    assert plan["mode"] == "plan_only"
-    assert plan["counts"] == {"total": 1, "sleep": 1, "keep": 0}
-    assert plan["rooms"][0]["decision"] == "sleep"
-    assert plan["rooms"][0]["reasons"] == ["eligible_idle"]
+def test_clamp_minutes_and_tier4_floor() -> None:
+    assert rh.clamp_minutes(0) == 5
+    assert rh.clamp_minutes(2) == 5
+    assert rh.clamp_minutes(15) == 15
+    assert rh.clamp_minutes(9999) == 1440
+    assert rh.clamp_minutes("bad") is None
+    assert rh.clamp_minutes(True) is None
 
 
-@pytest.mark.parametrize("case,overrides,expected_reason", [
-    ("cos_always_on", {"role": "coo", "sid": "4da7cfa6", "project": ""}, "cos_always_on"),
-    ("not_paseo_room", {"aid": "label:19240a71"}, "not_a_paseo_room"),
-    ("running", {"status": "running"}, "running"),
-    ("already_closed", {"status": "closed"}, "already_closed"),
-    ("idle_below_threshold", {"updated_at": RECENT_ISO}, "idle_below_threshold"),
-    ("pending_permission_info", {"paseo_inspect": lambda _a: {"Status": "idle", "UpdatedAt": OLD_ISO, "pendingPermissions": [{}]}}, "pending_permission"),
-    ("pending_permission_cli", {"permit_ls": lambda: [{"agentId": AID, "id": "p1"}]}, "pending_permission"),
-    ("permission_unreadable", {"permit_ls": lambda: None}, "permission_check_unreadable"),
-    ("unread_letters", {"unread_letters": lambda _r, _s, _i: 2}, "unread_or_queued_letters"),
-    ("inbox_unreadable", {"unread_letters": lambda _r, _s, _i: None}, "inbox_unreadable"),
-    ("live_child", {"child_check": lambda _r, _s: (True, None)}, "live_child_process"),
-    ("child_unreadable", {"child_check": lambda _r, _s: (False, "child_check_unreadable")}, "child_check_unreadable"),
-    ("relay_pending_wakeup", {"owner_relay_state": lambda _p: {"pending": {"project_head-19240a71": ["x"]}, "rewake": {}}}, "pending_wakeup"),
-    ("relay_unreadable", {"owner_relay_state": lambda _p: None}, "owner_relay_unreadable"),
-    ("pending_run_card", {"pending_run_cards": lambda: ["project_head-19240a71"]}, "pending_run_card"),
-    ("run_card_unreadable", {"pending_run_cards": lambda: None}, "run_card_check_unreadable"),
-    ("pending_relay_req", {"pending_relay_text": lambda: "rq-123 open project_head-19240a71"}, "pending_relay_request"),
-    ("relay_cli_unreadable", {"pending_relay_text": lambda: None}, "relay_check_unreadable"),
-    ("open_lock", {"lock_held": lambda _ld, _a, _b: (True, None)}, "open_reload_or_send_lock"),
-    ("lock_unreadable", {"lock_held": lambda _ld, _a, _b: (False, "lock_check_unreadable")}, "lock_check_unreadable"),
-    ("unknown_role", {"role": "mystery", "project": ""}, "lifecycle_unknown"),
-    ("agent_ls_unreadable", {"paseo_agents": lambda: None}, "paseo_agent_ls_unreadable"),
-    ("inspect_unreadable", {"paseo_inspect": lambda _a: None}, "paseo_inspect_unreadable"),
-    ("last_activity_unreadable", {"updated_at": ""}, "last_activity_unreadable"),
-])
-def test_keep_rules_and_fail_closed(tmp_path: Path, case: str, overrides: dict, expected_reason: str) -> None:
-    clean_kw = {}
-    for k in ("role", "sid", "project", "aid", "status", "updated_at"):
-        if k in overrides:
-            clean_kw[k] = overrides.pop(k)
-    deps = _clean_deps(**clean_kw, **overrides)
-    plan = rh.build_plan(locks_dir=tmp_path / "locks", inbox_root=tmp_path / "inbox", now=NOW, deps=deps)
-    room = plan["rooms"][0]
-    assert room["decision"] == "keep", f"{case}: expected keep, got {room}"
-    assert any(r.startswith(expected_reason) for r in room["reasons"]), f"{case}: {room['reasons']}"
+def test_report_reads_rotated_logs_dedupes_and_flags_cos(tmp_path: Path) -> None:
+    paseo_home = tmp_path / "home"
+    paseo_home.mkdir()
+    (paseo_home / "org-coo.json").write_text(json.dumps({"agent": COS_AID}), encoding="utf-8")
+    now = datetime(2026, 12, 31, 13, 0, tzinfo=timezone.utc).timestamp()
+    t_recent = int((now - 3600) * 1000)
+    t_old = int((now - 30 * 3600) * 1000)
 
-
-def test_wake_marker_file_keeps_room(tmp_path: Path) -> None:
-    ld = tmp_path / "locks"
-    ld.mkdir()
-    (ld / f".paseo-wake-queued-{AID}.json").write_text('{"queued_at": 1}', encoding="utf-8")
-    plan = rh.build_plan(locks_dir=ld, inbox_root=tmp_path / "inbox", now=NOW, deps=_clean_deps())
-    assert plan["rooms"][0]["decision"] == "keep"
-    assert "pending_wakeup" in plan["rooms"][0]["reasons"]
-
-
-def test_log_file_must_be_outside_repo_and_bounded_watch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    with pytest.raises(ValueError, match="outside the repository"):
-        rh.main(["plan", "--log-file", str(ROOT / "inside.jsonl")])
-
-    out_log = tmp_path / "plan-24h.jsonl"
-    monkeypatch.setattr(rh, "build_plan", lambda **_k: {
-        "schema_version": "room-hibernate-plan.v1",
-        "mode": "plan_only",
-        "ts_utc": "2026-12-31T13:00:00Z",
-        "ts_th": "2026-12-31T20:00:00+07:00",
-        "counts": {"total": 1, "sleep": 0, "keep": 1},
-        "rooms": [{"box": "coo-4da7cfa6", "role": "coo", "tier": 1, "status": "idle", "idle_minutes": 90.0, "decision": "keep", "reasons": ["cos_always_on"]}],
+    ev_desk = json.dumps({
+        "level": 30, "time": t_recent, "agentId": DESK_AID, "provider": "antigravity",
+        "sessionId": "s1", "msg": "Collected idle agent runtime",
     })
-    assert rh.main(["plan", "--watch", "--interval-s", "0.01", "--duration-h", "0.1", "--max-runs", "2", "--log-file", str(out_log)]) == 0
-    lines = [json.loads(ln) for ln in out_log.read_text(encoding="utf-8").splitlines()]
-    assert len(lines) == 2
-    assert lines[0]["rooms"][0]["reasons"] == ["cos_always_on"]
+    ev_old = json.dumps({
+        "level": 30, "time": t_old, "agentId": BL_AID, "provider": "win-agy",
+        "sessionId": "s2", "msg": "Collected idle agent runtime",
+    })
+    (paseo_home / "20261231-0407-01-daemon.log").write_text(ev_desk + "\n" + ev_old + "\n", encoding="utf-8")
+    (paseo_home / "daemon.log").write_text(ev_desk + "\nnot json\n", encoding="utf-8")  # duplicate + noise
+    (paseo_home / "daemon.log.txt").write_text(ev_old + "\n", encoding="utf-8")  # ignored
+
+    rep = rh.build_daemon_report(paseo_home=paseo_home, since_hours=24, now=now)
+    assert rep["log_files"] == ["20261231-0407-01-daemon.log", "daemon.log"]
+    assert rep["total_collected"] == 1
+    assert rep["cos_collected_count"] == 0
+    assert rep["critical_cos_alert"] is False
+    assert rep["by_provider"] == {"antigravity": 1}
+
+    # COS collection must alert and return exit code 1.
+    ev_cos = json.dumps({
+        "level": 30, "time": t_recent + 1000, "agentId": COS_AID, "provider": "claude",
+        "sessionId": "s-cos", "msg": "Collected idle agent runtime",
+    })
+    (paseo_home / "daemon.log").write_text(ev_cos + "\n", encoding="utf-8")
+    assert rh.main(["report", "--paseo-home", str(paseo_home), "--since-hours", "48"]) == 1
 
 
-def test_missing_locks_dir_fails_loudly_and_state_dir_routes_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    with pytest.raises(FileNotFoundError, match="locks_dir not found"):
-        rh._default_list_claims(tmp_path / "missing-locks")
+def test_patcher_refuses_wrong_sha256_and_never_modifies_file(tmp_path: Path) -> None:
+    if not shutil.which("node"):
+        pytest.skip("node not installed")
+    bad = tmp_path / "index.js"
+    bad.write_text("// upgraded Paseo file\n", encoding="utf-8")
+    before = hashlib.sha256(bad.read_bytes()).hexdigest()
+    r = subprocess.run(
+        ["node", str(PATCHER), str(bad), "--versions", str(VERSIONS)],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert r.returncode == 1
+    assert "sha256 mismatch" in r.stderr
+    assert hashlib.sha256(bad.read_bytes()).hexdigest() == before
 
-    wt_root = tmp_path / "repo" / "worktrees" / "wt-a"
-    main_state = tmp_path / "repo" / "state"
-    wt_root.mkdir(parents=True)
-    main_state.mkdir(parents=True)
-    assert rh._default_state_dir(wt_root) == main_state
-    with pytest.raises(ValueError, match="outside the repository"):
-        rh._validate_external_log_path(tmp_path / "repo" / "inside-main.jsonl", repo_root=wt_root)
 
-    seen: dict[str, Path] = {}
+@pytest.mark.skipif(not STOCK_INDEX.is_file() or not shutil.which("node"), reason="stock Paseo fixture or node absent")
+def test_patched_daemon_cleanup_runtime_behavior(tmp_path: Path) -> None:
+    # Copy stock file into a temp tree with stubbed ../../../utils/promise-timeout.js.
+    cleanup_dir = tmp_path / "server" / "server" / "agent" / "idle-runtime-cleanup"
+    utils_dir = tmp_path / "server" / "utils"
+    cleanup_dir.mkdir(parents=True)
+    utils_dir.mkdir(parents=True)
+    (utils_dir / "promise-timeout.js").write_text("export async function withTimeout(p) { return p; }\n", encoding="utf-8")
+    (tmp_path / "package.json").write_text('{"type":"module"}\n', encoding="utf-8")
 
-    def _capture(**kwargs) -> dict:
-        seen["locks_dir"] = kwargs["locks_dir"]
-        seen["inbox_root"] = kwargs["inbox_root"]
-        seen["relay_state_path"] = kwargs["relay_state_path"]
-        return {
-            "schema_version": "room-hibernate-plan.v1",
-            "mode": "plan_only",
-            "ts_utc": "2026-12-31T13:00:00Z",
-            "ts_th": "2026-12-31T20:00:00+07:00",
-            "counts": {"total": 0, "sleep": 0, "keep": 0},
-            "rooms": [],
-        }
+    target = cleanup_dir / "index.js"
+    shutil.copy2(STOCK_INDEX, target)
 
-    monkeypatch.setattr(rh, "build_plan", _capture)
-    custom_state = tmp_path / "custom-state"
-    assert rh.main(["plan", "--state-dir", str(custom_state)]) == 0
-    assert seen == {
-        "locks_dir": custom_state.resolve() / "locks",
-        "inbox_root": custom_state.resolve() / "inbox",
-        "relay_state_path": custom_state.resolve() / "owner_relay.json",
-    }
+    # First patch succeeds; second apply is idempotent.
+    r1 = subprocess.run(["node", str(PATCHER), str(target), "--versions", str(VERSIONS)], capture_output=True, text=True, timeout=15)
+    assert r1.returncode == 0, r1.stderr
+    r2 = subprocess.run(["node", str(PATCHER), str(target), "--versions", str(VERSIONS)], capture_output=True, text=True, timeout=15)
+    assert r2.returncode == 0 and "already patched" in r2.stdout, (r2.stdout, r2.stderr)
+
+    # Exercise every required rule directly against the patched module in Node:
+    # - COS never collected (in never + fallback via org-coo.json on cold corrupt JSON)
+    # - 20m / 15m / 10m / 60m unclassified classes
+    # - clamp <5 -> 5, >1440 -> 1440
+    # - corrupted JSON after good load keeps lastGoodPolicy in memory
+    # - existing isProtected and canStopRuntime vetoes preserved
+    # - unread hub letters do NOT block collection (no hub reads inside daemon)
+    driver = tmp_path / "driver.mjs"
+    driver.write_text(f"""
+import assert from "node:assert/strict";
+import {{ writeFileSync }} from "node:fs";
+import {{ join }} from "node:path";
+import {{ createIdleRuntimeCleanup }} from {json.dumps(target.as_uri())};
+
+const home = {json.dumps(str(tmp_path / "paseo-home"))};
+const policyFile = join(home, "room-lifecycle.json");
+const cooFile = join(home, "org-coo.json");
+process.env.ORG_PASEO_HOME = home;
+process.env.ORG_ROOM_LIFECYCLE_FILE = policyFile;
+process.env.ORG_COO_FILE = cooFile;
+
+const {{ mkdirSync }} = await import("node:fs");
+mkdirSync(home, {{ recursive: true }});
+writeFileSync(cooFile, JSON.stringify({{ agent: "{COS_AID}" }}));
+// Cold start with corrupt JSON -> stock 60m + COS still protected via org-coo.json!
+writeFileSync(policyFile, "{{broken");
+
+let clock = 0;
+function mkRuntime(id, opts = {{}}) {{
+  const r = {{
+    identity: {{ id }},
+    agentId: id,
+    parentAgentId: opts.parentAgentId,
+    provider: "antigravity",
+    sessionId: "sess-" + id,
+    lastActivityAt: 0,
+    isEligible: () => opts.eligible ?? true,
+    canStopRuntime: opts.canStopRuntime,
+    closed: false,
+    closeIfEligible: async (reval) => {{
+      if (!reval()) return false;
+      r.closed = true;
+      return true;
+    }},
+  }};
+  return r;
+}}
+const noopLog = {{ debug() {{}}, info() {{}}, warn() {{}} }};
+
+// Phase 1: cold start with bad JSON -> 59m collects nothing; 61m collects unclassified, NOT COS.
+const rCos1 = mkRuntime("{COS_AID}");
+const rMisc1 = mkRuntime("{MISC_AID}");
+const r1All = [rCos1, rMisc1];
+const c1 = createIdleRuntimeCleanup({{
+  enabled: true,
+  runtimes: () => r1All.filter((r) => !r.closed),
+  now: () => clock,
+  schedule: () => () => {{}},
+  logger: noopLog,
+}});
+clock = 59 * 60000;
+assert.equal((await c1.sweep()).collected.length, 0);
+clock = 61 * 60000;
+const s1 = await c1.sweep();
+assert.deepEqual(s1.collected.map(e => e.agentId), ["{MISC_AID}"]);
+assert.equal(rCos1.closed, false);
+
+// Phase 2: valid policy with 20 / 15 / 10 / clamp(2->5) / clamp(9999->1440) + vetoes.
+clock = 0;
+writeFileSync(policyFile, JSON.stringify({{
+  version: 1,
+  default_minutes: 60,
+  rooms: {{
+    "{CTO_AID}": {{ minutes: 20 }},
+    "{BL_AID}": {{ minutes: 15 }},
+    "{DESK_AID}": {{ minutes: 10 }},
+    "low-id": {{ minutes: 2 }},
+    "high-id": {{ minutes: 9999 }},
+  }},
+  never: [],
+}}));
+const rCos2 = mkRuntime("{COS_AID}");
+const rCto = mkRuntime("{CTO_AID}");
+const rBl = mkRuntime("{BL_AID}");
+const rDesk = mkRuntime("{DESK_AID}");
+const rLow = mkRuntime("low-id");
+const rHigh = mkRuntime("high-id");
+const rMisc2 = mkRuntime("{MISC_AID}");
+const rPerm = mkRuntime("protected-id");
+const rVeto = mkRuntime("veto-id", {{ canStopRuntime: async () => false }});
+const r2All = [rCos2, rCto, rBl, rDesk, rLow, rHigh, rMisc2, rPerm, rVeto];
+const c2 = createIdleRuntimeCleanup({{
+  enabled: true,
+  runtimes: () => r2All.filter((r) => !r.closed),
+  isProtected: (id) => id === "protected-id",
+  now: () => clock,
+  schedule: () => () => {{}},
+  logger: noopLog,
+}});
+
+clock = 4 * 60000;
+assert.deepEqual((await c2.sweep()).collected, []);
+clock = 5 * 60000;
+assert.deepEqual((await c2.sweep()).collected.map(e => e.agentId), ["low-id"]);
+clock = 10 * 60000;
+assert.deepEqual((await c2.sweep()).collected.map(e => e.agentId), ["{DESK_AID}"]);
+// Corrupt the JSON now -> lastGoodPolicy stays in memory (15m and 20m still apply!).
+writeFileSync(policyFile, "NOT_JSON");
+clock = 15 * 60000;
+assert.deepEqual((await c2.sweep()).collected.map(e => e.agentId), ["{BL_AID}"]);
+clock = 20 * 60000;
+assert.deepEqual((await c2.sweep()).collected.map(e => e.agentId), ["{CTO_AID}"]);
+clock = 60 * 60000;
+assert.deepEqual((await c2.sweep()).collected.map(e => e.agentId), ["{MISC_AID}"]);
+clock = 1439 * 60000;
+assert.deepEqual((await c2.sweep()).collected, []);
+clock = 1440 * 60000;
+assert.deepEqual((await c2.sweep()).collected.map(e => e.agentId), ["high-id"]);
+assert.equal(rCos2.closed, false);
+assert.equal(rPerm.closed, false);
+assert.equal(rVeto.closed, false);
+console.log("PATCHED_DAEMON_TESTS_OK");
+""", encoding="utf-8")
+    r_run = subprocess.run(["node", str(driver)], capture_output=True, text=True, timeout=15)
+    assert r_run.returncode == 0 and "PATCHED_DAEMON_TESTS_OK" in r_run.stdout, (r_run.stdout, r_run.stderr)

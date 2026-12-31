@@ -1451,6 +1451,11 @@ def launch(sid: str, *, env: dict, model: str | None, title: str, prompt: str,
     _write_claim(path, aid)
     from tools import paseo_names
     paseo_names.give(aid, title)
+    try:
+        from tools import room_hibernate
+        room_hibernate.refresh_policy_map_quiet(locks_dir=locks_dir)
+    except Exception:
+        pass
     return aid
 
 

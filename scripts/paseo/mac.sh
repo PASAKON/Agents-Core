@@ -29,6 +29,7 @@ host_preflight() {
 host_plan_changes() {
   say "  use $NODE ($("$NODE" -v 2>/dev/null || echo missing)); no Node download"
   say "  write $BASE/run.sh and $BASE/$LABEL.plist"
+  say "  verify sha256 and patch idle-runtime-cleanup/index.js via apply-idle-patch.mjs (#186 Part A)"
   say "  (start copies the plist to $PLIST and loads it; stop unloads and removes it)"
 }
 
