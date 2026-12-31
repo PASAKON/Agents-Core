@@ -127,6 +127,16 @@ pipes:
     probe: ["python3", "tools/capture_operator.py", "--help"]
     known_faults: ""
 
+  - id: cmo-ui-callout
+    name: Deterministic auto-centered UI highlight box and vector pointer pipe
+    owner_lane: cmo
+    tool: tools/ui_callout.py
+    card: readonly
+    args_note: "measure | render | verify (4x supersampled PNG + SVG overlay + callout_manifest.v1 QC)"
+    status: working
+    probe: ["python3", "tools/ui_callout.py", "--help"]
+    known_faults: ""
+
   - id: client-copy-card
     name: Client Delivery Copy Card (/run quiet)
     owner_lane: cmo
