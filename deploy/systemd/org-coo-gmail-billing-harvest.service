@@ -15,7 +15,7 @@ Environment=PYTHONUNBUFFERED=1
 Environment=ORG_HOST=contabo
 Environment=PYTHONPATH=/opt/MoonieXHQ/Agents/Core
 Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=/bin/bash /opt/MoonieXHQ/Agents/Core/scripts/hub/with-org-db-env.sh /opt/MoonieXHQ/Agents/Core/.venv/bin/python -m tools.send_to_cxo --kind ask --prio normal --subject 'Monthly Gmail billing harvest due' coo 'ask · normal · Monthly Gmail billing harvest is due (last day of month, 18:00 TH). Prepare receipts and invoices for CFO monthly close tomorrow 10:00 TH.'
+ExecStart=/bin/bash /opt/MoonieXHQ/Agents/Core/scripts/hub/with-org-db-env.sh /opt/MoonieXHQ/Agents/Core/.venv/bin/python -m tools.report_runner --wake-billing-harvest --json
 TimeoutStartSec=2min
 Nice=10
 CPUQuota=25%

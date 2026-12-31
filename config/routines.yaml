@@ -84,10 +84,26 @@ entries:
     origin: ceo
     order_ref: O-20261231-1928-35e6
     title: CFO 5-cadence report generator and missed-report catch-up
-    schedule: "daily 09:00 TH, Sat 12:30 TH, day 1 10:00 TH, qtr+3d 10:00 TH, 5 Jan 10:00 TH"
+    schedule: "daily 09:00/10:30/13:00/17:00 TH, Sat 12:30 TH, day 1 10:00 TH, qtr+3d 10:00 TH, 5 Jan 10:00 TH"
     unit: org-cfo-reports.timer
     enabled: false
 
-# Pending COS order id before adding origin:ceo rows:
-# - coo-ops-reports-5cadence (org-coo-reports.timer)
-# - coo-monthly-gmail-billing-harvest (org-coo-gmail-billing-harvest.timer, last day of month 18:00 TH)
+  - id: coo-ops-reports-5cadence
+    lane: coo
+    kind: routine
+    origin: ceo
+    order_ref: O-20261231-2048-18b8
+    title: COS 5-cadence ops report generator and missed-report catch-up
+    schedule: "daily 09:05/10:35/13:05/17:05 TH, Sat 12:35 TH, day 1 10:05 TH, qtr+3d 10:05 TH, 5 Jan 10:05 TH"
+    unit: org-coo-reports.timer
+    enabled: false
+
+  - id: coo-monthly-gmail-billing-harvest
+    lane: coo
+    kind: routine
+    origin: ceo
+    order_ref: O-20261231-2048-18b8
+    title: Monthly Gmail billing harvest wake to COS (last day of month 18:00 TH)
+    schedule: "last day of month 18:00 TH"
+    unit: org-coo-gmail-billing-harvest.timer
+    enabled: false

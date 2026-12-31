@@ -1,8 +1,11 @@
 [Unit]
-Description=Run CFO 5-cadence report catch-up in Asia/Bangkok time
+Description=Run CFO 5-cadence report catch-up with same-day retries in Asia/Bangkok time
 
 [Timer]
 OnCalendar=*-*-* 09:00:00 Asia/Bangkok
+OnCalendar=*-*-* 10:30:00 Asia/Bangkok
+OnCalendar=*-*-* 13:00:00 Asia/Bangkok
+OnCalendar=*-*-* 17:00:00 Asia/Bangkok
 OnCalendar=Sat *-*-* 12:30:00 Asia/Bangkok
 OnCalendar=*-*-01 10:00:00 Asia/Bangkok
 OnCalendar=*-01,04,07,10-03 10:00:00 Asia/Bangkok

@@ -117,7 +117,9 @@ class MemoryRunStore:
         cur = self.conn.execute(
             """
             UPDATE report_runs
-            SET status='running', attempts=attempts+1, claimed_by=?, claimed_at=?, lease_expires_at=?, updated_at=?
+            SET status='running',
+                attempts=CASE WHEN status='running' THEN attempts+1 ELSE attempts END,
+                claimed_by=?, claimed_at=?, lease_expires_at=?, updated_at=?
             WHERE lane=? AND cadence=? AND period_key=? AND attempts < ?
               AND (status IN ('pending','waiting','failed') OR (status='running' AND lease_expires_at < ?))
             """,
@@ -143,7 +145,7 @@ class MemoryRunStore:
         self.conn.execute(
             """
             UPDATE report_runs
-            SET status='failed', last_error=?, claimed_by=NULL, claimed_at=NULL, lease_expires_at=NULL, updated_at=?
+            SET status='failed', attempts=attempts+1, last_error=?, claimed_by=NULL, claimed_at=NULL, lease_expires_at=NULL, updated_at=?
             WHERE id=? AND status <> 'done'
             """,
             (rr._trim_err(reason), now_utc.isoformat(), row_id),
@@ -173,6 +175,19 @@ class MemoryRunStore:
             (lane,),
         )
         return [dict(r) for r in cur.fetchall()]
+
+    def list_lane_rows(self, lane: str) -> list[dict[str, Any]]:
+        cur = self.conn.execute(
+            """
+            SELECT id, cadence, period_key, status, is_backfill, attempts,
+                   last_error, missing_inputs, line_status, card_id, drive_file_id
+            FROM report_runs
+            WHERE lane=?
+            ORDER BY cadence, period_key
+            """,
+            (lane,),
+        )
+        return [self._to_dict(r) for r in cur.fetchall()]
 
     def set_card_id(self, row_ids: Sequence[int], card_id: str, now_utc: datetime) -> None:
         if not row_ids:
@@ -262,10 +277,18 @@ def _write_cfg(tmp_path: Path, *, coo_enabled: bool = False, first_daily: str = 
                 "out_dir": str(tmp_path / "out"),
                 "card_title": "CFO Report",
                 "line_enabled": True,
-                "ceo_line_env_key": "CEO_LINE_USER_ID",
+                "line_target": "ceo",
                 "backfill_window_days": 15,
                 "lease_seconds": 600,
                 "max_attempts": 5,
+                "schedule_bkk": {
+                    "daily": "09:00",
+                    "last_wake_hhmm": "17:00",
+                    "weekly_sat": "12:30",
+                    "monthly_day1": "10:00",
+                    "quarterly_day3": "10:00",
+                    "annual_jan5": "10:00",
+                },
                 "first_period": {
                     "daily": first_daily,
                     "weekly": "2027-W01",
@@ -281,10 +304,18 @@ def _write_cfg(tmp_path: Path, *, coo_enabled: bool = False, first_daily: str = 
                 "out_dir": str(tmp_path / "out-coo"),
                 "card_title": "COS Ops Report",
                 "line_enabled": True,
-                "ceo_line_env_key": "CEO_LINE_USER_ID",
+                "line_target": "ceo",
                 "backfill_window_days": 15,
                 "lease_seconds": 600,
                 "max_attempts": 5,
+                "schedule_bkk": {
+                    "daily": "09:05",
+                    "last_wake_hhmm": "17:05",
+                    "weekly_sat": "12:35",
+                    "monthly_day1": "10:05",
+                    "quarterly_day3": "10:05",
+                    "annual_jan5": "10:05",
+                },
                 "first_period": {
                     "daily": first_daily,
                     "weekly": "2027-W01",
@@ -370,17 +401,18 @@ def test_backfill_single_card_idempotent_rerun_line_once_and_zero_money_leak(tmp
     out1 = rr.run_lane(
         "cfo", config_path=cfg, now_utc=now, store=store, drive_ops=drive,
         pdf_runner=fake_pdf, line_sender=fake_line, card_sender=fake_card,
-        env={"CEO_LINE_USER_ID": fake_ceo_id},
+        alert_sender=lambda r, s, b: True, alert_state_path=tmp_path / "alerts.json",
+        env={},
     )
     assert out1["status"] == "ok"
     assert out1["late_filed_count"] == 4
     assert out1["backfill_card_id"] == "Q-20270104-0001-test"
     # ONE summary card for all 4 late periods!
     assert len(cards) == 1 and len(cards[0][1]) == 4
-    # ONE LINE message only (for today's non-backfill daily report), reporting late count 4!
+    # ONE LINE message only (for today's non-backfill daily report), sent to alias 'ceo', reporting late count 4!
     assert len(line_calls) == 1
     assert "4" in line_calls[0][1]
-    assert line_calls[0][0] == fake_ceo_id
+    assert line_calls[0][0] == "ceo"
     # Claim committed BEFORE socket send!
     assert store.events.index("claim_line:5") < store.events.index("socket_send")
 
@@ -393,7 +425,8 @@ def test_backfill_single_card_idempotent_rerun_line_once_and_zero_money_leak(tmp
     out2 = rr.run_lane(
         "cfo", config_path=cfg, now_utc=now, store=store, drive_ops=drive,
         pdf_runner=fake_pdf, line_sender=fake_line, card_sender=fake_card,
-        env={"CEO_LINE_USER_ID": fake_ceo_id},
+        alert_sender=lambda r, s, b: True, alert_state_path=tmp_path / "alerts.json",
+        env={},
     )
     assert len(drive.uploads) == 5
     assert len(cards) == 1
@@ -411,7 +444,10 @@ def test_drive_md5_mismatch_renames_broken_and_never_marks_done(tmp_path: Path):
         pdf, md5 = _make_pdf(tmp_path, f"{item.cadence}-{item.period_key}.pdf", f"x:{item.period_key}".encode())
         return 0, {"status": "ok", "cadence": item.cadence, "period_key": item.period_key, "filename": pdf.name, "pdf_path": str(pdf), "md5": md5, "is_backfill": item.is_backfill, "totals": {}, "missing_inputs": []}, None
 
-    rr.run_lane("cfo", config_path=cfg, now_utc=now, store=store, drive_ops=drive, pdf_runner=fake_pdf, env={})
+    rr.run_lane(
+        "cfo", config_path=cfg, now_utc=now, store=store, drive_ops=drive, pdf_runner=fake_pdf,
+        alert_sender=lambda r, s, b: True, alert_state_path=tmp_path / "alerts-md5.json", env={},
+    )
     row = store.get_row("cfo", "daily", "2027-01-03")
     assert row is not None and row["status"] == "failed" and row["last_error"] == "drive_md5_mismatch"
     assert any(name.startswith("BROKEN-") for _, name in drive.renames)
@@ -427,7 +463,7 @@ def test_waiting_failed_lease_overlap_and_line_unknown_never_resends(tmp_path: P
     rr.run_lane(
         "cfo", config_path=cfg, now_utc=now, store=store, drive_ops=drive,
         pdf_runner=lambda lc, it: (2, {"status": "waiting", "cadence": it.cadence, "period_key": it.period_key, "pdf_path": None, "missing_inputs": [{"source": "broker", "reason": "portal_offline"}]}, None),
-        env={},
+        alert_sender=lambda r, s, b: True, alert_state_path=tmp_path / "alerts-w.json", env={},
     )
     w_row = store.get_row("cfo", "daily", "2027-01-03")
     assert w_row is not None and w_row["status"] == "waiting"
@@ -451,12 +487,12 @@ def test_waiting_failed_lease_overlap_and_line_unknown_never_resends(tmp_path: P
     assert res == "already_claimed_or_sent"
     assert line_attempts == []
 
-    # Missing CEO_LINE_USER_ID skips without burning line_status.
+    # Empty line_target skips without burning line_status.
     store.ensure_rows("cfo", [rr.DuePeriod("daily", "2027-01-02", now, False)])
     r2 = store.get_row("cfo", "daily", "2027-01-02")
     assert r2 is not None
     sk = rr._send_line_once(
-        store, r2["id"], "daily", "secret", {"line_enabled": True, "ceo_line_env_key": "CEO_LINE_USER_ID"}, 0, now,
+        store, r2["id"], "daily", "secret", {"line_enabled": True, "line_target": ""}, 0, now,
         env={}, line_sender=lambda t, m: {"ok": True},
     )
     assert sk == "skipped_missing_target"
@@ -468,7 +504,8 @@ def test_waiting_failed_lease_overlap_and_line_unknown_never_resends(tmp_path: P
     now2 = datetime(2027, 1, 5, 9, 30, tzinfo=TH)
     rr.run_lane(
         "cfo", config_path=cfg2, now_utc=now2, store=st2, drive_ops=drive,
-        pdf_runner=lambda lc, it: (1, None, "x" * 400), env={},
+        pdf_runner=lambda lc, it: (1, None, "x" * 400),
+        alert_sender=lambda r, s, b: True, alert_state_path=tmp_path / "alerts-f.json", env={},
     )
     f_row = st2.get_row("cfo", "daily", "2027-01-04")
     assert f_row is not None and f_row["status"] == "failed" and len(f_row["last_error"]) <= 200
@@ -478,26 +515,142 @@ def test_coo_lane_disabled_and_config_timers_and_ddl_parity():
     out = rr.run_lane("coo", config_path=ROOT / "config" / "report-runs.yaml")
     assert out == {"status": "disabled", "lane": "coo", "processed": []}
 
-    # Real config sanity
+    # Real config sanity (exact FolderMap IDs, COS times +5m, cos_report_pdf.py, line_target=ceo)
     cfg = rr.load_config(ROOT / "config" / "report-runs.yaml")
+    assert cfg["lanes"]["cfo"]["drive_folder_id"] == "156Iv885P4jcfpquKkoiH7WHgO18hw2h_"
+    assert cfg["lanes"]["cfo"]["line_target"] == "ceo"
     assert cfg["lanes"]["coo"]["enabled"] is False
-    assert "CEO_LINE_USER_ID" == cfg["lanes"]["cfo"]["ceo_line_env_key"]
+    assert cfg["lanes"]["coo"]["drive_folder_id"] == "1rgD2lh8pK9Wkjhh560JcoqZ8WPbMKY34"
+    assert "tools/cos_report_pdf.py" in cfg["lanes"]["coo"]["pdf_cmd"]
+    assert cfg["lanes"]["coo"]["schedule_bkk"]["daily"] == "09:05"
+    assert cfg["lanes"]["coo"]["schedule_bkk"]["weekly_sat"] == "12:35"
 
-    # Systemd timers have Asia/Bangkok and Persistent=true
+    # Systemd timers have Asia/Bangkok, Persistent=true, and same-day retries
+    cfo_timer = (ROOT / "deploy" / "systemd" / "org-cfo-reports.timer").read_text(encoding="utf-8")
+    coo_timer = (ROOT / "deploy" / "systemd" / "org-coo-reports.timer").read_text(encoding="utf-8")
+    for t_txt in ("09:00:00", "10:30:00", "13:00:00", "17:00:00", "12:30:00"):
+        assert t_txt in cfo_timer
+    for t_txt in ("09:05:00", "10:35:00", "13:05:00", "17:05:00", "12:35:00"):
+        assert t_txt in coo_timer
     for name in ("org-cfo-reports.timer", "org-coo-reports.timer", "org-coo-gmail-billing-harvest.timer"):
         txt = (ROOT / "deploy" / "systemd" / name).read_text(encoding="utf-8")
         assert "Asia/Bangkok" in txt
         assert "Persistent=true" in txt
     assert "*-*~01 18:00:00 Asia/Bangkok" in (ROOT / "deploy" / "systemd" / "org-coo-gmail-billing-harvest.timer").read_text(encoding="utf-8")
+    harvest_svc = (ROOT / "deploy" / "systemd" / "org-coo-gmail-billing-harvest.service").read_text(encoding="utf-8")
+    assert "tools.report_runner --wake-billing-harvest" in harvest_svc
+    assert "send_to_cxo" not in harvest_svc
 
-    # routines.yaml keeps origin:ceo order_ref honest (no invented COS order_ref)
+    # routines.yaml carries all 3 origin:ceo entries with real order IDs
     routines = yaml.safe_load((ROOT / "config" / "routines.yaml").read_text(encoding="utf-8"))
     by_id = {e["id"]: e for e in routines["entries"]}
     assert by_id["cfo-reports-5cadence"]["origin"] == "ceo"
     assert by_id["cfo-reports-5cadence"]["order_ref"] == "O-20261231-1928-35e6"
-    assert "coo-ops-reports-5cadence" not in by_id
+    assert by_id["coo-ops-reports-5cadence"]["origin"] == "ceo"
+    assert by_id["coo-ops-reports-5cadence"]["order_ref"] == "O-20261231-2048-18b8"
+    assert by_id["coo-monthly-gmail-billing-harvest"]["origin"] == "ceo"
+    assert by_id["coo-monthly-gmail-billing-harvest"]["order_ref"] == "O-20261231-2048-18b8"
 
     # DDL regexes exist verbatim in docs/design/report-runs-ddl.sql
     ddl = (ROOT / "docs" / "design" / "report-runs-ddl.sql").read_text(encoding="utf-8")
     for cad, pat in rr.PERIOD_KEY_PATTERNS.items():
         assert pat.pattern in ddl, f"pattern mismatch for {cad}"
+
+
+def test_14_daily_waits_do_not_consume_attempts_then_succeeds(tmp_path: Path):
+    cfg = _write_cfg(tmp_path, first_daily="2027-01-03")
+    store = MemoryRunStore()
+    drive = FakeDriveOps()
+    alerts: list[tuple[str, str, str]] = []
+    alert_file = tmp_path / "alerts-wait.json"
+    now = datetime(2027, 1, 4, 9, 30, tzinfo=TH)
+
+    for _ in range(14):
+        rr.run_lane(
+            "cfo", config_path=cfg, now_utc=now, store=store, drive_ops=drive,
+            pdf_runner=lambda lc, it: (2, {"status": "waiting", "cadence": it.cadence, "period_key": it.period_key, "pdf_path": None, "missing_inputs": [{"source": "xm", "reason": "data_delayed"}]}, None),
+            alert_sender=lambda r, s, b: alerts.append((r, s, b)) or True,
+            alert_state_path=alert_file,
+            env={},
+        )
+    w_row = store.get_row("cfo", "daily", "2027-01-03")
+    assert w_row is not None and w_row["status"] == "waiting" and w_row["attempts"] == 0
+
+    # Data finally arrives -> same-day retry succeeds, sends LINE once to 'ceo', attempts still 0!
+    line_sent: list[tuple[str, str]] = []
+
+    def ok_pdf(lc, it: rr.DuePeriod):
+        pdf, md5 = _make_pdf(tmp_path, "daily-2027-01-03.pdf", b"ready-now")
+        return 0, {"status": "ok", "cadence": it.cadence, "period_key": it.period_key, "filename": pdf.name, "pdf_path": str(pdf), "md5": md5, "is_backfill": it.is_backfill, "totals": {}, "line_text": "SECRET_LINE", "missing_inputs": []}, None
+
+    rr.run_lane(
+        "cfo", config_path=cfg, now_utc=datetime(2027, 1, 4, 13, 0, tzinfo=TH), store=store, drive_ops=drive,
+        pdf_runner=ok_pdf, line_sender=lambda t, m: line_sent.append((t, m)) or {"ok": True, "_http_status": 200},
+        alert_sender=lambda r, s, b: alerts.append((r, s, b)) or True,
+        alert_state_path=alert_file,
+        env={},
+    )
+    done_row = store.get_row("cfo", "daily", "2027-01-03")
+    assert done_row is not None and done_row["status"] == "done" and done_row["attempts"] == 0
+    assert len(line_sent) == 1 and line_sent[0][0] == "ceo"
+
+
+def test_silent_failure_alerts_deduped_and_harvest_works_without_cxo_role(tmp_path: Path, monkeypatch):
+    cfg = _write_cfg(tmp_path, first_daily="2027-01-03")
+    raw_cfg = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    raw_cfg["lanes"]["cfo"]["first_period"].update({"weekly": "2027-W02", "monthly": "2027-01", "quarterly": "2027-Q1", "annual": "2027"})
+    cfg.write_text(yaml.safe_dump(raw_cfg), encoding="utf-8")
+    store = MemoryRunStore()
+    drive = FakeDriveOps()
+    alerts: list[tuple[str, str, str]] = []
+    alert_file = tmp_path / "alerts-fail.json"
+
+    # At 10:30 TH (not last wake yet): waiting produces NO due_day_not_done alert.
+    rr.run_lane(
+        "cfo", config_path=cfg, now_utc=datetime(2027, 1, 4, 10, 30, tzinfo=TH), store=store, drive_ops=drive,
+        pdf_runner=lambda lc, it: (2, {"status": "waiting", "cadence": it.cadence, "period_key": it.period_key, "pdf_path": None, "missing_inputs": [{"source": "xm", "reason": "delayed"}]}, None),
+        alert_sender=lambda r, s, b: alerts.append((r, s, b)) or True,
+        alert_state_path=alert_file, env={},
+    )
+    assert alerts == []
+
+    # At 17:00 TH (last wake of due day): emits ONE due_day_not_done letter, deduped on rerun.
+    for _ in range(2):
+        rr.run_lane(
+            "cfo", config_path=cfg, now_utc=datetime(2027, 1, 4, 17, 0, tzinfo=TH), store=store, drive_ops=drive,
+            pdf_runner=lambda lc, it: (2, {"status": "waiting", "cadence": it.cadence, "period_key": it.period_key, "pdf_path": None, "missing_inputs": [{"source": "xm", "reason": "delayed"}]}, None),
+            alert_sender=lambda r, s, b: alerts.append((r, s, b)) or True,
+            alert_state_path=alert_file, env={},
+        )
+    assert len(alerts) == 1 and "due_day_not_done" in alerts[0][1]
+
+    # Done daily non-backfill row with line_status='unknown' alerts line_not_sent once!
+    alerts.clear()
+    st2 = MemoryRunStore()
+    af2 = tmp_path / "alerts-line.json"
+
+    def ok_pdf(lc, it):
+        pdf, md5 = _make_pdf(tmp_path, "d.pdf", b"ok")
+        return 0, {"status": "ok", "cadence": it.cadence, "period_key": it.period_key, "filename": pdf.name, "pdf_path": str(pdf), "md5": md5, "is_backfill": it.is_backfill, "totals": {"x": "MONEY_SECRET"}, "line_text": "LINE_SECRET", "missing_inputs": []}, None
+
+    rr.run_lane(
+        "cfo", config_path=cfg, now_utc=datetime(2027, 1, 4, 13, 0, tzinfo=TH), store=st2, drive_ops=drive,
+        pdf_runner=ok_pdf, line_sender=lambda t, m: (_ for _ in ()).throw(TimeoutError("timeout")),
+        alert_sender=lambda r, s, b: alerts.append((r, s, b)) or True,
+        alert_state_path=af2, env={},
+    )
+    assert len(alerts) == 1 and "line_not_sent" in alerts[0][1]
+    assert "MONEY_SECRET" not in alerts[0][2] and "LINE_SECRET" not in alerts[0][2]
+
+    # Harvest wake works cleanly with NO CXO_ROLE / CXO_SESSION_ID / CTO_SESSION_ID / WORKER_TASK_ID!
+    for k in ("CXO_ROLE", "CXO_SESSION_ID", "CTO_SESSION_ID", "WORKER_TASK_ID"):
+        monkeypatch.delenv(k, raising=False)
+    sent_harvest: list[tuple[str, str, str, str, str]] = []
+    from lib import mailbox as _mb
+    from tools import agent_transport as _at, mail_wake as _mw
+    monkeypatch.setattr(_at, "_active_session_id", lambda role: "4da7cfa6" if role == "coo" else None)
+    monkeypatch.setattr(_mb, "send", lambda role, sid, body, from_r, from_s, **kw: sent_harvest.append((role, sid, from_r, from_s, kw.get("kind", ""))))
+    monkeypatch.setattr(_mw, "wake", lambda target, sender: True)
+    res_h = rr.wake_billing_harvest()
+    assert res_h == {"status": "ok", "target": "coo"}
+    assert sent_harvest == [("coo", "4da7cfa6", "system", "gmail-billing-harvest", "ask")]

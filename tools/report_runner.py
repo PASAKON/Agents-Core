@@ -91,6 +91,7 @@ class RunStore(Protocol):
     def mark_failed(self, row_id: int, reason: str, now_utc: datetime) -> None: ...
     def mark_done(self, row_id: int, drive_file_id: str, md5_hex: str, generated_at: datetime) -> None: ...
     def list_unnotified_backfills(self, lane: str) -> list[dict[str, Any]]: ...
+    def list_lane_rows(self, lane: str) -> list[dict[str, Any]]: ...
     def set_card_id(self, row_ids: Sequence[int], card_id: str, now_utc: datetime) -> None: ...
     def claim_line_send(self, row_id: int, now_utc: datetime) -> bool: ...
     def mark_line_status(self, row_id: int, status: str, now_utc: datetime) -> None: ...
@@ -160,7 +161,7 @@ class PostgresRunStore:
                     """
                     UPDATE public.report_runs
                     SET status = 'running',
-                        attempts = attempts + 1,
+                        attempts = CASE WHEN status = 'running' THEN attempts + 1 ELSE attempts END,
                         claimed_by = %s,
                         claimed_at = %s,
                         lease_expires_at = %s,
@@ -207,6 +208,7 @@ class PostgresRunStore:
                     """
                     UPDATE public.report_runs
                     SET status = 'failed',
+                        attempts = attempts + 1,
                         last_error = %s,
                         claimed_by = NULL,
                         claimed_at = NULL,
@@ -256,6 +258,21 @@ class PostgresRunStore:
                       AND status = 'done'
                       AND is_backfill = TRUE
                       AND card_id IS NULL
+                    ORDER BY cadence, period_key
+                    """,
+                    (lane,),
+                )
+                return [dict(r) for r in cur.fetchall()]
+
+    def list_lane_rows(self, lane: str) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, cadence, period_key, status, is_backfill, attempts,
+                           last_error, line_status, card_id, drive_file_id
+                    FROM public.report_runs
+                    WHERE lane = %s
                     ORDER BY cadence, period_key
                     """,
                     (lane,),
@@ -631,6 +648,125 @@ def _default_card_sender(lane: str, lane_cfg: Mapping[str, Any], rows: Sequence[
     return None
 
 
+def _send_system_letter(
+    role: str,
+    subject: str,
+    body: str,
+    *,
+    sender_id: str = "report-runner",
+    kind: str = "blocker",
+) -> bool:
+    """Deliver a system letter directly via lib.mailbox.send + mail_wake.wake (no CXO_ROLE needed)."""
+    from lib import mailbox  # noqa: PLC0415
+    from tools import agent_transport, mail_wake  # noqa: PLC0415
+
+    sid = agent_transport._active_session_id(role)
+    if not sid:
+        return False
+    mailbox.send(
+        role,
+        sid,
+        body,
+        "system",
+        sender_id,
+        kind=kind,
+        subject=subject[:80],
+    )
+    try:
+        mail_wake.wake(f"{role}-{sid}", sender_id.upper())
+    except Exception:  # noqa: BLE001
+        pass
+    return True
+
+
+def _load_alert_state(path: Path | None) -> set[str]:
+    if path is None or not path.is_file():
+        return set()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return {str(x) for x in data}
+    except (OSError, ValueError):
+        pass
+    return set()
+
+
+def _save_alert_state(path: Path | None, keys: set[str]) -> None:
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, json.dumps(sorted(keys)).encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+def _safe_reason_word(raw: Any, fallback: str) -> str:
+    txt = re.sub(r"[^A-Za-z0-9_:-]", "_", str(raw or "").strip())[:64].strip("_")
+    return txt or fallback
+
+
+def _emit_silent_failure_alerts(
+    lane: str,
+    lane_cfg: Mapping[str, Any],
+    store: RunStore,
+    due_by_key: Mapping[tuple[str, str], DuePeriod],
+    now_bkk: datetime,
+    *,
+    alert_sender: Callable[[str, str, str], bool],
+    max_attempts: int,
+    alert_state_path: Path | None = None,
+) -> list[dict[str, str]]:
+    """Send ONE letter per (lane, cadence, period_key, alert_kind) with fixed reason word only (no money/PII)."""
+    sched = lane_cfg.get("schedule_bkk") or {}
+    lw_h, lw_m = _parse_hhmm(sched.get("last_wake_hhmm") or "17:00")
+    past_last_wake_today = (now_bkk.hour, now_bkk.minute) >= (lw_h, lw_m)
+
+    sent_keys = _load_alert_state(alert_state_path)
+    emitted: list[dict[str, str]] = []
+    dirty = False
+
+    for row in store.list_lane_rows(lane):
+        cad = str(row["cadence"])
+        pkey = str(row["period_key"])
+        st = str(row["status"])
+        is_bf = bool(row.get("is_backfill"))
+        attempts = int(row.get("attempts") or 0)
+        line_st = str(row.get("line_status") or "none")
+        due_it = due_by_key.get((cad, pkey))
+
+        problems: list[tuple[str, str]] = []
+        if st != "done" and attempts >= max_attempts:
+            problems.append(("attempts_capped", _safe_reason_word(row.get("last_error"), "max_attempts_reached")))
+        if st != "done" and due_it is not None:
+            if due_it.due_at_bkk.date() < now_bkk.date() or (due_it.due_at_bkk.date() == now_bkk.date() and past_last_wake_today):
+                problems.append(("due_day_not_done", _safe_reason_word(row.get("last_error"), st)))
+        if st == "done" and cad in ("daily", "weekly") and not is_bf and line_st in ("none", "claimed", "unknown"):
+            problems.append(("line_not_sent", f"line_{_safe_reason_word(line_st, 'missing')}"))
+
+        for kind, reason_word in problems:
+            dedup_key = f"{lane}:{cad}:{pkey}:{kind}"
+            if dedup_key in sent_keys:
+                continue
+            subject = f"report alert: {lane} {cad} {pkey} {kind}"
+            body = f"blocker · normal · report_runner lane={lane} cadence={cad} period={pkey} alert={kind} reason={reason_word}"
+            try:
+                ok = bool(alert_sender(lane, subject, body))
+            except Exception:  # noqa: BLE001
+                ok = False
+            if ok:
+                sent_keys.add(dedup_key)
+                dirty = True
+                emitted.append({"cadence": cad, "period_key": pkey, "alert": kind, "reason": reason_word})
+
+    if dirty:
+        _save_alert_state(alert_state_path, sent_keys)
+    return emitted
+
+
 def _send_line_once(
     store: RunStore,
     row_id: int,
@@ -643,7 +779,10 @@ def _send_line_once(
     env: Mapping[str, str],
     line_sender: Callable[[str, str], dict[str, Any]],
 ) -> str:
-    """Strictly at-most-once LINE send: commit `claimed` BEFORE calling POST /v1/send."""
+    """Strictly at-most-once LINE send: commit `claimed` BEFORE calling POST /v1/send.
+
+    Uses fixed target alias (`line_target`, default 'ceo') so the runner never holds CEO_LINE_USER_ID.
+    """
     if cadence not in ("daily", "weekly"):
         return "skipped_cadence"
     if not bool(lane_cfg.get("line_enabled", True)):
@@ -651,8 +790,8 @@ def _send_line_once(
     clean_text = str(line_text or "").strip()
     if not clean_text:
         return "skipped_empty_text"
-    env_key = str(lane_cfg.get("ceo_line_env_key") or "CEO_LINE_USER_ID").strip()
-    target = str(env.get(env_key) or "").strip()
+    raw_target = lane_cfg["line_target"] if "line_target" in lane_cfg else "ceo"
+    target = str(raw_target if raw_target is not None else "").strip()
     if not target:
         return "skipped_missing_target"
 
@@ -687,6 +826,8 @@ def run_lane(
     pdf_runner: Callable[[Mapping[str, Any], DuePeriod], tuple[int, dict[str, Any] | None, str | None]] | None = None,
     line_sender: Callable[[str, str], dict[str, Any]] | None = None,
     card_sender: Callable[[str, Mapping[str, Any], Sequence[dict[str, Any]], date], str | None] | None = None,
+    alert_sender: Callable[[str, str, str], bool] | None = None,
+    alert_state_path: Path | None = None,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run one catch-up wake for `cfo` or `coo`. Never emits `totals`, `line_text`, or LINE IDs."""
@@ -849,6 +990,22 @@ def run_lane(
         if card_id:
             eff_store.set_card_id([int(r["id"]) for r in unnotified], card_id, eff_now_utc)
 
+    # Alert the owning C-level once per (lane, cadence, period_key, alert_kind) for silent failures.
+    eff_alert_sender = alert_sender or (lambda role, subj, body: _send_system_letter(role, subj, body))
+    cfg_alert_path = lane_cfg.get("alert_state_path")
+    eff_alert_path = alert_state_path if alert_state_path is not None else (Path(str(cfg_alert_path)) if cfg_alert_path else None)
+    due_by_key = {(d.cadence, d.period_key): d for d in due}
+    alerts = _emit_silent_failure_alerts(
+        lane,
+        lane_cfg,
+        eff_store,
+        due_by_key,
+        now_bkk,
+        alert_sender=eff_alert_sender,
+        max_attempts=max_attempts,
+        alert_state_path=eff_alert_path,
+    )
+
     return {
         "status": "ok",
         "lane": lane,
@@ -857,18 +1014,48 @@ def run_lane(
         "backfill_card_id": card_id,
         "processed": processed,
         "line_results": line_results,
+        "alerts": alerts,
     }
+
+
+def wake_billing_harvest(*, sender: Callable[..., bool] | None = None) -> dict[str, Any]:
+    """Wake COS for the monthly Gmail billing harvest without needing CXO_ROLE in the unit env."""
+    fn = sender or _send_system_letter
+    ok = bool(
+        fn(
+            "coo",
+            "Monthly Gmail billing harvest due",
+            "ask · normal · Monthly Gmail billing harvest is due (last day of month, 18:00 TH). "
+            "Prepare receipts and invoices for CFO monthly close tomorrow 10:00 TH.",
+            sender_id="gmail-billing-harvest",
+            kind="ask",
+        )
+    )
+    return {"status": "ok" if ok else "no_active_session", "target": "coo"}
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--lane", required=True, choices=VALID_LANES)
+    parser.add_argument("--lane", default=None, choices=VALID_LANES)
+    parser.add_argument("--wake-billing-harvest", action="store_true", help="Send monthly Gmail billing harvest wake to COS (no CXO_ROLE needed)")
     parser.add_argument("--config", type=Path, default=None)
     parser.add_argument("--now-iso", default=None, help="Optional ISO timestamp override for dry-run/testing")
     parser.add_argument("--owner", default=None)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
+
+    if args.wake_billing_harvest:
+        try:
+            out = wake_billing_harvest()
+        except Exception as exc:  # noqa: BLE001
+            print(json.dumps({"status": "error", "error": _trim_err(type(exc).__name__)}), file=sys.stderr)
+            return 1
+        print(json.dumps(out, ensure_ascii=False))
+        return 0 if out["status"] == "ok" else 1
+
+    if not args.lane:
+        parser.error("--lane is required unless --wake-billing-harvest is set")
 
     now_utc: datetime | None = None
     if args.now_iso:

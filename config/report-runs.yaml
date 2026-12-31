@@ -10,44 +10,48 @@ lanes:
       - bash
       - scripts/hub/org-python.sh
       - tools/cfo_report_pdf.py
-    drive_folder_id: ""
-    drive_folder_env_key: CFO_REPORTS_DRIVE_FOLDER_ID
+    drive_folder_id: "156Iv885P4jcfpquKkoiH7WHgO18hw2h_"
     out_dir: /opt/MoonieXHQ/Work/cfo-reports/staging
+    alert_state_path: /opt/MoonieXHQ/Work/report-runner/alerts-cfo.json
     card_title: CFO Report
     allow_partial_gross: false
     line_enabled: true
-    ceo_line_env_key: CEO_LINE_USER_ID
+    # Inbox service resolves fixed target alias "ceo" to SOMPONG_CEO_LINE_USER_ID (runner never holds the ID).
+    line_target: ceo
     backfill_window_days: 15
     lease_seconds: 900
     max_attempts: 5
     pdf_timeout_s: 300
+    # Pending CFO confirmation on 2026-12 / 2026-Q4 / 2026 ownership before go-live.
     first_period:
       daily: "2027-01-01"
       weekly: "2027-W01"
-      monthly: "2026-12"
+      monthly: "2027-01"
       quarterly: "2026-Q4"
       annual: "2026"
     schedule_bkk:
       daily: "09:00"
+      daily_retries: ["10:30", "13:00", "17:00"]
+      last_wake_hhmm: "17:00"
       weekly_sat: "12:30"
       monthly_day1: "10:00"
       quarterly_day3: "10:00"
       annual_jan5: "10:00"
 
   coo:
-    # Stays disabled until CEO answers Q-20261231-1321-2c0a and Drive folders exist.
+    # CEO approved Q-20261231-1321-2c0a; stays disabled until tools/cos_report_pdf.py exists.
     enabled: false
     pdf_cmd:
       - bash
       - scripts/hub/org-python.sh
-      - tools/coo_report_pdf.py
-    drive_folder_id: ""
-    drive_folder_env_key: COO_REPORTS_DRIVE_FOLDER_ID
+      - tools/cos_report_pdf.py
+    drive_folder_id: "1rgD2lh8pK9Wkjhh560JcoqZ8WPbMKY34"
     out_dir: /opt/MoonieXHQ/Work/coo-reports/staging
+    alert_state_path: /opt/MoonieXHQ/Work/report-runner/alerts-coo.json
     card_title: COS Ops Report
     allow_partial_gross: false
     line_enabled: true
-    ceo_line_env_key: CEO_LINE_USER_ID
+    line_target: ceo
     backfill_window_days: 15
     lease_seconds: 900
     max_attempts: 5
@@ -55,12 +59,14 @@ lanes:
     first_period:
       daily: "2027-01-01"
       weekly: "2027-W01"
-      monthly: "2026-12"
+      monthly: "2027-01"
       quarterly: "2026-Q4"
       annual: "2026"
     schedule_bkk:
-      daily: "09:00"
-      weekly_sat: "12:30"
-      monthly_day1: "10:00"
-      quarterly_day3: "10:00"
-      annual_jan5: "10:00"
+      daily: "09:05"
+      daily_retries: ["10:35", "13:05", "17:05"]
+      last_wake_hhmm: "17:05"
+      weekly_sat: "12:35"
+      monthly_day1: "10:05"
+      quarterly_day3: "10:05"
+      annual_jan5: "10:05"
