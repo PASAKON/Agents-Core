@@ -1009,8 +1009,46 @@ def _format_ts_th(raw: Any) -> str:
     return f"{dt.astimezone(BKK):%Y-%m-%d %H:%M} TH"
 
 
-def _truncate_pixel_width(draw, text: str, font, max_w: int) -> str:
+def _is_thai_leading_vowel(ch: str) -> bool:
+    return bool(ch) and (0x0E40 <= ord(ch) <= 0x0E44)
+
+
+def _is_thai_combining_or_dependent(ch: str) -> bool:
+    if not ch:
+        return False
+    cp = ord(ch)
+    return cp == 0x0E31 or (0x0E33 <= cp <= 0x0E3A) or (0x0E47 <= cp <= 0x0E4E)
+
+
+def _sanitize_render_text(text: str, font) -> str:
+    """Strip emojis and unrenderable .notdef glyphs so Pillow never draws tofu boxes."""
     s = str(text or "")
+    if not s:
+        return ""
+    getmask = getattr(font, "getmask", None)
+    notdef_bytes = bytes(getmask(chr(0xFFFF))) if callable(getmask) else b""
+    out: list[str] = []
+    for ch in s:
+        if ch in ("\n", "\r", "\t", " "):
+            out.append(" " if ch == "\t" else ch)
+            continue
+        cp = ord(ch)
+        # Drop zero-width joiners, variation selectors, and BOM/format controls.
+        if (0x200B <= cp <= 0x200F) or cp in (0x2060, 0x20E3, 0xFE0E, 0xFE0F, 0xFEFF):
+            continue
+        if callable(getmask) and cp > 0x7E:
+            try:
+                mask = getmask(ch)
+                if notdef_bytes and bytes(mask) == notdef_bytes:
+                    continue
+            except Exception:
+                continue
+        out.append(ch)
+    return "".join(out)
+
+
+def _truncate_pixel_width(draw, text: str, font, max_w: int) -> str:
+    s = _sanitize_render_text(str(text or ""), font)
     if max_w <= 0:
         return ""
     bbox = draw.textbbox((0, 0), s, font=font)
@@ -1032,8 +1070,9 @@ def _truncate_pixel_width(draw, text: str, font, max_w: int) -> str:
 
 
 def _wrap_lines(draw, text: str, font, max_w: int) -> list[str]:
+    clean = _sanitize_render_text(text or "", font)
     lines: list[str] = []
-    for para in (text or "").splitlines() or [""]:
+    for para in clean.splitlines() or [""]:
         if not para:
             lines.append("")
             continue
@@ -1043,9 +1082,23 @@ def _wrap_lines(draw, text: str, font, max_w: int) -> list[str]:
             bbox = draw.textbbox((0, 0), cand, font=font)
             if (bbox[2] - bbox[0]) <= max_w or not cur:
                 cur = cand
-            else:
-                lines.append(cur)
-                cur = ch
+                continue
+            # Prefer breaking on a recent space; otherwise avoid stranding Thai leading vowels
+            # (เ แ โ ไ ใ) at the end of `cur` or splitting combining marks onto the next line.
+            sp = cur.rfind(" ")
+            if sp >= max(1, int(len(cur) * 0.45)):
+                lines.append(cur[:sp].rstrip())
+                cur = (cur[sp + 1 :] + ch).lstrip()
+                continue
+            carry = ch
+            while len(cur) > 1 and _is_thai_combining_or_dependent(carry[0]):
+                carry = cur[-1] + carry
+                cur = cur[:-1]
+            while len(cur) > 1 and _is_thai_leading_vowel(cur[-1]):
+                carry = cur[-1] + carry
+                cur = cur[:-1]
+            lines.append(cur)
+            cur = carry
         if cur:
             lines.append(cur)
     return lines[:8]

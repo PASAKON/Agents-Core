@@ -761,3 +761,19 @@ def test_thai_font_guard_bkk_timestamp_and_header_clipping(tmp_path: Path) -> No
                 if found_ink:
                     break
             assert found_ink, f"expected bright Thai glyph pixels in {png_path.name}"
+
+    # 5. Customer emojis (.notdef in IBM Plex Sans Thai) are stripped cleanly without tofu boxes,
+    #    and Thai leading vowels (เ แ โ ไ ใ) never wrap orphaned at line end.
+    from PIL import ImageDraw
+
+    emoji_txt = "ได้ครับผม" + chr(0x1F64F) * 3 + chr(0xFE0F)
+    assert audit._sanitize_render_text(emoji_txt, reg) == "ได้ครับผม"
+    probe_im = Image.new("RGB", (audit.CARD_WIDTH, 200), (14, 17, 22))
+    probe_draw = ImageDraw.Draw(probe_im)
+    wrapped = audit._wrap_lines(
+        probe_draw,
+        "เข้า ประวัติธุรกรรม ดูรายการเงินเข้าพอร์ต 452097599 ได้เลยครับ",
+        reg,
+        708,
+    )
+    assert all(not (ln and 0x0E40 <= ord(ln[-1]) <= 0x0E44) for ln in wrapped), f"orphaned leading vowel: {wrapped}"
