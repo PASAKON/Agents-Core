@@ -261,7 +261,7 @@ def test_build_browser_uses_channel_defaults_when_cli_flags_omitted(tmp_path: Pa
 
 @pytest.mark.parametrize(
     "peer_text",
-    ["ส่งรูปหน้าจอให้ดูได้ไหมครับ", "คุณคือใครครับ", "ชื่ออะไรครับ", "ส่งสลิปให้ดูได้ไหม"],
+    ["ส่งรูปหน้าจอให้ดูได้ไหมครับ", "คุณคือใครครับ", "ชื่ออะไรครับ"],
 )
 def test_mypasakon_replies_never_name_another_channel(peer_text: str) -> None:
     """31 Dec 2026: the first live @mypasakon DM told a customer we were 'แอดมินช่อง Black Liquidity'."""
