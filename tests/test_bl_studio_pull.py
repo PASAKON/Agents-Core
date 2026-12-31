@@ -662,3 +662,11 @@ def test_account_window_total_views_not_poisoned_by_top_clip_views(tmp_path: Pat
         assert live_payload["account_window"]["total_views"] == total_30d
         assert live_payload["account_window"]["total_views_from_30d_videos"] == total_30d
 
+
+
+def test_verification_marker_ignores_a_clip_caption_but_keeps_real_walls() -> None:
+    from tools.bl_studio_pull import has_verification_marker
+
+    assert not has_verification_marker("สำหรับคนที่มีบัญชี XM อยู่แล้ว ไม่ต้องสมัครหรือยืนยันตัวตนใหม่")
+    for wall in ("ยืนยันตัวตนเพื่อดำเนินการต่อ", "ลากตัวเลื่อนเพื่อต่อภาพ", "Verify to continue", "Drag the slider"):
+        assert has_verification_marker(wall)
