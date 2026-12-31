@@ -302,20 +302,30 @@ def sync_follow_events_for_account(
     account_slug: str,
     crm_store: Any | None = None,
     fetch_fn: Callable[..., dict[str, Any]] | None = None,
+    state_fn: Callable[..., tuple[bool, str]] | None = None,
+    cancel_fn: Callable[..., list[int]] | None = None,
     page_size: int = 200,
     max_pages: int = 10,
+    overlap_ids: int = 50,
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
-    """Pull new `care_follow_events` rows after cursor, update state/counts/CRM, cancel queued follow-ups."""
+    """Pull new `care_follow_events` rows after cursor with first-page overlap (handles late commits).
+
+    Applies idempotent side-effects (`state -> cancel -> CRM`) FIRST, then commits `counts + cursor`
+    last so a crash or transient SQLite error never skips an event. Any error logs one line without
+    user ids and returns cleanly so message processing continues.
+    """
     del outbox  # reserved for callers passing open_runtime tuple cleanly
     slug = str(account_slug or "").strip()
     eff_fetch = fetch_fn if fetch_fn is not None else fetch_follow_events_after_id
+    eff_state = state_fn if state_fn is not None else record_follow_state
+    eff_cancel = cancel_fn if cancel_fn is not None else cancel_queued_line_followups
     eff_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     now_iso = _iso_utc(eff_now)
     try:
         ensure_follow_state_tables(conn)
         cursor = _get_cursor(conn, slug)
-    except sqlite3.Error as exc:
+    except Exception as exc:  # noqa: BLE001 -- never break chat loop or log ids
         code = _safe_error_code(type(exc).__name__)
         _log_one_line(slug, code)
         return {"ok": False, "error": code, "processed": 0, "cursor_after": 0, "cancelled_outbox": []}
@@ -323,9 +333,10 @@ def sync_follow_events_for_account(
     processed = 0
     crm_recorded = 0
     cancelled_outbox: list[int] = []
+    page_after = max(0, cursor - max(0, int(overlap_ids)))
     for _ in range(max(1, int(max_pages))):
         try:
-            res = eff_fetch(account_slug=slug, after_id=cursor, limit=page_size)
+            res = eff_fetch(account_slug=slug, after_id=page_after, limit=page_size)
         except Exception as exc:  # noqa: BLE001
             code = _safe_error_code(type(exc).__name__)
             _log_one_line(slug, code)
@@ -351,76 +362,104 @@ def sync_follow_events_for_account(
         if not raw_rows:
             break
         raw_rows.sort(key=lambda r: int(r.get("id") or 0))
+        had_error = False
+        error_code = ""
+        max_seen_id = page_after
         for row in raw_rows:
-            eid = int(row.get("id") or 0)
-            ev_type = str(row.get("event_type") or "").strip().lower()
-            uid = str(row.get("line_user_id") or "").strip()
-            evt_dt = _parse_utc(row.get("event_at"))
-            wh_id = str(row.get("webhook_event_id") or "").strip()
-            if eid <= 0 or ev_type not in VALID_FOLLOW_EVENTS or not uid or evt_dt is None:
-                if eid > cursor:
-                    with conn:
-                        conn.execute(
-                            "INSERT INTO care_follow_cursor (account_slug, last_event_id, updated_at) "
-                            "VALUES (?, ?, ?) ON CONFLICT(account_slug) DO UPDATE SET "
-                            "last_event_id = MAX(last_event_id, excluded.last_event_id), "
-                            "updated_at = excluded.updated_at",
-                            (slug, eid, now_iso),
-                        )
-                    cursor = eid
-                continue
+            try:
+                eid = int(row.get("id") or 0)
+                if eid > max_seen_id:
+                    max_seen_id = eid
+                ev_type = str(row.get("event_type") or "").strip().lower()
+                uid = str(row.get("line_user_id") or "").strip()
+                evt_dt = _parse_utc(row.get("event_at"))
+                wh_id = str(row.get("webhook_event_id") or "").strip()
+                if eid <= 0 or ev_type not in VALID_FOLLOW_EVENTS or not uid or evt_dt is None:
+                    if eid > cursor:
+                        with conn:
+                            conn.execute(
+                                "INSERT INTO care_follow_cursor (account_slug, last_event_id, updated_at) "
+                                "VALUES (?, ?, ?) ON CONFLICT(account_slug) DO UPDATE SET "
+                                "last_event_id = MAX(last_event_id, excluded.last_event_id), "
+                                "updated_at = excluded.updated_at",
+                                (slug, eid, now_iso),
+                            )
+                        cursor = eid
+                    continue
 
-            date_th = evt_dt.astimezone(TH).date().isoformat()
-            event_key = hashlib.sha256(f"{slug}|{wh_id or eid}".encode("utf-8")).hexdigest()[:24]
-            with conn:
-                ins = conn.execute(
-                    "INSERT OR IGNORE INTO care_follow_event_counts "
-                    "(account_slug, event_id, event_date_th, event_type) VALUES (?, ?, ?, ?)",
-                    (slug, eid, date_th, ev_type),
-                )
-                is_new = ins.rowcount == 1
-                conn.execute(
-                    "INSERT INTO care_follow_cursor (account_slug, last_event_id, updated_at) "
-                    "VALUES (?, ?, ?) ON CONFLICT(account_slug) DO UPDATE SET "
-                    "last_event_id = MAX(last_event_id, excluded.last_event_id), "
-                    "updated_at = excluded.updated_at",
-                    (slug, eid, now_iso),
-                )
-            cursor = max(cursor, eid)
-            if not is_new:
-                continue
+                already = conn.execute(
+                    "SELECT 1 FROM care_follow_event_counts WHERE account_slug = ? AND event_id = ? LIMIT 1",
+                    (slug, eid),
+                ).fetchone()
+                if already is not None:
+                    continue
 
-            processed += 1
-            updated, latest_state = record_follow_state(
-                conn,
-                account_slug=slug,
-                line_user_id=uid,
-                state=ev_type,
-                event_at=evt_dt,
-                event_id=eid,
-                now_utc=eff_now,
-            )
-            if updated and latest_state == "unfollow":
-                cancelled_outbox.extend(
-                    cancel_queued_line_followups(conn, line_user_id=uid, now_utc=eff_now)
-                )
+                date_th = evt_dt.astimezone(TH).date().isoformat()
+                event_key = hashlib.sha256(f"{slug}|{wh_id or eid}".encode("utf-8")).hexdigest()[:24]
 
-            if crm_store is not None and hasattr(crm_store, "record_line_follow_crm_event"):
-                try:
-                    crm_res = crm_store.record_line_follow_crm_event(
-                        channel_slug=slug,
-                        line_user_id=uid,
-                        event_type=ev_type,
-                        event_at_iso=_iso_utc(evt_dt),
-                        event_key=event_key,
+                # Side-effects FIRST (all idempotent); counts + cursor committed LAST.
+                updated, latest_state = eff_state(
+                    conn,
+                    account_slug=slug,
+                    line_user_id=uid,
+                    state=ev_type,
+                    event_at=evt_dt,
+                    event_id=eid,
+                    now_utc=eff_now,
+                )
+                if updated and latest_state == "unfollow":
+                    cancelled_outbox.extend(
+                        eff_cancel(conn, line_user_id=uid, now_utc=eff_now)
                     )
-                    if isinstance(crm_res, Mapping) and crm_res.get("recorded"):
-                        crm_recorded += 1
-                except Exception as exc:  # noqa: BLE001 -- never break sync or log user id
-                    _log_one_line(slug, f"crm_{_safe_error_code(type(exc).__name__)}")
 
-        if len(raw_rows) < int(page_size):
+                if crm_store is not None and hasattr(crm_store, "record_line_follow_crm_event"):
+                    try:
+                        crm_res = crm_store.record_line_follow_crm_event(
+                            channel_slug=slug,
+                            line_user_id=uid,
+                            event_type=ev_type,
+                            event_at_iso=_iso_utc(evt_dt),
+                            event_key=event_key,
+                        )
+                        if isinstance(crm_res, Mapping) and crm_res.get("recorded"):
+                            crm_recorded += 1
+                    except Exception as exc:  # noqa: BLE001 -- never break sync or log user id
+                        _log_one_line(slug, f"crm_{_safe_error_code(type(exc).__name__)}")
+
+                with conn:
+                    ins = conn.execute(
+                        "INSERT OR IGNORE INTO care_follow_event_counts "
+                        "(account_slug, event_id, event_date_th, event_type) VALUES (?, ?, ?, ?)",
+                        (slug, eid, date_th, ev_type),
+                    )
+                    if ins.rowcount == 1:
+                        processed += 1
+                    conn.execute(
+                        "INSERT INTO care_follow_cursor (account_slug, last_event_id, updated_at) "
+                        "VALUES (?, ?, ?) ON CONFLICT(account_slug) DO UPDATE SET "
+                        "last_event_id = MAX(last_event_id, excluded.last_event_id), "
+                        "updated_at = excluded.updated_at",
+                        (slug, eid, now_iso),
+                    )
+                cursor = max(cursor, eid)
+            except Exception as exc:  # noqa: BLE001 -- log once without ids and stop before advancing cursor
+                had_error = True
+                error_code = _safe_error_code(type(exc).__name__)
+                _log_one_line(slug, error_code)
+                break
+
+        if had_error:
+            return {
+                "ok": False,
+                "error": error_code,
+                "processed": processed,
+                "crm_recorded": crm_recorded,
+                "cursor_after": cursor,
+                "cancelled_outbox": cancelled_outbox,
+            }
+        if len(raw_rows) < int(page_size) or max_seen_id <= page_after:
             break
+        page_after = max_seen_id
 
     return {
         "ok": True,

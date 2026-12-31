@@ -473,3 +473,243 @@ def test_care_counts_includes_daily_unfollow_and_follow_numbers_only(tmp_path: P
     assert mx["follow_events"] == {"unfollows": 2, "follows": 1}
     assert out["accounts"]["black_liquidity"]["follow_events"] == {"unfollows": 0, "follows": 0}
     assert SYNTH_LINE_A not in json.dumps(out)
+
+
+def test_crash_during_state_or_cancel_retries_and_counts_once(tmp_path: Path, capsys: Any) -> None:
+    fe = _follow_mod()
+    db_path = tmp_path / "care_bl_runtime.db"
+    conn, outbox, _ = care_outbox.open_runtime(db_path, account_slug="black_liquidity")
+    try:
+        queued_id, _ = outbox.enqueue(
+            idempotency_key="retry-q-1",
+            recipient_id=SYNTH_LINE_A,
+            recipient_display_name="Synth Trader",
+            message_kind="care_reply",
+            payload=[{"type": "text", "text": "retry me"}],
+            channel_basic_id="@484hmkqs",
+        )
+        fe.mark_followup_outbox(conn, queued_id)
+        events = [
+            {
+                "id": 1,
+                "account_slug": "black_liquidity",
+                "line_user_id": SYNTH_LINE_A,
+                "event_type": "unfollow",
+                "event_at": (T0 + timedelta(hours=1)).isoformat(),
+                "webhook_event_id": "wh-r1",
+            }
+        ]
+        attempts = {"state": 0, "cancel": 0}
+
+        def _flaky_state(*args: Any, **kw: Any) -> tuple[bool, str]:
+            attempts["state"] += 1
+            if attempts["state"] == 1:
+                raise sqlite3.OperationalError(f"database is locked {SYNTH_LINE_A}")
+            return fe.record_follow_state(*args, **kw)
+
+        def _flaky_cancel(*args: Any, **kw: Any) -> list[int]:
+            attempts["cancel"] += 1
+            if attempts["cancel"] == 1:
+                raise sqlite3.OperationalError(f"database is locked {SYNTH_LINE_A}")
+            return fe.cancel_queued_line_followups(*args, **kw)
+
+        r1 = fe.sync_follow_events_for_account(
+            conn,
+            outbox=outbox,
+            account_slug="black_liquidity",
+            fetch_fn=_make_fetch_stub(events),
+            state_fn=_flaky_state,
+            cancel_fn=_flaky_cancel,
+        )
+        assert r1["ok"] is False and r1["cursor_after"] == 0 and r1["processed"] == 0
+
+        r2 = fe.sync_follow_events_for_account(
+            conn,
+            outbox=outbox,
+            account_slug="black_liquidity",
+            fetch_fn=_make_fetch_stub(events),
+            state_fn=_flaky_state,
+            cancel_fn=_flaky_cancel,
+        )
+        assert r2["ok"] is False and r2["cursor_after"] == 0 and r2["processed"] == 0
+
+        r3 = fe.sync_follow_events_for_account(
+            conn,
+            outbox=outbox,
+            account_slug="black_liquidity",
+            fetch_fn=_make_fetch_stub(events),
+            state_fn=_flaky_state,
+            cancel_fn=_flaky_cancel,
+        )
+        assert r3["ok"] is True and r3["cursor_after"] == 1 and r3["processed"] == 1
+        assert r3["cancelled_outbox"] == [queued_id]
+        assert outbox.get(queued_id)["state"] == "dropped"
+        cnt = conn.execute("SELECT COUNT(*) FROM care_follow_event_counts").fetchone()[0]
+        assert cnt == 1
+    finally:
+        conn.close()
+    err = capsys.readouterr().err
+    assert SYNTH_LINE_A not in err
+    assert len([ln for ln in err.splitlines() if ln.strip()]) == 2
+
+
+def test_late_committed_id_picked_up_by_overlap_without_reapplying(tmp_path: Path) -> None:
+    fe = _follow_mod()
+    crm = CentralCrmStore(sqlite_path=tmp_path / "crm.sqlite3")
+    opened = _seed_crm_case(crm, platform="line_oa", channel_slug="black_liquidity", user_id=SYNTH_LINE_A)
+    db_path = tmp_path / "care_bl_runtime.db"
+    conn, outbox, _ = care_outbox.open_runtime(db_path, account_slug="black_liquidity")
+    try:
+        # Run 1 sees id 6 before id 5 commits.
+        ev6 = {
+            "id": 6,
+            "account_slug": "black_liquidity",
+            "line_user_id": SYNTH_LINE_A,
+            "event_type": "follow",
+            "event_at": (T0 + timedelta(hours=2)).isoformat(),
+            "webhook_event_id": "wh-6",
+        }
+        r1 = fe.sync_follow_events_for_account(
+            conn, outbox=outbox, account_slug="black_liquidity", crm_store=crm, fetch_fn=_make_fetch_stub([ev6])
+        )
+        assert r1["processed"] == 1 and r1["cursor_after"] == 6
+
+        # Run 2: id 5 is now visible; overlap re-reads [0..6], skips id 6, applies id 5 (older event_at -> follow still wins).
+        ev5 = {
+            "id": 5,
+            "account_slug": "black_liquidity",
+            "line_user_id": SYNTH_LINE_A,
+            "event_type": "unfollow",
+            "event_at": (T0 + timedelta(hours=1)).isoformat(),
+            "webhook_event_id": "wh-5",
+        }
+        r2 = fe.sync_follow_events_for_account(
+            conn,
+            outbox=outbox,
+            account_slug="black_liquidity",
+            crm_store=crm,
+            fetch_fn=_make_fetch_stub([ev5, ev6]),
+        )
+        assert r2["processed"] == 1 and r2["cursor_after"] == 6
+        assert fe.is_line_user_blocked(conn, account_slug="black_liquidity", line_user_id=SYNTH_LINE_A) is False
+        cnt = conn.execute("SELECT COUNT(*) FROM care_follow_event_counts").fetchone()[0]
+        assert cnt == 2
+        line_evs = [e["event_type"] for e in _crm_events_for_case(crm, opened["case_id"]) if e["event_type"].startswith("line_")]
+        assert line_evs == ["line_follow", "line_unfollow"]
+    finally:
+        conn.close()
+
+
+def test_batches_call_follow_sync_once_and_missing_created_at_keeps_block(tmp_path: Path, monkeypatch: Any, capsys: Any) -> None:
+    fe = _follow_mod()
+    db_path = tmp_path / "care_bl_runtime.db"
+    conn, _outbox, _ = care_outbox.open_runtime(db_path, account_slug="black_liquidity")
+    try:
+        fe.record_follow_state(
+            conn,
+            account_slug="black_liquidity",
+            line_user_id=SYNTH_LINE_A,
+            state="unfollow",
+            event_at=T0 + timedelta(hours=1),
+        )
+    finally:
+        conn.close()
+
+    calls = {"hourly": 0, "followup": 0}
+
+    def _sync_hourly(*_a: Any, **_k: Any) -> dict[str, Any]:
+        calls["hourly"] += 1
+        return {"ok": True, "processed": 0}
+
+    def _sync_followup(*_a: Any, **_k: Any) -> dict[str, Any]:
+        calls["followup"] += 1
+        return {"ok": True, "processed": 0}
+
+    def _raising_state(*_a: Any, **_k: Any) -> tuple[bool, str]:
+        raise sqlite3.OperationalError(f"locked {SYNTH_LINE_A}")
+
+    # Run hourly batch with 1 inbound message whose created_at is missing/unparseable: block must NOT lift.
+    monkeypatch.setattr(care_runner.care_inbox, "_load_claudeflow_supabase_creds", lambda *_a, **_k: (None, None))
+    monkeypatch.setattr(care_runner.care_inbox, "_load_line_access_token", lambda *_a, **_k: None)
+    monkeypatch.setattr(fe, "record_follow_state", _raising_state)
+    hr = care_runner.run_hourly_batch(
+        db_path=db_path,
+        account_slug="black_liquidity",
+        live_send=False,
+        force_outside_hours=True,
+        fetch_ready_fn=lambda **_k: {
+            "ok": True,
+            "source": "auto:care_queue",
+            "rows": [
+                {
+                    "id": 99,
+                    "status": "ready",
+                    "sender_id": SYNTH_LINE_A,
+                    "display_name": "Synth Trader",
+                    "message_type": "text",
+                    "payload": {"text": "hello"},
+                    "created_at": "not-a-timestamp",
+                }
+            ],
+        },
+        turn_fn=lambda **_k: {"action": "skip", "reason": "test"},
+        mark_done_fn=lambda _ids: None,
+        drain_fn=lambda **_k: {"ok": True, "outcomes": {}},
+        fetch_oa_fn=lambda **_k: {"ok": False, "threads": []},
+        read_oa_fn=lambda *_a, **_k: {"ok": False, "messages": []},
+        follow_sync_fn=_sync_hourly,
+        clock_fn=lambda: T0 + timedelta(hours=5),
+    )
+    assert hr["ok"] is True
+    assert calls["hourly"] == 1
+
+    # Also verify a raising record_follow_state when created_at IS valid logs 1 line without user id and still completes.
+    hr2 = care_runner.run_hourly_batch(
+        db_path=db_path,
+        account_slug="black_liquidity",
+        live_send=False,
+        force_outside_hours=True,
+        fetch_ready_fn=lambda **_k: {
+            "ok": True,
+            "source": "auto:care_queue",
+            "rows": [
+                {
+                    "id": 100,
+                    "status": "ready",
+                    "sender_id": SYNTH_LINE_A,
+                    "display_name": "Synth Trader",
+                    "message_type": "text",
+                    "payload": {"text": "hello again"},
+                    "created_at": (T0 + timedelta(hours=4)).isoformat(),
+                }
+            ],
+        },
+        turn_fn=lambda **_k: {"action": "skip", "reason": "test"},
+        mark_done_fn=lambda _ids: None,
+        drain_fn=lambda **_k: {"ok": True, "outcomes": {}},
+        fetch_oa_fn=lambda **_k: {"ok": False, "threads": []},
+        read_oa_fn=lambda *_a, **_k: {"ok": False, "messages": []},
+        follow_sync_fn=_sync_hourly,
+        clock_fn=lambda: T0 + timedelta(hours=5),
+    )
+    assert hr2["ok"] is True
+    assert calls["hourly"] == 2
+    err = capsys.readouterr().err
+    assert SYNTH_LINE_A not in err
+    assert len([ln for ln in err.splitlines() if ln.strip()]) == 1
+
+    conn2, _outbox2, _ = care_outbox.open_runtime(db_path, account_slug="black_liquidity")
+    try:
+        assert fe.is_line_user_blocked(conn2, account_slug="black_liquidity", line_user_id=SYNTH_LINE_A) is True
+    finally:
+        conn2.close()
+
+    care_runner.run_line_oa_followup_batch(
+        db_path=db_path,
+        account_slug="black_liquidity",
+        live_send=False,
+        force_outside_hours=True,
+        follow_sync_fn=_sync_followup,
+        clock_fn=lambda: T0 + timedelta(hours=30),
+    )
+    assert calls["followup"] == 1

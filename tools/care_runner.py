@@ -2157,6 +2157,7 @@ def run_hourly_batch(
     read_oa_fn: Callable[..., dict[str, Any]] = care_inbox.read_oa_chat_local,
     screenshot_fn: Callable[..., str] | None = None,
     spend_handoff_sender: Callable[[str], Any] | None = None,
+    follow_sync_fn: Callable[..., dict[str, Any]] | None = None,
     clock_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
 ) -> dict[str, Any]:
     profile = get_channel_profile(account_slug)
@@ -2224,16 +2225,19 @@ def run_hourly_batch(
                         )
         live_send = live_send and outbox.get_flag(care_outbox.SENDER_ENABLED_FLAG) != "false"
         _ensure_auxiliary_tables(conn)
-        if not os.environ.get("PYTEST_CURRENT_TEST") and fetch_ready_fn is care_inbox.fetch_auto_queue_local:
-            from lib.care import follow_events
+        from lib.care import follow_events
 
-            follow_events.sync_follow_events_for_account(
+        eff_follow_sync = follow_sync_fn if follow_sync_fn is not None else follow_events.sync_follow_events_for_account
+        try:
+            eff_follow_sync(
                 conn,
                 outbox=outbox,
                 account_slug=profile.account_slug,
                 crm_store=_load_default_crm_store(),
                 now_utc=now_utc,
             )
+        except Exception as exc:  # noqa: BLE001 -- never block chat loop or log user ids
+            print(f"[follow-events] sync skipped account={profile.account_slug} err={type(exc).__name__}", file=sys.stderr)
         pending_outbox = outbox.pending()
         active_standby_now = list_active_care_standby(conn, now_utc=now_utc)
         skip_oa_when_webhook_healthy = (
@@ -2673,18 +2677,24 @@ def run_hourly_batch(
             # Arm 15m sliding / 60m hard-cap Gear-2 standby on active replies; exit immediately on escalation or closing!
             from lib.care import follow_events
 
-            latest_msg_at = max(
-                (dt for dt in (_parse_iso_utc(str(r.get("created_at") or "")) for r in crows) if dt is not None),
-                default=now_utc,
-            )
-            follow_events.record_follow_state(
-                conn,
-                account_slug=profile.account_slug,
-                line_user_id=cid,
-                state="message",
-                event_at=latest_msg_at,
-                now_utc=now_utc,
-            )
+            parsed_msg_dts = [
+                dt for dt in (_parse_iso_utc(str(r.get("created_at") or "")) for r in crows) if dt is not None
+            ]
+            if parsed_msg_dts:
+                try:
+                    follow_events.record_follow_state(
+                        conn,
+                        account_slug=profile.account_slug,
+                        line_user_id=cid,
+                        state="message",
+                        event_at=max(parsed_msg_dts),
+                        now_utc=now_utc,
+                    )
+                except Exception as exc:  # noqa: BLE001 -- never interrupt reply/standby or log user ids
+                    print(
+                        f"[follow-events] message state skipped account={profile.account_slug} err={type(exc).__name__}",
+                        file=sys.stderr,
+                    )
             reset_care_followup(conn, customer_id=cid, now_utc=now_utc)
             standby_until = None
             if applied.get("status") == "reply":
@@ -3070,6 +3080,7 @@ def run_line_oa_followup_batch(
     max_per_run: int = 5,
     crm_store: Any | None = None,
     case_dirs: Sequence[Path] | None = None,
+    follow_sync_fn: Callable[..., dict[str, Any]] | None = None,
     clock_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
 ) -> dict[str, Any]:
     """LINE OA +24h and +48h auto follow-up (`max 2`, hard stop at 2, reset to 0 on customer reply).
@@ -3102,14 +3113,17 @@ def run_line_oa_followup_batch(
 
         _ensure_auxiliary_tables(conn)
         follow_events.ensure_follow_state_tables(conn)
-        if not os.environ.get("PYTEST_CURRENT_TEST"):
-            follow_events.sync_follow_events_for_account(
+        eff_follow_sync = follow_sync_fn if follow_sync_fn is not None else follow_events.sync_follow_events_for_account
+        try:
+            eff_follow_sync(
                 conn,
                 outbox=outbox,
                 account_slug=profile.account_slug,
                 crm_store=eff_crm_store,
                 now_utc=now_utc,
             )
+        except Exception as exc:  # noqa: BLE001 -- never break followup batch or log user ids
+            print(f"[follow-events] sync skipped account={profile.account_slug} err={type(exc).__name__}", file=sys.stderr)
         sync_res = sync_verified_care_followups(conn, crm_store=eff_crm_store, case_dirs=case_dirs, now_utc=now_utc)
         _v_ids, _v_names, crm_last_out_by_id, crm_last_out_by_name = _read_crm_verified_and_last_out(eff_crm_store)
         live_enabled = live_send and outbox.get_flag(care_outbox.SENDER_ENABLED_FLAG) != "false"
