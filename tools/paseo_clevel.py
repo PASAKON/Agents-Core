@@ -153,12 +153,16 @@ def own_room(title: str, path: Path | None = None, *, home_screen_ph: bool = Fal
 
 # The general-work engine of the CEO's order of 25 Dec 2026 (O-20261225-1457-c13f), as Paseo names it.
 AGY = {"provider": "antigravity", "mode": "default", "model": "gemini-helium", "effort": "medium"}
+# CEO Q-20261231-1216-4c21: CAWO is pinned to the agy-claude bucket inside AGY (never $20 Claude Pro / Codex).
+AGY_CLAUDE = {"provider": "antigravity", "mode": "default", "model": "claude-sonnet-5-5-high", "effort": "medium"}
 CODEX = {"provider": "codex", "mode": "default"}
 
 
 def start(role: str, locks_dir: Path | None = None, agy: bool = False, codex: bool = False, note: str = "") -> dict:
     if agy and codex:
         raise Refused("pick either --agy or --codex, not both")
+    if role == "cawo" and codex:
+        raise Refused("CAWO is pinned to agy-claude (Q-20261231-1216-4c21); --codex is refused")
     if codex and not (paseo_ph.home() / "org-codex-clevel-on").exists():
         raise Refused(f"Codex is switched off for C-level sessions ({paseo_ph.home() / 'org-codex-clevel-on'} missing)")
     locks = Path(locks_dir or LOCKS_DIR)
@@ -178,7 +182,9 @@ def start(role: str, locks_dir: Path | None = None, agy: bool = False, codex: bo
         sid = uuid.uuid4().hex[:8]
         title = paseo_names.clevel(role)
         room = own_room(title)
-        if agy:
+        if role == "cawo":
+            brain = AGY_CLAUDE
+        elif agy:
             brain = AGY
         elif codex:
             brain = CODEX

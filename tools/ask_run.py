@@ -497,7 +497,7 @@ def _env_box(env: dict, *, cwd: Path | None = None) -> tuple[str | None, str | N
 
 
 _PROJECT_TAG_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
-_LEGACY_CXO_AGY_BOX_RE = re.compile(r"^(?:cto|cmo|coo|cfo|cgo)-agy-([A-Za-z0-9._-]+)$", re.IGNORECASE)
+_LEGACY_CXO_AGY_BOX_RE = re.compile(r"^(?:cto|cmo|coo|cfo|cgo|cawo)-agy-([A-Za-z0-9._-]+)$", re.IGNORECASE)
 
 
 def resolve_requester(session: str | None, role: str | None, task: str | None,
@@ -519,7 +519,7 @@ def resolve_requester(session: str | None, role: str | None, task: str | None,
     conv = _agy_env_conv(env)
     inferred_lane: str | None = None
     if conv and not worker and not env.get("CXO_SESSION_ID") and not env.get("CTO_SESSION_ID"):
-        if role in {"cto", "cmo", "coo", "cfo", "cgo"}:
+        if role in {"cto", "cmo", "coo", "cfo", "cgo", "cawo"}:
             inferred_lane = role
             role = "project_head"
         elif role == "ph":
@@ -542,7 +542,7 @@ def resolve_requester(session: str | None, role: str | None, task: str | None,
     if not _NAME_RE.match(session):
         raise Refused(f"--session must be a mailbox name like cto-6ebacd0e (got {session!r})")
     requester = {"session": session, "role": role}
-    if role in {"cto", "cmo", "coo", "cfo", "cgo"}:
+    if role in {"cto", "cmo", "coo", "cfo", "cgo", "cawo"}:
         requester["lane"] = role
     elif role == "project_head":
         requester.update(_requester_project(session, conv=conv, env=env))
@@ -553,9 +553,9 @@ def resolve_requester(session: str | None, role: str | None, task: str | None,
                 requester["project"] = clean_proj
         explicit_lane = (lane or env.get("AGY_LANE") or "").strip().lower()
         fallback_lane = (inferred_lane or env.get("AGY_ROLE") or "").strip().lower()
-        if explicit_lane in {"cto", "cmo", "coo", "cfo", "cgo"}:
+        if explicit_lane in {"cto", "cmo", "coo", "cfo", "cgo", "cawo"}:
             requester["lane"] = explicit_lane
-        elif "lane" not in requester and fallback_lane in {"cto", "cmo", "coo", "cfo", "cgo"}:
+        elif "lane" not in requester and fallback_lane in {"cto", "cmo", "coo", "cfo", "cgo", "cawo"}:
             requester["lane"] = fallback_lane
     task = (task or worker or "").strip()
     if task:
@@ -576,7 +576,7 @@ def _requester_project(session: str, *, conv: str | None = None, env: dict | Non
             rec = agy_card_run.load_session(session) or (_agy_bound_session(conv, env=env) if conv else None) or {}
             proj = str(rec.get("project") or "").strip()
             ln = str(rec.get("lane") or "").strip().lower()
-            if ln in {"cto", "cmo", "coo", "cfo", "cgo"}:
+            if ln in {"cto", "cmo", "coo", "cfo", "cgo", "cawo"}:
                 out["lane"] = ln
             if proj and _PROJECT_TAG_RE.fullmatch(proj):
                 out["project"] = proj
@@ -595,7 +595,7 @@ def _requester_project(session: str, *, conv: str | None = None, env: dict | Non
                     sp = spfile.read_text(encoding="utf-8").strip().lower()
                     sp_parts = sp.split(":")
                     sp_role = sp_parts[1] if len(sp_parts) == 3 else sp.split("-", 1)[0]
-                    if sp_role in {"cto", "cmo", "coo", "cfo", "cgo"}:
+                    if sp_role in {"cto", "cmo", "coo", "cfo", "cgo", "cawo"}:
                         out["lane"] = sp_role
             except Exception:
                 pass
@@ -611,7 +611,7 @@ def _requester_project(session: str, *, conv: str | None = None, env: dict | Non
                 (session, session.removeprefix("project_head-"))).fetchall()
         if len(rows) == 1:
             name, lane = rows[0]["name"], rows[0]["lane"]
-            if lane in {"cto", "cmo", "coo", "cfo", "cgo"} and re.fullmatch(r"[A-Z][A-Za-z0-9]{0,39}", name or ""):
+            if lane in {"cto", "cmo", "coo", "cfo", "cgo", "cawo"} and re.fullmatch(r"[A-Z][A-Za-z0-9]{0,39}", name or ""):
                 out.setdefault("lane", lane)
                 out.setdefault("project", name)
     except Exception:
@@ -3318,6 +3318,12 @@ def cmd_payout(args: argparse.Namespace) -> int:
     """Create a Dedicated 1-Payee Payout RunCard (`POST /api/run/questions` with `payout` + lossless QR/image)."""
     ns = build_payout_namespace(args)
     payload = prepare_question(ns)
+    from lib import cawo_policy
+    try:
+        req = payload.get("requester") if isinstance(payload.get("requester"), dict) else {}
+        cawo_policy.check_domain_write(req.get("role") or req.get("lane"), "payout")
+    except cawo_policy.CawoLimitRefused as exc:
+        raise Refused(str(exc)) from exc
     base = question_base_url()
     if payload.get("media"):
         body, resp, lines = send_media_question(payload, list(ns.media), dry_run=ns.dry_run, lossless_image=True)
@@ -3397,6 +3403,11 @@ def download_question_slip(question_id: str, out_path: str | Path) -> dict[str, 
 
 
 def cmd_slip(args: argparse.Namespace) -> int:
+    from lib import cawo_policy
+    try:
+        cawo_policy.check_domain_write(os.environ.get("CXO_ROLE"), "slip")
+    except cawo_policy.CawoLimitRefused as exc:
+        raise Refused(str(exc)) from exc
     info = download_question_slip(args.id, args.out)
     if args.json:
         print(json.dumps(info, indent=2, ensure_ascii=False))
@@ -4150,7 +4161,7 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("--session", help="your mailbox name <role>-<id>, e.g. project_head-3511068d (default: from env)")
     c.add_argument("--role", help="your role (default: project_head on AGY, or CXO_ROLE / WORKER_ROLE)")
     c.add_argument("--project", help="project name shown on the sender pill (e.g. CnDrama)")
-    c.add_argument("--lane", help="C-level lane shown on the sender pill (cto | cmo | coo | cfo | cgo)")
+    c.add_argument("--lane", help="C-level lane shown on the sender pill (cto | cmo | coo | cfo | cgo | cawo)")
     sp = c.add_argument_group("spend label (a card that spends credit; Console docs/run.md §Spend label)")
     sp.add_argument("--spend-provider", metavar="NAME", help="fal | openrouter | higgsfield | ... (lowercase)")
     sp.add_argument("--spend-billing", choices=SPEND_BILLING, help="api credit or account credit (default api)")
@@ -4213,7 +4224,7 @@ def _parser() -> argparse.ArgumentParser:
     q.add_argument("--session", help="your mailbox name <role>-<id>, e.g. project_head-3511068d (default: from env)")
     q.add_argument("--role", help="your role (default: project_head on AGY, or CXO_ROLE / WORKER_ROLE)")
     q.add_argument("--project", help="project name shown on the sender pill (e.g. CnDrama)")
-    q.add_argument("--lane", help="C-level lane shown on the sender pill (cto | cmo | coo | cfo | cgo)")
+    q.add_argument("--lane", help="C-level lane shown on the sender pill (cto | cmo | coo | cfo | cgo | cawo)")
     q.add_argument("--template", choices=tuple(CARD_TEMPLATES),
                    help="fixed Run card layout id (16 templates + custom)")
     q.add_argument("--fields", metavar="JSON",
@@ -4301,7 +4312,7 @@ def _parser() -> argparse.ArgumentParser:
     po.add_argument("--session", help="target mailbox <role>-<id> to wake when answered")
     po.add_argument("--role", help="requester role (default: project_head on AGY, or CXO_ROLE)")
     po.add_argument("--project", help="project name shown on the sender pill (e.g. SomPong)")
-    po.add_argument("--lane", help="C-level lane shown on the sender pill (cto | cmo | coo | cfo | cgo)")
+    po.add_argument("--lane", help="C-level lane shown on the sender pill (cto | cmo | coo | cfo | cgo | cawo)")
     po.add_argument("--dry-run", action="store_true", help="print the JSON body, send nothing")
     po.add_argument("--json", action="store_true", help="print the hub's answer as JSON")
 

@@ -426,6 +426,10 @@ class _BaseSpendLedger:
         enforce_budget: bool = False,
         refuse_third_redo: bool = False,
     ) -> str:
+        from lib import cawo_policy
+        cawo_policy.check_spend(lane, action="reserve spend")
+        cawo_policy.check_spend(reserved_by, action="reserve spend")
+        cawo_policy.check_ledger_write(reserved_by, "spend_entries")
         if lane not in LANES:
             raise SpendRuleError(f"invalid lane {lane!r}")
         if unit not in UNITS:
@@ -510,6 +514,8 @@ class _BaseSpendLedger:
         now: dt.datetime | None = None,
     ) -> dict[str, Any]:
         """Settle a stuck 'reserved' row from a killed run with an audit reason (never deletes)."""
+        from lib import cawo_policy
+        cawo_policy.check_ledger_write(set_by, "spend_entries")
         if settled_amount < 0:
             raise SpendRuleError("settled_amount must be >= 0")
         clean_reason = " ".join(str(reason or "").split()).strip()
@@ -592,6 +598,8 @@ class _BaseSpendLedger:
         cause: str | None = None,
         now: dt.datetime | None = None,
     ) -> None:
+        from lib import cawo_policy
+        cawo_policy.check_ledger_write(set_by, "spend_entries")
         if result not in RESULTS:
             raise SpendRuleError(f"invalid result {result!r}")
         ts = now or dt.datetime.now(dt.timezone.utc)
@@ -626,6 +634,9 @@ class _BaseSpendLedger:
         expires_at: dt.datetime | None = None,
         scope: str = "day",
     ) -> str:
+        from lib import cawo_policy
+        cawo_policy.check_spend(lane, action="record grant")
+        cawo_policy.check_ledger_write(lane, "spend_grants")
         eff_scope = str(scope or "").strip().lower()
         if eff_scope not in GRANT_SCOPES:
             raise SpendRuleError(

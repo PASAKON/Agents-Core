@@ -37,7 +37,7 @@ def test_matches_the_tuples_it_replaces() -> bool:
     ok = True
     roles = config.live_c_level_roles()
     ok &= _check("same members as the org roster",
-                 set(roles) == {"cto", "cmo", "cgo", "cfo", "coo"})
+                 set(roles) == {"cto", "cmo", "cgo", "cfo", "coo", "cawo"})
     ok &= _check("returns a tuple (safe as a default arg)",
                  isinstance(roles, tuple))
     return ok

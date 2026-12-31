@@ -35,7 +35,7 @@ SCOPE_PROJECTS: dict[str, str] = {
 }
 
 # One scope per C-level room: org-cmo-….scope, org-paseo-coo-….scope ("coo" is the old id of the COS).
-_ROOM_RE = re.compile(r"^org-(?:paseo-)?(cto|cmo|cos|coo|cfo|cgo)-.+\.scope$")
+_ROOM_RE = re.compile(r"^org-(?:paseo-)?(cto|cmo|cos|coo|cfo|cgo|cawo)-.+\.scope$")
 
 _PREFIX_PROJECTS: tuple[tuple[str, str], ...] = (
     ("org-console", "mooniex-console"),

@@ -126,7 +126,7 @@ def build_rule(
         _tool("mooniex_poster") + rf"(submit|update-media|status|watch-card)( {ARG})*",
         _tool("org_pipes") + rf"(list|check)( {ARG})*",
         _tool("send_to_cxo") + rf"(--(from|subject) {ARG} |--kind (message|ask|blocker|report|answer|fyi) "
-                               rf"|--prio (normal|urgent) )*(cto|cmo|cgo|cfo|coo) {ARG}",
+                               rf"|--prio (normal|urgent) )*(cto|cmo|cgo|cfo|coo|cawo) {ARG}",
         rf"bash ({root}/)?scripts/live-sessions\.sh",
         rf"bash ({root}/)?scripts/tab-title\.sh {ARG}",
         # tests

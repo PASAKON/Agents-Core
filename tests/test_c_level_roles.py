@@ -138,6 +138,13 @@ def test_coo_server_set_is_the_read_only_base() -> None:
     assert not {"supabase", "meta-ads-135"} & set(mod.ROLE_SERVERS["coo"])
 
 
+def test_cawo_server_set_is_base_only() -> None:
+    """CAWO (Q-20261231-1216-4c21): base servers only -- 0-DDL, can_spend=false."""
+    mod = _cxo_mcp_config()
+    assert mod.ROLE_SERVERS["cawo"] == mod.BASE_SERVERS
+    assert not {"supabase", "meta-ads-135", "meigen", "mooniex-coord"} & set(mod.ROLE_SERVERS["cawo"])
+
+
 # --------------------------------------------------------------------------
 # send_to_cxo: the CLI and its errors name every role
 # --------------------------------------------------------------------------
@@ -226,7 +233,17 @@ _ALLOWED_SUBSETS = {
     # minus coo (SomPong talks to the CEO on LINE/Telegram) plus project_head, and stays
     # stdlib-only so it cannot import lib/roles.py. tests/test_hook_phone_only_commands.py
     # compares this set with c_level_roles(), so it cannot drift.
-    ("scripts/hook-phone-only-commands.py", ("cto", "cmo", "cgo", "cfo", "project_head")),
+    ("scripts/hook-phone-only-commands.py", ("cto", "cmo", "cgo", "cfo", "cawo", "project_head")),
+    # CAWO hard limits (Q-20261231-1216-4c21): cannot spend, no ledger write, no PM
+    # overlap with COS, never in front of daily clips, no Discord voice bot yet.
+    ("lib/spend_gate.py", ("cto", "cmo", "coo", "cfo", "cgo", "shared")),
+    ("lib/spend_ledger.py", ("cto", "cmo", "coo", "cfo", "cgo", "shared")),
+    ("lib/pm_registry.py", ("cto", "cmo", "coo", "cfo", "cgo")),
+    ("tools/tiktok_post.py", ("cmo", "project_head", "cto", "cgo", "cfo", "coo")),
+    ("lib/discord_voice_guard.py", ("coo", "cos", "cto", "cmo", "cgo", "cfo")),
+    ("tools/discord_voice_bridge.py", ("coo", "cos", "cto", "cmo", "cgo", "cfo")),
+    # Exclusion tuple inside tools/agy_permit.py (roles denied lead_magnet_bind / line_group_post).
+    ("tools/agy_permit.py", ("cgo", "cfo", "cawo")),
 }
 _QUOTED_SEQ = re.compile(
     r"[(\[{]\s*((?:[\"'][A-Za-z_ ]+[\"']\s*,\s*){2,}[\"'][A-Za-z_ ]+[\"'])\s*,?\s*[)\]}]")
@@ -263,14 +280,35 @@ def test_no_partial_roster_literal_in_runtime_code() -> None:
         "(or add the role):\n  " + "\n  ".join(offenders))
 
 
+# CEO 2026-12-31 Q-20261231-1216-4c21 option 1 (5/5): CAWO is the ONE named exception
+# to the opus[1m]/medium C-level standard -- pinned to the agy-claude bucket inside AGY.
+_C_LEVEL_MODEL_EXCEPTIONS: dict[str, tuple[str, str]] = {
+    "cawo": ("agy:claude-sonnet-5-5-high", "medium"),
+}
+
+
+def _c_level_model_offenders(roles_map: dict) -> dict[str, tuple[object, object]]:
+    return {
+        name: (r.get("model"), r.get("effort"))
+        for name, r in roles_map.items()
+        if r.get("level") == "c" and name != "ceo"
+        and (r.get("model"), r.get("effort")) != _C_LEVEL_MODEL_EXCEPTIONS.get(name, ("opus[1m]", "medium"))
+    }
+
+
 def test_every_c_level_runs_the_org_standard_model() -> None:
     # CEO 2026-10-14 Q-20261014-0227-c918: the CMO is back on Opus 5.5 like every
     # other C-level (its Sonnet 5.5 spell from 2026-09-30 is over). Effort at spawn
     # is medium for every C-level since 2026-10-14 ~10:05 TH (CEO, replaces xhigh).
-    off = {name: (r.get("model"), r.get("effort")) for name, r in POLICY["roles"].items()
-           if r.get("level") == "c" and name != "ceo"
-           and (r.get("model"), r.get("effort")) != ("opus[1m]", "medium")}
+    assert list(_C_LEVEL_MODEL_EXCEPTIONS) == ["cawo"]
+    off = _c_level_model_offenders(POLICY["roles"])
     assert not off, f"C-level rows off the latest-Opus [1m] medium standard: {off}"
+
+    # Any other C-level leaving opus[1m]/medium MUST still fail, and CAWO leaving agy:claude-* MUST fail.
+    bad_peer = {**POLICY["roles"], "cmo": {**POLICY["roles"]["cmo"], "model": "agy:claude-sonnet-5-5-high"}}
+    assert "cmo" in _c_level_model_offenders(bad_peer)
+    bad_cawo = {**POLICY["roles"], "cawo": {**POLICY["roles"]["cawo"], "model": "opus[1m]"}}
+    assert "cawo" in _c_level_model_offenders(bad_cawo)
 
 
 def test_no_role_pins_a_claude_version() -> None:
@@ -283,7 +321,7 @@ def test_no_role_pins_a_claude_version() -> None:
 
 @pytest.mark.parametrize("role_name,persona", [
     ("cto", "Kavin"), ("cmo", "Ging"), ("coo", "SomPong"),
-    ("cfo", "Luca"), ("cgo", "Hoo Lee Sheet"), ("project_head", ""), ("no_such_role", ""),
+    ("cfo", "Luca"), ("cgo", "Hoo Lee Sheet"), ("cawo", "CAWO"), ("project_head", ""), ("no_such_role", ""),
 ])
 def test_persona_for_names_the_personas_only(role_name: str, persona: str) -> None:
     # CEO 2026-10-14: session names "<HOST> <ROLE> (<Name>) #<id>"

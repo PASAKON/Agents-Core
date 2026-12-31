@@ -996,17 +996,17 @@ TOOLS: dict[str, set[str] | None] = {
 }
 PM_ROLE = "project_manager"
 PH_ROLE = "project_head"
-CLEVELS = ("cto", "cmo", "coo", "cfo", "cgo")
-_G2_QUEUE_ROLES = frozenset(CLEVELS)
+CLEVELS = ("cto", "cmo", "coo", "cfo", "cgo", "cawo")
+_G2_QUEUE_ROLES = frozenset(r for r in CLEVELS if r != "cawo")
 _G2_QUEUE_SUBCMDS = frozenset({"add", "status"})
-_LEAD_MAGNET_BIND_ROLES = frozenset(r for r in CLEVELS if r not in ("cgo", "cfo"))
+_LEAD_MAGNET_BIND_ROLES = frozenset(r for r in CLEVELS if r not in ("cgo", "cfo", "cawo"))
 _LEAD_MAGNET_BIND_SUBCMDS = frozenset({"list", "check", "bind"})
-_LINE_GROUP_POST_ROLES = frozenset(r for r in CLEVELS if r not in ("cgo", "cfo"))
+_LINE_GROUP_POST_ROLES = frozenset(r for r in CLEVELS if r not in ("cgo", "cfo", "cawo"))
 _LINE_GROUP_POST_SUBCMDS = frozenset({"preflight", "card", "raise", "card-unsend", "raise-unsend", "posts", "queue"})
 _CGO_PIPE_ROLES = frozenset({"cgo", "cto"})
 _COS_CHECKPOINT_ROLES = frozenset({"coo", "cto"})
 _COS_CHECKPOINT_SUBCMDS = frozenset({"add", "list", "cancel", "update"})
-_ROUTINE_REGISTRY_ROLES = frozenset(CLEVELS)
+_ROUTINE_REGISTRY_ROLES = frozenset(r for r in CLEVELS if r != "cawo")
 _ROUTINE_REGISTRY_SUBCMDS = frozenset({"list", "upsert", "delete"})
 _EA_LINE_PROXY_PH_SESSION = "d2edb2cf"
 _EA_LINE_PROXY_SUBCMDS = frozenset({"status", "bot-info", "validate-flex", "richmenu-tester", "mock-reset", "logs"})
@@ -1078,6 +1078,14 @@ def org_python(words: list[str], cwd: str, role: str, *, session_id: str = "", h
             if str(path.parent) == os.path.realpath(ROOT / "tools") and path.suffix == ".py":
                 name = path.stem
     rest = words[1:]
+    if role == "cawo":
+        from lib import cawo_policy
+        try:
+            cawo_policy.check_org_python_tool(role, name, rest[0] if rest else "")
+        except cawo_policy.CawoLimitRefused as exc:
+            raise No(str(exc)) from exc
+        if name == "ask_run" and any(w == "--spend" or w.startswith("--spend=") for w in rest):
+            raise No("CAWO cannot raise --spend Run cards (Q-20261231-1216-4c21: can_spend=false)")
     if name == "spend_ledger":
         if (
             role == "cfo"

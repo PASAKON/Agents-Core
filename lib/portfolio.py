@@ -1718,7 +1718,7 @@ def _v4_extend(rows, projects, c, now):
     work = []
     for t in recent:
         owner = t["owner_cto"] or ""
-        if (t["status"] == "review" or not re.fullmatch(r"(?:cto|cmo|coo|cfo|cgo)-.+", owner)
+        if (t["status"] == "review" or not re.fullmatch(r"(?:cto|cmo|coo|cfo|cgo|cawo)-.+", owner)
                 or owner in ph_owners or owner.split("-", 1)[-1] in ph_owners):
             continue
         work.append(dict(lane=owner.split("-", 1)[0], **worker(t), created_at=_stamp(t["created_at"])))

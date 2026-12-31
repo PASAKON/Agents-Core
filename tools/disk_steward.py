@@ -313,7 +313,7 @@ def lane_usage(host):
         for row in rows:
             row = dict(row)
             box = _owner_box(row['lane'], row['owner_session'])
-            if not box or row['lane'] not in {'cto', 'cmo', 'coo', 'cfo', 'cgo'}:
+            if not box or row['lane'] not in {'cto', 'cmo', 'coo', 'cfo', 'cgo', 'cawo'}:
                 continue
             folder = work / row['id']
             if folder.parent != work or folder.is_symlink():

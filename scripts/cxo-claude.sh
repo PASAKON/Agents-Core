@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Launch Claude Code CLI with any C-level role (cto/cmo/cgo/cfo/coo) + org MCP server.
+# Launch Claude Code CLI with any C-level role (cto/cmo/cgo/cfo/coo/cawo) + org MCP server.
 # Generalization of cto-claude.sh — all C-levels share the same MCP toolset
 # (powers granted in policies/agents.yaml) and only differ in role doc +
 # tab title + lock file prefix.
@@ -27,7 +27,7 @@
 #                             proving a new role is wired without starting a
 #                             session (COO, 2026-09-27).
 #
-# --role project_head --lane <cto|cmo|cgo|cfo|coo> --project <Name> (org
+# --role project_head --lane <cto|cmo|cgo|cfo|coo|cawo> --project <Name> (org
 # restructure P2, docs/design/org-restructure-p2.md): a Project Head. Refused
 # unless ORG_PH_ROLES=1 and roles/project_head.md exists. Normally started by
 # scripts/spawn-ph.sh, which also sets ORG_PH_OWNER (the spawning C-level).
@@ -103,7 +103,7 @@ for a in "$@"; do
 done
 
 if [ -z "$ROLE" ]; then
-  echo "usage: cxo-claude.sh --role <cto|cmo|cgo|cfo|coo> [--dry-run] [claude args...]" >&2
+  echo "usage: cxo-claude.sh --role <cto|cmo|cgo|cfo|coo|cawo> [--dry-run] [claude args...]" >&2
   exit 2
 fi
 
