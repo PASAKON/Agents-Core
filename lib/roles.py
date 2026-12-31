@@ -22,7 +22,7 @@ import re
 # Only for when policies/agents.yaml cannot be read here (no PyYAML under a
 # system python3, or no policy file on this box). tests/test_c_level_roles.py
 # asserts it holds the same roles as the policy, so it cannot drift silently.
-STATIC_C_LEVEL_ROLES: tuple[str, ...] = ("cto", "cmo", "cgo", "cfo", "coo")
+STATIC_C_LEVEL_ROLES: tuple[str, ...] = ("cto", "cmo", "cgo", "cfo", "coo", "cawo")
 
 
 # C-levels that are ONE session ever, started only by their own command and never

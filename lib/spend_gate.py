@@ -460,6 +460,14 @@ def check_runcard_spend(
     Returns `None` cleanly when no pool matches or when enforcement is OFF and no ledger exists.
     Raises `SpendGateRefused` when enforcement is ON and a cap/grant rule fails.
     """
+    cur_now = now or dt.datetime.now(dt.timezone.utc)
+    eff_env = os.environ if env is None else env
+    eff_lane = _infer_lane(lane, env=env)
+    from lib import cawo_policy
+    cawo_policy.check_spend(lane, action="create spend card")
+    cawo_policy.check_spend(eff_lane, action="create spend card")
+    cawo_policy.check_spend(eff_env.get("CXO_ROLE"), action="create spend card")
+
     pool = resolve_pool(provider, unit)
     if pool is None:
         return None
@@ -476,8 +484,6 @@ def check_runcard_spend(
             )
         return None
 
-    cur_now = now or dt.datetime.now(dt.timezone.utc)
-    eff_lane = _infer_lane(lane, env=env)
     try:
         allowance = led.allowance(pool, month_cap, now=cur_now, lane=eff_lane)
         budget_line = format_budget_line(pool, allowance)
@@ -586,6 +592,7 @@ class PipeSpendReservation:
         self.pool = resolve_pool(self.provider, self.raw_unit)
         self.amount = float(amount)
         self.reserved_by = _infer_actor(reserved_by, env=env)
+        self._raw_lane = lane
         self.lane = _infer_lane(lane, env=env)
         self.card_id = card_id or (os.environ if env is None else env).get("RUN_CARD_ID") or None
         self.episode_id = episode_id
@@ -601,10 +608,15 @@ class PipeSpendReservation:
         self._closed_state: str | None = None
 
     def reserve(self) -> str | None:
+        eff_env = os.environ if self._env is None else self._env
+        from lib import cawo_policy
+        cawo_policy.check_spend(self._raw_lane, action="reserve pipe spend")
+        cawo_policy.check_spend(self.lane, action="reserve pipe spend")
+        cawo_policy.check_spend(self.reserved_by, action="reserve pipe spend")
+        cawo_policy.check_spend(eff_env.get("CXO_ROLE"), action="reserve pipe spend")
         if self.pool is None or self.amount < 0:
             return None
         policy = load_policy(self._config_path, env=self._env)
-        eff_env = os.environ if self._env is None else self._env
         has_configured_ledger = (
             self._ledger_arg is not None
             or self._db_path is not None

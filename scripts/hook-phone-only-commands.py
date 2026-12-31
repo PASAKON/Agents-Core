@@ -13,7 +13,7 @@ a plain line starting with `! <command>`. When it finds one it prints
 {"decision": "block", "reason": ...} so the model rewrites the reply.
 
 Second check, `question_offenders()` (CEO 2026-10-30): a C-level or Project Head
-(CXO_ROLE cto, cmo, cgo, cfo or project_head) that asks the CEO something in chat,
+(CXO_ROLE cto, cmo, cgo, cfo, cawo or project_head) that asks the CEO something in chat,
 with no question card or blocker letter in the same turn, is blocked and told to
 raise the card. A turn is exempt when it holds an ask_ceo / ask_run tool call, a
 Bash `tools/ask_run.py ask|create` or `relay-request.mjs open`, a SendMessage or
@@ -41,7 +41,7 @@ PLAIN_BANG = re.compile(r"^\s*!\s+[A-Za-z./~$]")
 # lib/roles.py c_level_roles() minus coo (SomPong talks to the CEO on LINE and Telegram
 # through its own tools) plus project_head. Hardcoded so the hook stays stdlib-only;
 # tests/test_hook_phone_only_commands.py compares it with c_level_roles().
-QUESTION_ROLES = frozenset({"cto", "cmo", "cgo", "cfo", "project_head"})
+QUESTION_ROLES = frozenset({"cto", "cmo", "cgo", "cfo", "cawo", "project_head"})
 ASK_TOOLS = frozenset({"mcp__org__ask_ceo", "mcp__org__ask_run", "mcp__sompong__ask_ceo"})
 LETTER_TOOLS = frozenset({"SendMessage", "mcp__org__send_to_cxo"})
 # ask_run.py takes its verb first, so the verb sits right after the script name.

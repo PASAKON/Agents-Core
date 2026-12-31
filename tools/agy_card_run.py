@@ -67,8 +67,8 @@ _UUID_RE = re.compile(
 _BOX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _CARD_ID_RE = re.compile(r"^(?:RUN-[A-Za-z0-9][A-Za-z0-9-]{3,63}|Q(?:G)?-[0-9]{8}-[0-9]{4}-[0-9a-f]{4})$")
 _PROJECT_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
-_LEGACY_CXO_AGY_RE = re.compile(r"^(?:cto|cmo|coo|cfo|cgo)-agy-([A-Za-z0-9._-]+)$", re.IGNORECASE)
-_CXO_LANES = ("cto", "cmo", "coo", "cfo", "cgo")
+_LEGACY_CXO_AGY_RE = re.compile(r"^(?:cto|cmo|coo|cfo|cgo|cawo)-agy-([A-Za-z0-9._-]+)$", re.IGNORECASE)
+_CXO_LANES = ("cto", "cmo", "coo", "cfo", "cgo", "cawo")
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 DEFAULT_MODEL = ph_brain.PRIMARY_MODEL
@@ -200,7 +200,7 @@ def sanitize_project_name(raw: str | None) -> str | None:
 
 
 def normalize_lane(raw: str | None) -> str | None:
-    """Return canonical C-level lane (`cto|cmo|coo|cfo|cgo`) or None."""
+    """Return canonical C-level lane (`cto|cmo|coo|cfo|cgo|cawo`) or None."""
     val = (raw or "").strip().lower()
     return val if val in _CXO_LANES else None
 
@@ -268,7 +268,7 @@ def resolve_identity(
 
     env_sid = (env.get("CXO_SESSION_ID") or env.get("CTO_SESSION_ID") or "").strip()
     if env_sid:
-        for prefix in ("project_head-", "ph-", "cto-", "cmo-", "coo-", "cfo-", "cgo-"):
+        for prefix in ("project_head-", "ph-", "cto-", "cmo-", "coo-", "cfo-", "cgo-", "cawo-"):
             if env_sid.startswith(prefix):
                 env_sid = env_sid[len(prefix) :]
                 break
@@ -1325,7 +1325,7 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--session", "--box", dest="box", help="mailbox name <role>-<id>")
         p.add_argument("--role", help="PH role (default: project_head)")
         p.add_argument("--project", default=None, help="Taken-over or active project name (e.g. CnDrama)")
-        p.add_argument("--lane", default=None, help="C-level lane (cto | cmo | coo | cfo | cgo)")
+        p.add_argument("--lane", default=None, help="C-level lane (cto | cmo | coo | cfo | cgo | cawo)")
         p.add_argument("--conversation", help="AGY conversation UUID (default: auto-detect)")
         p.add_argument("--model", default=None, help=f"preferred AGY model (default: {DEFAULT_MODEL})")
         p.add_argument("--mode", default=None, help=f"AGY mode (default: {DEFAULT_MODE})")

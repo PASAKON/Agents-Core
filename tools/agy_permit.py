@@ -721,6 +721,8 @@ def writable(path: str, cwd: str, role: str = "", *, session_id: str = "", host:
             return
         if role == PM_ROLE:
             raise No("project_manager may only write its own state/handoff/project_manager-*.md note; use tools/pm_pipe.py")
+        if role == CAWO_ROLE:
+            raise No("CAWO may only write its own state/handoff/cawo-*.md note on Windows (Q-20261231-1216-4c21)")
         if not _win_in(norm, _win_writes()) or norm == r_root + "/worktrees":
             raise No(f"{path} is not a folder you write in; use worktrees, docs/plans or state/ph-briefs under {WIN_HQ}")
         if "/.git/" in norm or norm.endswith("/.git"):
@@ -736,6 +738,12 @@ def writable(path: str, cwd: str, role: str = "", *, session_id: str = "", host:
         return
     if role == PM_ROLE:
         raise No("project_manager may only write its own state/handoff/project_manager-*.md note; use tools/pm_pipe.py")
+    if role == CAWO_ROLE:
+        report = (real.parent == Path(os.path.realpath(ROOT / "docs" / "plans"))
+                  and real.name.startswith("cawo-") and real.suffix in (".md", ".json"))
+        if not report and not _in(real, (BRAIN,)):
+            raise No("CAWO writes only docs/plans/cawo-*.md|json and its state/handoff/cawo-*.md note")
+        return
     if role == "coo" and _in(real, (SOMPONG / "docs", SOMPONG / "work")):
         not_family(real, role)
         if _cos_unified_on() and _in(real, (SOMPONG / "work" / "media" / "mail",)):
@@ -845,6 +853,8 @@ def git(words: list[str], cwd: str, role: str = "") -> None:
         return
     if role == PM_ROLE:
         raise No(f"project_manager is read-only and cannot run git {verb}")
+    if role == CAWO_ROLE:
+        raise No(f"CAWO is read-only in git and cannot run git {verb} (can_push=false); send the CTO a report letter")
     if verb == "ls-remote" and re.fullmatch(r"((--heads|--tags|-q) )*origin( [A-Za-z0-9_./*-]+)*", line):
         return
     if verb == "fetch" and re.fullmatch(r"(-q )?origin( main)?( -q)?", line):
@@ -908,6 +918,8 @@ def gh(words: list[str], cwd: str, role: str = "", *, session_id: str = "", host
         return
     if role == PM_ROLE:
         raise No(f"project_manager is read-only and cannot run gh {what}")
+    if role == CAWO_ROLE:
+        raise No(f"CAWO is read-only on GitHub and cannot run gh {what}; send the CTO a report letter")
     if what == "pr merge":
         if not _is_ea_winbox_ph(role, session_id, host):
             raise No("gh reads, opens a PR or files an issue; a merge is your C-level's: write one `report` letter")
@@ -996,17 +1008,17 @@ TOOLS: dict[str, set[str] | None] = {
 }
 PM_ROLE = "project_manager"
 PH_ROLE = "project_head"
-CLEVELS = ("cto", "cmo", "coo", "cfo", "cgo")
-_G2_QUEUE_ROLES = frozenset(CLEVELS)
+CLEVELS = ("cto", "cmo", "coo", "cfo", "cgo", "cawo")
+_G2_QUEUE_ROLES = frozenset(r for r in CLEVELS if r != "cawo")
 _G2_QUEUE_SUBCMDS = frozenset({"add", "status"})
-_LEAD_MAGNET_BIND_ROLES = frozenset(r for r in CLEVELS if r not in ("cgo", "cfo"))
+_LEAD_MAGNET_BIND_ROLES = frozenset(r for r in CLEVELS if r not in ("cgo", "cfo", "cawo"))
 _LEAD_MAGNET_BIND_SUBCMDS = frozenset({"list", "check", "bind"})
-_LINE_GROUP_POST_ROLES = frozenset(r for r in CLEVELS if r not in ("cgo", "cfo"))
+_LINE_GROUP_POST_ROLES = frozenset(r for r in CLEVELS if r not in ("cgo", "cfo", "cawo"))
 _LINE_GROUP_POST_SUBCMDS = frozenset({"preflight", "card", "raise", "card-unsend", "raise-unsend", "posts", "queue"})
 _CGO_PIPE_ROLES = frozenset({"cgo", "cto"})
 _COS_CHECKPOINT_ROLES = frozenset({"coo", "cto"})
 _COS_CHECKPOINT_SUBCMDS = frozenset({"add", "list", "cancel", "update"})
-_ROUTINE_REGISTRY_ROLES = frozenset(CLEVELS)
+_ROUTINE_REGISTRY_ROLES = frozenset(r for r in CLEVELS if r != "cawo")
 _ROUTINE_REGISTRY_SUBCMDS = frozenset({"list", "upsert", "delete"})
 _EA_LINE_PROXY_PH_SESSION = "d2edb2cf"
 _EA_LINE_PROXY_SUBCMDS = frozenset({"status", "bot-info", "validate-flex", "richmenu-tester", "mock-reset", "logs"})
@@ -1024,6 +1036,16 @@ PM_TOOLS: dict[str, set[str] | None] = {
     "host_fill": None,
     "portfolio": {"show", "report", "monitor", "eta-stats"},
     "org_pipes": {"list", "check"},
+}
+CAWO_ROLE = "cawo"
+CAWO_TOOLS: dict[str, set[str] | None] = {
+    "letters": {"list", "read"},
+    "send_to_cxo": None,
+    "host_fill": None,
+    "org_pipes": {"list", "check"},
+    "portfolio": {"show", "report", "monitor", "eta-stats"},
+    "ask_run": {"ask", "wait", "list", "tail", "cancel"},
+    "cgo_experiments": {"list", "due"},
 }
 CLEVEL_TOOLS: dict[str, set[str] | None] = {
     "spawn_ph": None,
@@ -1078,6 +1100,38 @@ def org_python(words: list[str], cwd: str, role: str, *, session_id: str = "", h
             if str(path.parent) == os.path.realpath(ROOT / "tools") and path.suffix == ".py":
                 name = path.stem
     rest = words[1:]
+    if role == CAWO_ROLE:
+        if name not in CAWO_TOOLS:
+            raise No(f"CAWO cannot run org tool {name or 'you named'} (allow-list only, Q-20261231-1216-4c21)")
+        allowed_sub = CAWO_TOOLS[name]
+        if allowed_sub is not None and (not rest or rest[0] not in allowed_sub | {"--help", "-h"}):
+            raise No(f"CAWO cannot run {name} {rest[0] if rest else ''} (allow-list only, Q-20261231-1216-4c21)")
+        if name == "ask_run":
+            from lib import cawo_policy
+            try:
+                cawo_policy.check_ask_run_args(rest)
+            except cawo_policy.CawoLimitRefused as exc:
+                raise No(str(exc)) from exc
+        if name == "send_to_cxo":
+            for k, w in enumerate(rest):
+                flag, eq, value = w.partition("=")
+                if flag.startswith("--sp"):
+                    raise No("CAWO cannot open another C-level's session with --spawn")
+                if flag.startswith("--fr"):
+                    who = value if eq else (rest[k + 1] if k + 1 < len(rest) else "")
+                    if not re.fullmatch(r"cawo(-[A-Za-z0-9]+)?", who):
+                        raise No("CAWO writes letters only as itself (--from cawo)")
+        words_readable(rest, cwd, files_only=True, role=role, session_id=session_id, host=host)
+        for k, w in enumerate(rest):
+            if _looks_like_cli_path(w):
+                readable(w, cwd, role, session_id=session_id, host=host)
+            elif (rhs := _flag_path_value(w)) is not None:
+                readable(rhs, cwd, role, session_id=session_id, host=host)
+            elif w in {"--media", "--image", "--file", "--batch"} and k + 1 < len(rest):
+                target = rest[k + 1]
+                if target and target != "-" and not target.startswith("-"):
+                    readable(target, cwd, role, session_id=session_id, host=host)
+        return
     if name == "spend_ledger":
         if (
             role == "cfo"

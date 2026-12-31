@@ -92,6 +92,7 @@ GUARDED_FILES = (
     "tools/session_name.py",
     "lib/spend_gate.py",
     "lib/spend_ledger.py",
+    "lib/cawo_policy.py",
     "lib/org_flags.py",
     "lib/config.py",
     "lib/decision_ledger.py",

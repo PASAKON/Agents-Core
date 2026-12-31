@@ -50,7 +50,7 @@ for a in "$@"; do
 done
 
 if [ -z "$ROLE" ]; then
-  echo "usage: spawn-cxo.sh --role <cto|cmo|cgo|cfo|cos|coo> [--new|--last|--resume <id>|--with-logs|--id <id>]" >&2
+  echo "usage: spawn-cxo.sh --role <cto|cmo|cgo|cfo|cos|coo|cawo> [--new|--last|--resume <id>|--with-logs|--id <id>]" >&2
   exit 2
 fi
 

@@ -115,6 +115,9 @@ ROLE_SERVERS: dict[str, tuple[str, ...]] = {
     # mooniex-coord stays opt-in as for everyone (CXO_EXTRA_MCP).
     "coo": BASE_SERVERS,
     "cos": BASE_SERVERS,
+    # CAWO (CEO Q-20261231-1216-4c21): read-only telemetry C-level. BASE only --
+    # zero supabase (0-DDL), zero meta-ads-135/meigen (can_spend=false), zero mooniex-coord.
+    "cawo": BASE_SERVERS,
     # Project Head (org restructure P2): BASE only. The org server itself
     # serves a PH only its allowlist (PH_TOOLS in lib/org_tools_registry.py),
     # and the --allowed-tools list below follows it.
@@ -545,14 +548,25 @@ def _names_for(role: str, explicit: str = "") -> list[str]:
     reproducible regardless of what the calling shell exports.
     """
     if explicit:
-        return [n.strip() for n in explicit.split(",") if n.strip()]
-    names = list(ROLE_SERVERS.get(role, BASE_SERVERS))
-    for extra in os.environ.get("CXO_EXTRA_MCP", "").split(","):
-        extra = extra.strip()
-        if extra and extra not in names:
-            names.append(extra)
-    skip = {s.strip() for s in os.environ.get("CXO_SKIP_MCP", "").split(",") if s.strip()}
-    return [n for n in names if n not in skip]
+        names = [n.strip() for n in explicit.split(",") if n.strip()]
+    else:
+        names = list(ROLE_SERVERS.get(role, BASE_SERVERS))
+        for extra in os.environ.get("CXO_EXTRA_MCP", "").split(","):
+            extra = extra.strip()
+            if extra and extra not in names:
+                names.append(extra)
+        skip = {s.strip() for s in os.environ.get("CXO_SKIP_MCP", "").split(",") if s.strip()}
+        names = [n for n in names if n not in skip]
+    _check_cawo_mcp(role, names)
+    return names
+
+
+def _check_cawo_mcp(role: str, servers: list[str]) -> None:
+    repo_root = str(Path(__file__).resolve().parents[2])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from lib import cawo_policy
+    cawo_policy.check_mcp_servers(role, servers)
 
 
 def _allowed_for(servers: list[str], root: str, builtins: bool = True,

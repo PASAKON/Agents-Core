@@ -126,6 +126,29 @@ roles:
     can_delete_branch: true
     skills_profile: all
 
+  # Created 2026-12-31 (CEO Q-20261231-1216-4c21 option 1, 5/5): Chief AI Workforce Officer.
+  # ONE named exception to the opus[1m]/medium C-level standard: pinned to agy-claude
+  # inside AGY so it never consumes $20 Claude Code Pro or $20 Codex quota.
+  # Five hard limits enforced in lib/cawo_policy.py (tests/test_cawo_limits.py).
+  cawo:
+    display: CAWO
+    persona: CAWO
+    level: c
+    type: executive
+    runner: "agy"
+    bucket: "agy-claude"
+    model: "agy:claude-sonnet-5-5-high"
+    effort: "medium"
+    can_write_wiki: false
+    can_create_task: false
+    can_merge: false
+    can_push: false
+    can_delete_branch: false
+    can_spend: false
+    can_run_ddl: false
+    can_write_ledger: false
+    skills_profile: worker-baseline
+
   # Project Head (org restructure P2, plan §3.2; SomPong report
   # org-restructure-ph-envelope-2026-10-13). Not a C-level and not a worker:
   # a session that owns ONE project for its lane's C-level, works on it itself,
@@ -431,4 +454,4 @@ roles:
     workspace_only: true
     skills_profile: worker-baseline
 
-c_level: [ceo, cto, cmo, cgo, cfo, coo]
+c_level: [ceo, cto, cmo, cgo, cfo, coo, cawo]

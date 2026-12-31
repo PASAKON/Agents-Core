@@ -424,19 +424,19 @@ def format_handoff_markdown(info: dict[str, Any]) -> str:
 
 
 def infer_takeover_lane(info: dict[str, Any]) -> str:
-    """Infer C-level lane (`cto|cmo|coo|cfo|cgo`) for a taken-over session."""
+    """Infer C-level lane (`cto|cmo|coo|cfo|cgo|cawo`) for a taken-over session."""
     owner = str(info.get("owner") or "").strip().lower()
     owner_prefix = owner.split("-", 1)[0]
-    if owner_prefix in ("cto", "cmo", "coo", "cfo", "cgo"):
+    if owner_prefix in ("cto", "cmo", "coo", "cfo", "cgo", "cawo"):
         return owner_prefix
     role_label = str(info.get("role_label") or "").lower()
     proj = str(info.get("project") or "").lower()
-    for lane in ("cmo", "cfo", "coo", "cgo", "cto"):
+    for lane in ("cmo", "cfo", "coo", "cgo", "cawo", "cto"):
         if lane in role_label or proj.startswith(lane):
             return lane
     for sk in info.get("skills") or []:
         sk_up = str(sk).upper()
-        for lane in ("CMO", "CFO", "COO", "CGO", "CTO"):
+        for lane in ("CMO", "CFO", "COO", "CGO", "CAWO", "CTO"):
             if sk_up.startswith(lane + "_"):
                 return lane.lower()
     return "cto"

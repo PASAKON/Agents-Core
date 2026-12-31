@@ -271,10 +271,17 @@ def test_role_gate_fails_closed_without_a_readable_list(tmp_path, monkeypatch, c
     assert ask_run.main(_create("--dry-run")) == 0  # a script ask never needs the list
 
 
-@pytest.mark.parametrize("role", POLICY_C_LEVEL)
+@pytest.mark.parametrize("role", [r for r in POLICY_C_LEVEL if r != "cawo"])
 def test_command_allowed_for_c_level(role, capsys):
     assert ask_run.main(["create", "--dry-run", "--host", "contabo", "--command", "uptime",
                          "--why", "load", "--session", f"{role}-x", "--role", role]) == 0
+
+
+def test_command_refused_for_cawo(capsys):
+    rc = ask_run.main(["create", "--dry-run", "--host", "contabo", "--command", "uptime",
+                       "--why", "load", "--session", "cawo-x", "--role", "cawo"])
+    assert rc == 2
+    assert "question cards only" in capsys.readouterr().err
 
 
 def test_a_project_head_raises_command_cards(capsys):

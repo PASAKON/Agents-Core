@@ -39,7 +39,7 @@ Usage:
     python -m tools.send_to_cxo --from cgo cfo "ROAS hit 4.2 — request +$1k uplift"
     python -m tools.send_to_cxo --spawn cfo "budget review needed"
 
-`<role>` = target C-level (cto|cmo|cgo|cfo|coo -- the `c_level` roster in
+`<role>` = target C-level (cto|cmo|cgo|cfo|coo|cawo -- the `c_level` roster in
 policies/agents.yaml, via lib/roles.py).
 Sender role auto-detected from $CXO_ROLE env when invoked from within a
 C-level chat tab. A process with no identity is refused (exit 4); "CEO" only

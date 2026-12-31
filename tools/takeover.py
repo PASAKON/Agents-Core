@@ -1785,12 +1785,12 @@ def infer_takeover_lane(info: dict[str, Any]) -> str:
     ]).lower()
     if "sompong" in hay or "สมพงษ์" in hay:
         return "coo"
-    for lane in ("cmo", "cfo", "coo", "cgo", "cto"):
+    for lane in ("cmo", "cfo", "coo", "cgo", "cawo", "cto"):
         if re.search(rf"\b{lane}\b", hay) or hay.startswith(lane):
             return lane
     for sk in info.get("skills") or []:
         sk_up = str(sk).upper()
-        for lane in ("CMO", "CFO", "COO", "CGO", "CTO"):
+        for lane in ("CMO", "CFO", "COO", "CGO", "CAWO", "CTO"):
             if sk_up.startswith(lane + "_"):
                 return lane.lower()
     return "cto"
