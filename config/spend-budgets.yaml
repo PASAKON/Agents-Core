@@ -20,8 +20,8 @@ pools:
     month_cap: 40000.0
     note: "ElevenLabs Starter monthly character quota."
   colab_cu:
-    month_cap: 30.0  # 30 CU in TOTAL to 2027-01-31: clip breakdown + one render test, T4 only, 1 CU per job. CEO Q-20261227-2334-efaf; on 2027-01-01 lower it by the CU used in December; 0.0 on 2027-02-01
-    note: "0 unless an approved project card opens a Colab CU budget."
+    month_cap: 1000.0  # 1,000 CU per calendar month, cloned-voice work and the team's batch jobs. CEO Q-20261231-1920-ed91 (1 Jan 2027). Replaces the 30 CU total of Q-20261227-2334-efaf.
+    note: "Prepaid Colab units already owned (2,477.68 CU on 1 Jan 2027); no top-up without a new CEO card."
   intel_scraper_usd:
     month_cap: 10.0
     big_job_cap: 0.50
