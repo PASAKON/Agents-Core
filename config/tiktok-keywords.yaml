@@ -59,6 +59,110 @@ unique_clip_keywords:
     lead_magnet_keyword: "ชีททอง1"
     ebook_confirmed: true
     enabled: true
+  # Tonight 31 Dec 21:30 TH (PM-20261231-009, origin: ceo).
+  - channel: black_liquidity
+    clip_id: K-20261231-003
+    video_id: null
+    arm: K-20261231-003
+    keyword: "รีเบต31"
+    intent: rebate
+    fuzzy_aliases: []
+    route: rebate
+    enabled: true
+  # #180 @black_liquidity 5 clips (K-20261231-001, starting Sat 2 Jan 19:30 TH).
+  - channel: black_liquidity
+    clip_id: K-20261231-001-C1
+    video_id: null
+    arm: K-20261231-001
+    keyword: "สเปรด01"
+    intent: rebate
+    fuzzy_aliases: []
+    route: rebate
+    enabled: true
+  - channel: black_liquidity
+    clip_id: K-20261231-001-C2
+    video_id: null
+    arm: K-20261231-001
+    keyword: "เช็กโบรก02"
+    intent: rebate
+    fuzzy_aliases: []
+    route: rebate
+    enabled: true
+  - channel: black_liquidity
+    clip_id: K-20261231-001-C3
+    video_id: null
+    arm: K-20261231-001
+    keyword: "รีเบต03"
+    intent: rebate
+    fuzzy_aliases: []
+    route: rebate
+    enabled: true
+  - channel: black_liquidity
+    clip_id: K-20261231-001-C4
+    video_id: null
+    arm: K-20261231-001
+    keyword: "คืนสเปรด04"
+    intent: rebate
+    fuzzy_aliases: []
+    route: rebate
+    enabled: true
+  - channel: black_liquidity
+    clip_id: K-20261231-001-C5
+    video_id: null
+    arm: K-20261231-001
+    keyword: "เช็กถอน05"
+    intent: rebate
+    fuzzy_aliases: []
+    route: rebate
+    enabled: true
+  # #180 @mypasakon 5 clips (K-20261231-002, starting Sat 2 Jan 17:30 TH).
+  - channel: mypasakon
+    clip_id: K-20261231-002-C1
+    video_id: null
+    arm: K-20261231-002
+    keyword: "อินดี้01"
+    intent: value_magnet
+    fuzzy_aliases: []
+    route: mpk_wave1_stack
+    enabled: true
+  - channel: mypasakon
+    clip_id: K-20261231-002-C2
+    video_id: null
+    arm: K-20261231-002
+    keyword: "เสี่ยง02"
+    intent: value_magnet
+    fuzzy_aliases: []
+    route: mpk_wave1_stack
+    enabled: true
+  - channel: mypasakon
+    clip_id: K-20261231-002-C3
+    video_id: null
+    arm: K-20261231-002
+    keyword: "กราฟทอง03"
+    intent: value_magnet
+    fuzzy_aliases: []
+    route: sheet_gold_1
+    lead_magnet_keyword: "ชีททอง1"
+    ebook_confirmed: true
+    enabled: true
+  - channel: mypasakon
+    clip_id: K-20261231-002-C4
+    video_id: null
+    arm: K-20261231-002
+    keyword: "ข่าวทอง04"
+    intent: value_magnet
+    fuzzy_aliases: []
+    route: mpk_wave1_stack
+    enabled: true
+  - channel: mypasakon
+    clip_id: K-20261231-002-C5
+    video_id: null
+    arm: K-20261231-002
+    keyword: "แผนทอง05"
+    intent: value_magnet
+    fuzzy_aliases: []
+    route: mpk_wave1_stack
+    enabled: true
 
 # Generic overlapping keywords mapped to clip_id "unattributed_generic".
 generic_intent_keywords:

@@ -38,11 +38,28 @@ def _write_mpk_yaml(tmp_path: Path, *, ebook_confirmed: bool) -> Path:
 def test_seeded_yaml_and_fail_safe_loader(tmp_path: Path) -> None:
     bl = clip_keywords.load_unique_clip_keywords(channel="black_liquidity")
     mpk = clip_keywords.load_unique_clip_keywords(channel="mypasakon")
-    assert [e["keyword"] for e in bl] == ["ตรุษจีน88"]
+    assert [e["keyword"] for e in bl] == [
+        "ตรุษจีน88",
+        "รีเบต31",
+        "สเปรด01",
+        "เช็กโบรก02",
+        "รีเบต03",
+        "คืนสเปรด04",
+        "เช็กถอน05",
+    ]
     assert bl[0]["clip_id"] == "K-20261230-005"
     assert bl[0]["intent"] == "rebate"
+    assert bl[1]["clip_id"] == "K-20261231-003"
+    assert bl[1]["intent"] == "rebate"
 
-    assert [e["keyword"] for e in mpk] == ["ทองตรุษจีน"]
+    assert [e["keyword"] for e in mpk] == [
+        "ทองตรุษจีน",
+        "อินดี้01",
+        "เสี่ยง02",
+        "กราฟทอง03",
+        "ข่าวทอง04",
+        "แผนทอง05",
+    ]
     assert mpk[0]["clip_id"] == "K-20261230-008"
     assert mpk[0]["intent"] == "value_magnet"
     assert mpk[0]["ebook_confirmed"] is True
