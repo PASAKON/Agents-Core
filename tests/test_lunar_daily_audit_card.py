@@ -586,3 +586,194 @@ def test_style_a_payload_across_dm_uncertain_comment_and_prepare_group(tmp_path:
     for q in payload["questions"]:
         raw_bytes = len(json.dumps(q["fields"]["lunar_audit"], ensure_ascii=False).encode("utf-8"))
         assert raw_bytes <= 12288
+
+
+def test_raise_passes_coo_identity_loud_fails_and_preserves_sampled_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    now = datetime(2026, 12, 31, 1, 35, tzinfo=timezone.utc)
+    db = _make_bl_dm_db(tmp_path / "bl_dm.sqlite3", now)
+    sampled_path = tmp_path / "sampled.json"
+    out_dir = tmp_path / "pngs"
+    cards_dir = tmp_path / "cards"
+
+    monkeypatch.setattr("lib.roles.current_lane_clevel", lambda lane: "4da7cfa6" if lane == "coo" else None)
+
+    seen_cmds: list[list[str]] = []
+
+    def failing_runner(cmd, **kwargs):
+        seen_cmds.append(list(cmd))
+        return types.SimpleNamespace(returncode=2, stdout="", stderr="question_needs_c_level")
+
+    # 1. raise_audit_group_card passes --role coo --lane coo --session coo-4da7cfa6
+    png = tmp_path / "p.png"
+    png.write_bytes(b"PNG")
+    res_g = audit.raise_audit_group_card(
+        [{"channel": "@mooniex", "item_kind": "message", "messages": [{"role": "lunar", "text": "ok"}]}],
+        [png],
+        date_str="2026-12-31",
+        runner=failing_runner,
+    )
+    assert res_g["ok"] is False
+    cmd_g = seen_cmds[-1]
+    assert cmd_g[cmd_g.index("--role") + 1] == "coo"
+    assert cmd_g[cmd_g.index("--lane") + 1] == "coo"
+    assert cmd_g[cmd_g.index("--session") + 1] == "coo-4da7cfa6"
+
+    # 2. raise_audit_card also passes --role coo --lane coo --session coo-4da7cfa6
+    res_s = audit.raise_audit_card(
+        [{"channel": "@mooniex", "slot": "slot1_turn1"}],
+        [png],
+        date_str="2026-12-31",
+        runner=failing_runner,
+    )
+    assert res_s["ok"] is False
+    cmd_s = seen_cmds[-1]
+    assert cmd_s[cmd_s.index("--role") + 1] == "coo"
+    assert cmd_s[cmd_s.index("--lane") + 1] == "coo"
+    assert cmd_s[cmd_s.index("--session") + 1] == "coo-4da7cfa6"
+
+    # 3. run_daily preserves sampled_ids.json when raise fails and main() returns 1
+    def fake_fail_run(**kwargs):
+        return {
+            "status": "raise_failed",
+            "ok": False,
+            "date": "2026-12-31",
+            "count": 1,
+            "card": {"ok": False, "error": "boom"},
+        }
+
+    run_res = audit.run_daily(
+        date_str="2026-12-31",
+        sources=[{"channel": "@black_liquidity", "kind": "bl_dm", "db": db}],
+        out_dir=out_dir,
+        sampled_path=sampled_path,
+        weights_path=tmp_path / "weights.json",
+        cards_dir=cards_dir,
+        max_cases=2,
+        now=now,
+        card_raiser=lambda *a, **k: {"ok": False, "group_id": None, "card_id": None, "error": "exit 2"},
+    )
+    assert run_res["status"] == "raise_failed"
+    assert run_res["ok"] is False
+    assert not sampled_path.exists()
+
+    monkeypatch.setattr(audit, "run_daily", fake_fail_run)
+    assert audit.main(["run", "--json"]) == 1
+
+    # 4. Systemd unit copies stay identical with Group=sompong and Environment=CXO_ROLE=coo.
+    svc_scripts = (ROOT / "scripts" / "systemd" / "org-lunar-daily-audit-card.service").read_text(encoding="utf-8")
+    svc_deploy = (ROOT / "deploy" / "systemd" / "org-lunar-daily-audit-card.service").read_text(encoding="utf-8")
+    tmr_scripts = (ROOT / "scripts" / "systemd" / "org-lunar-daily-audit-card.timer").read_text(encoding="utf-8")
+    tmr_deploy = (ROOT / "deploy" / "systemd" / "org-lunar-daily-audit-card.timer").read_text(encoding="utf-8")
+    assert svc_scripts == svc_deploy
+    assert tmr_scripts == tmr_deploy
+    assert "Group=sompong" in svc_scripts
+    assert "Environment=CXO_ROLE=coo" in svc_scripts
+
+
+def test_thai_font_guard_bkk_timestamp_and_header_clipping(tmp_path: Path) -> None:
+    from PIL import Image
+
+    # 1. Bundled IBM Plex Sans Thai loads and passes Thai glyph guard.
+    reg = audit._load_font(32)
+    bold = audit._load_font(36, bold=True)
+    assert "IBMPlexSansThai" in str(getattr(reg, "path", ""))
+    assert "IBMPlexSansThai" in str(getattr(bold, "path", ""))
+    audit._assert_font_has_thai(reg)
+
+    # 2. Latin-only font or missing .notdef glyph fails closed with RuntimeError.
+    class _FakeMask:
+        def __init__(self, data: bytes, w: int = 8) -> None:
+            self._data = data
+            self.size = (w, 12)
+
+        def __bytes__(self) -> bytes:
+            return self._data
+
+    class _FakeNotdefFont:
+        def getmask(self, _ch: str):
+            return _FakeMask(b"\x01\x02\x03")
+
+    with pytest.raises(RuntimeError, match="No Thai-capable font"):
+        audit._assert_font_has_thai(_FakeNotdefFont())
+    dejavu = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+    if Path(dejavu).is_file():
+        with pytest.raises(RuntimeError, match="No Thai-capable font"):
+            audit._load_font(28, candidates=[dejavu])
+
+    # 3. Asia/Bangkok timestamp formatting.
+    assert audit._format_ts_th("2026-12-31T01:15:00Z") == "2026-12-31 08:15 TH"
+    assert audit._format_ts_th(None) == "unknown TH"
+
+    # 4. Very long Thai DM & Public Comment cards never clip past CARD_WIDTH - 44 in header band.
+    long_txt = "ทดสอบข้อความหัวเรื่องภาษาไทยยาวมากๆเพื่อป้องกันข้อความล้นขอบขวาของรูปภาพ " * 4
+    dm_png = tmp_path / "dm_long.png"
+    audit.render_chat_card_png(
+        {
+            "item_kind": "message",
+            "channel": "@black_liquidity",
+            "slot": "slot2_mid_very_long_slot_name_check",
+            "confidence_score": 88,
+            "confidence_tier": "high",
+            "updated_at": "2026-12-31T01:15:00Z",
+            "context_summary": long_txt,
+            "messages": [
+                {"role": "customer", "text": "สวัสดีครับ ขอสอบถามวิธีตั้งค่าหน่อยครับ"},
+                {"role": "lunar", "text": "ยินดีดูแลครับ ทักขั้นตอนได้เลย"},
+            ],
+        },
+        dm_png,
+    )
+    cmt_png = tmp_path / "cmt_long.png"
+    audit.render_comment_card_png(
+        {
+            "item_kind": "comment",
+            "channel": "@mypasakon_super_long_handle",
+            "confidence_score": 42,
+            "confidence_tier": "low",
+            "updated_at": "2026-12-31T01:15:00Z",
+            "post_title": long_txt,
+            "author": "@viewer01",
+            "comment_text": "ขอรายละเอียดเพิ่มเติมครับ",
+            "reply_text": "ส่งข้อมูลให้ทางแชทเรียบร้อยแล้วครับ",
+        },
+        cmt_png,
+    )
+
+    header_bg = (23, 28, 36)
+    for png_path, y_end in ((dm_png, 151), (cmt_png, 167)):
+        with Image.open(png_path) as im:
+            px = im.load()
+            for y in range(60, y_end):
+                for x in range(audit.CARD_WIDTH - 44, audit.CARD_WIDTH):
+                    assert px[x, y] == header_bg, f"clipped header pixel in {png_path.name} at ({x},{y})={px[x, y]}"
+            # Confirm non-background glyph pixels rendered inside the chat/comment bubble area.
+            found_ink = False
+            for y in range(250, 520, 4):
+                for x in range(80, 420, 4):
+                    r, g, b = px[x, y]
+                    if r > 180 and g > 180 and b > 180:
+                        found_ink = True
+                        break
+                if found_ink:
+                    break
+            assert found_ink, f"expected bright Thai glyph pixels in {png_path.name}"
+
+    # 5. Customer emojis (.notdef in IBM Plex Sans Thai) are stripped cleanly without tofu boxes,
+    #    and Thai leading vowels (เ แ โ ไ ใ) never wrap orphaned at line end.
+    from PIL import ImageDraw
+
+    emoji_txt = "ได้ครับผม" + chr(0x1F64F) * 3 + chr(0xFE0F)
+    assert audit._sanitize_render_text(emoji_txt, reg) == "ได้ครับผม"
+    probe_im = Image.new("RGB", (audit.CARD_WIDTH, 200), (14, 17, 22))
+    probe_draw = ImageDraw.Draw(probe_im)
+    wrapped = audit._wrap_lines(
+        probe_draw,
+        "เข้า ประวัติธุรกรรม ดูรายการเงินเข้าพอร์ต 452097599 ได้เลยครับ",
+        reg,
+        708,
+    )
+    assert all(not (ln and 0x0E40 <= ord(ln[-1]) <= 0x0E44) for ln in wrapped), f"orphaned leading vowel: {wrapped}"

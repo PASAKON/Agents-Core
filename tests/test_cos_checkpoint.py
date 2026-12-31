@@ -281,6 +281,18 @@ def test_systemd_units_and_agy_permit() -> None:
         ) is None
         assert agy_permit.refusal(
             "run_command",
+            {"CommandLine": "bash scripts/hub/org-python.sh -m tools.cos_checkpoint update CP-20261231-0847-abcd --at 09:00-TH"},
+            live_root,
+            role,
+        ) is None
+        assert agy_permit.refusal(
+            "run_command",
+            {"CommandLine": "bash scripts/hub/org-python.sh -m tools.cos_checkpoint cancel CP-20261231-0847-abcd --approved-card RUN-20261231-1131-a1b2"},
+            live_root,
+            role,
+        ) is not None
+        assert agy_permit.refusal(
+            "run_command",
             {"CommandLine": "bash scripts/hub/org-python.sh -m tools.cos_checkpoint tick"},
             live_root,
             role,

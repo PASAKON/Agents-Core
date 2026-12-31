@@ -36,6 +36,11 @@ import sys
 from typing import Any, Callable, Iterable, Mapping, Sequence
 from urllib.parse import quote
 
+try:
+    import grp
+except ImportError:  # pragma: no cover - Windows
+    grp = None  # type: ignore[assignment]
+
 ROOT = Path(__file__).resolve().parent.parent
 HQ = Path(str(ROOT).replace("\\", "/").split("/worktrees/")[0]).parents[1]
 if str(ROOT) not in sys.path:
@@ -103,11 +108,20 @@ _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _PHONE_RE = re.compile(r"(?<!\d)(?:\+66[\s-]?|0)[689]\d[\s-]?\d{3}[\s-]?\d{4}(?!\d)|(?<!\d)0\d{1,2}-\d{3}-\d{4}(?!\d)")
 _MT_CLOSING_RE = re.compile(r"\b(?:mt4|mt5|mnvip\d*|qphq\d*|mnfunds|898dy)\b|พอร์ต|เลขบัญชี|รีเบต|โค้ด", re.IGNORECASE)
 _CLOSING_STAGES = frozenset({"closing", "closed", "verified", "code_sent", "completed"})
-_FONT_CANDIDATES = (
+_FONT_REGULAR_CANDIDATES = (
+    str(ROOT / "assets" / "fonts" / "IBMPlexSansThai-Regular.ttf"),
     "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf",
     "/usr/share/fonts/truetype/tlwg/Garuda.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
 )
+_FONT_BOLD_CANDIDATES = (
+    str(ROOT / "assets" / "fonts" / "IBMPlexSansThai-SemiBold.ttf"),
+    str(ROOT / "assets" / "fonts" / "IBMPlexSansThai-Regular.ttf"),
+    "/usr/share/fonts/truetype/noto/NotoSansThai-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf",
+    "/usr/share/fonts/truetype/tlwg/Garuda-Bold.ttf",
+    "/usr/share/fonts/truetype/tlwg/Garuda.ttf",
+)
+_FONT_CANDIDATES = _FONT_REGULAR_CANDIDATES
 
 
 def redact_pii(text: Any) -> str:
@@ -154,10 +168,52 @@ def _write_json_atomic(path: Path, data: Any) -> None:
     os.replace(tmp, path)
 
 
+def _sompong_gid() -> int | None:
+    if grp is None or not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return None
+    try:
+        return grp.getgrnam("sompong").gr_gid
+    except (KeyError, OSError):
+        return None
+
+
+def _ensure_audit_group_perms(path: Path, *, is_dir: bool) -> None:
+    """Best-effort root:sompong 0750/0640 permissions so COS can read audit outputs."""
+    gid = _sompong_gid()
+    try:
+        if gid is not None and hasattr(os, "chown"):
+            os.chown(path, -1, gid)
+    except OSError:
+        pass
+    try:
+        os.chmod(path, 0o750 if is_dir else 0o640)
+    except OSError:
+        pass
+
+
+def _is_under_audit_dir(path: Path) -> bool:
+    try:
+        return path.resolve().is_relative_to(WORK_AUDIT_DIR.resolve())
+    except OSError:
+        return False
+
+
+def _resolve_coo_session_args() -> list[str]:
+    from lib import roles
+
+    coo_sid = str(roles.current_lane_clevel("coo") or "lunar-audit").strip()
+    sess = coo_sid if coo_sid.startswith("coo-") else f"coo-{coo_sid}"
+    return ["--role", "coo", "--lane", "coo", "--session", sess]
+
+
 def _append_jsonl(path: Path, row: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    if _is_under_audit_dir(path):
+        _ensure_audit_group_perms(path.parent, is_dir=True)
     with path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(dict(row), ensure_ascii=False) + "\n")
+    if _is_under_audit_dir(path):
+        _ensure_audit_group_perms(path, is_dir=False)
 
 
 def _open_ro(db_path: Path) -> sqlite3.Connection:
@@ -921,21 +977,102 @@ def _ts_sort_key(raw: Any) -> float:
     return dt.timestamp() if dt is not None else 0.0
 
 
-def _load_font(size: int):
+def _assert_font_has_thai(font) -> None:
+    """Fail closed if a font lacks Thai glyph U+0E01 ('ก') instead of drawing tofu boxes."""
+    ko_mask = font.getmask("ก")
+    notdef_mask = font.getmask("\uffff")
+    if ko_mask.size[0] <= 0 or bytes(ko_mask) == bytes(notdef_mask):
+        raise RuntimeError("No Thai-capable font found (missing U+0E01 glyph 'ก')")
+
+
+def _load_font(size: int, *, bold: bool = False, candidates: Sequence[str | Path] | None = None):
     from PIL import ImageFont
 
-    for cand in _FONT_CANDIDATES:
-        if os.path.isfile(cand):
+    pool = candidates if candidates is not None else (_FONT_BOLD_CANDIDATES if bold else _FONT_REGULAR_CANDIDATES)
+    for cand in pool:
+        cand_s = str(cand)
+        if not os.path.isfile(cand_s):
+            continue
+        try:
+            font = ImageFont.truetype(cand_s, size=size)
+            _assert_font_has_thai(font)
+            return font
+        except (OSError, RuntimeError):
+            continue
+    raise RuntimeError("No Thai-capable font found (missing U+0E01 glyph 'ก')")
+
+
+def _format_ts_th(raw: Any) -> str:
+    dt = _parse_ts(raw)
+    if dt is None:
+        return "unknown TH"
+    return f"{dt.astimezone(BKK):%Y-%m-%d %H:%M} TH"
+
+
+def _is_thai_leading_vowel(ch: str) -> bool:
+    return bool(ch) and (0x0E40 <= ord(ch) <= 0x0E44)
+
+
+def _is_thai_combining_or_dependent(ch: str) -> bool:
+    if not ch:
+        return False
+    cp = ord(ch)
+    return cp == 0x0E31 or (0x0E33 <= cp <= 0x0E3A) or (0x0E47 <= cp <= 0x0E4E)
+
+
+def _sanitize_render_text(text: str, font) -> str:
+    """Strip emojis and unrenderable .notdef glyphs so Pillow never draws tofu boxes."""
+    s = str(text or "")
+    if not s:
+        return ""
+    getmask = getattr(font, "getmask", None)
+    notdef_bytes = bytes(getmask(chr(0xFFFF))) if callable(getmask) else b""
+    out: list[str] = []
+    for ch in s:
+        if ch in ("\n", "\r", "\t", " "):
+            out.append(" " if ch == "\t" else ch)
+            continue
+        cp = ord(ch)
+        # Drop zero-width joiners, variation selectors, and BOM/format controls.
+        if (0x200B <= cp <= 0x200F) or cp in (0x2060, 0x20E3, 0xFE0E, 0xFE0F, 0xFEFF):
+            continue
+        if callable(getmask) and cp > 0x7E:
             try:
-                return ImageFont.truetype(cand, size=size)
-            except OSError:
+                mask = getmask(ch)
+                if notdef_bytes and bytes(mask) == notdef_bytes:
+                    continue
+            except Exception:
                 continue
-    return ImageFont.load_default()
+        out.append(ch)
+    return "".join(out)
+
+
+def _truncate_pixel_width(draw, text: str, font, max_w: int) -> str:
+    s = _sanitize_render_text(str(text or ""), font)
+    if max_w <= 0:
+        return ""
+    bbox = draw.textbbox((0, 0), s, font=font)
+    if (bbox[2] - bbox[0]) <= max_w and bbox[2] <= max_w:
+        return s
+    ell = "..."
+    lo, hi = 0, len(s)
+    best = ell
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = s[:mid].rstrip() + ell
+        bb = draw.textbbox((0, 0), cand, font=font)
+        if (bb[2] - bb[0]) <= max_w and bb[2] <= max_w:
+            best = cand
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
 
 
 def _wrap_lines(draw, text: str, font, max_w: int) -> list[str]:
+    clean = _sanitize_render_text(text or "", font)
     lines: list[str] = []
-    for para in (text or "").splitlines() or [""]:
+    for para in clean.splitlines() or [""]:
         if not para:
             lines.append("")
             continue
@@ -945,9 +1082,23 @@ def _wrap_lines(draw, text: str, font, max_w: int) -> list[str]:
             bbox = draw.textbbox((0, 0), cand, font=font)
             if (bbox[2] - bbox[0]) <= max_w or not cur:
                 cur = cand
-            else:
-                lines.append(cur)
-                cur = ch
+                continue
+            # Prefer breaking on a recent space; otherwise avoid stranding Thai leading vowels
+            # (เ แ โ ไ ใ) at the end of `cur` or splitting combining marks onto the next line.
+            sp = cur.rfind(" ")
+            if sp >= max(1, int(len(cur) * 0.45)):
+                lines.append(cur[:sp].rstrip())
+                cur = (cur[sp + 1 :] + ch).lstrip()
+                continue
+            carry = ch
+            while len(cur) > 1 and _is_thai_combining_or_dependent(carry[0]):
+                carry = cur[-1] + carry
+                cur = cur[:-1]
+            while len(cur) > 1 and _is_thai_leading_vowel(cur[-1]):
+                carry = cur[-1] + carry
+                cur = cur[:-1]
+            lines.append(cur)
+            cur = carry
         if cur:
             lines.append(cur)
     return lines[:8]
@@ -1080,8 +1231,8 @@ def render_chat_card_png(case: Mapping[str, Any], out_path: Path) -> Path:
 
     # Header bar (clean pluggable layout; final visual theme awaits CMO mockup choice).
     draw.rectangle([0, 0, CARD_WIDTH, 152], fill=(23, 28, 36))
-    font_badge = _load_font(22)
-    font_title = _load_font(36)
+    font_badge = _load_font(22, bold=True)
+    font_title = _load_font(36, bold=True)
     font_sub = _load_font(23)
     font_msg = _load_font(30)
 
@@ -1100,11 +1251,14 @@ def render_chat_card_png(case: Mapping[str, Any], out_path: Path) -> Path:
 
     channel = str(case.get("channel") or "unknown")
     slot = str(case.get("slot") or "")
-    ts_label = str(case.get("updated_at") or "")[:16].replace("T", " ")
-    draw.text((48, 68), f"{channel}  ·  {slot}", fill=(240, 244, 248), font=font_title)
-    sub_line = f"LuNar Daily Audit  ·  {ts_label} UTC"
+    ts_label = _format_ts_th(case.get("updated_at"))
+    title_max_w = (CARD_WIDTH - 310) if c_score is not None else (CARD_WIDTH - 96)
+    title_line = _truncate_pixel_width(draw, f"{channel}  ·  {slot}", font_title, title_max_w)
+    draw.text((48, 68), title_line, fill=(240, 244, 248), font=font_title)
+    sub_line = f"LuNar Daily Audit  ·  {ts_label}"
     if case.get("context_summary"):
-        sub_line += f"  ·  {str(case['context_summary'])[:42]}"
+        sub_line += f"  ·  {str(case['context_summary'])}"
+    sub_line = _truncate_pixel_width(draw, sub_line, font_sub, CARD_WIDTH - 96)
     draw.text((48, 114), sub_line, fill=(154, 167, 184), font=font_sub)
 
     y = 180
@@ -1143,6 +1297,9 @@ def render_chat_card_png(case: Mapping[str, Any], out_path: Path) -> Path:
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     img.save(out_path, format="PNG")
+    if _is_under_audit_dir(out_path):
+        _ensure_audit_group_perms(out_path.parent, is_dir=True)
+        _ensure_audit_group_perms(out_path, is_dir=False)
     return out_path
 
 
@@ -1154,8 +1311,8 @@ def render_comment_card_png(case: Mapping[str, Any], out_path: Path) -> Path:
     draw = ImageDraw.Draw(img)
 
     draw.rectangle([0, 0, CARD_WIDTH, 168], fill=(23, 28, 36))
-    font_badge = _load_font(22)
-    font_title = _load_font(36)
+    font_badge = _load_font(22, bold=True)
+    font_title = _load_font(36, bold=True)
     font_sub = _load_font(23)
     font_msg = _load_font(32)
 
@@ -1170,11 +1327,14 @@ def render_comment_card_png(case: Mapping[str, Any], out_path: Path) -> Path:
         draw.text((CARD_WIDTH - 230, 27), f"{c_tier} {int(c_score)}%", fill=(248, 250, 252), font=font_badge)
 
     channel = str(case.get("channel") or "unknown")
-    ts_label = str(case.get("updated_at") or "")[:16].replace("T", " ")
-    post_ctx = redact_pii(case.get("post_title") or case.get("context_summary") or "")[:72]
-    draw.text((48, 68), f"{channel}  ·  {ts_label} UTC", fill=(240, 244, 248), font=font_title)
+    ts_label = _format_ts_th(case.get("updated_at"))
+    title_max_w = (CARD_WIDTH - 310) if c_score is not None else (CARD_WIDTH - 96)
+    title_line = _truncate_pixel_width(draw, f"{channel}  ·  {ts_label}", font_title, title_max_w)
+    draw.text((48, 68), title_line, fill=(240, 244, 248), font=font_title)
+    post_ctx = redact_pii(case.get("post_title") or case.get("context_summary") or "")
     if post_ctx:
-        draw.text((48, 118), f"Post: {post_ctx}", fill=(162, 178, 198), font=font_sub)
+        post_line = _truncate_pixel_width(draw, f"Post: {post_ctx}", font_sub, CARD_WIDTH - 96)
+        draw.text((48, 118), post_line, fill=(162, 178, 198), font=font_sub)
 
     y = 220
     max_bubble_w = 820
@@ -1205,6 +1365,9 @@ def render_comment_card_png(case: Mapping[str, Any], out_path: Path) -> Path:
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     img.save(out_path, format="PNG")
+    if _is_under_audit_dir(out_path):
+        _ensure_audit_group_perms(out_path.parent, is_dir=True)
+        _ensure_audit_group_perms(out_path, is_dir=False)
     return out_path
 
 
@@ -1251,6 +1414,7 @@ def raise_audit_card(
         sys.executable,
         str(ROOT / "tools" / "ask_run.py"),
         "ask",
+        *_resolve_coo_session_args(),
         "--template", "review",
         "--fields", json.dumps(fields, ensure_ascii=False),
         "--quiet",
@@ -1546,13 +1710,14 @@ def raise_audit_group_card(
     import tempfile
 
     batch_items = build_audit_group_items(cases, png_paths, date_str=date_str)
+    coo_args = _resolve_coo_session_args()
     if dry_run:
         return {
             "dry_run": True,
             "group_id": f"DRY-QG-{date_str}",
             "questions": [{"id": f"DRY-Q-{date_str}-{i + 1:02d}"} for i in range(len(batch_items))],
             "items": batch_items,
-            "cmd": [sys.executable, str(ROOT / "tools" / "ask_run.py"), "ask", "--batch", "<tmp.json>", "--quiet", "--json"],
+            "cmd": [sys.executable, str(ROOT / "tools" / "ask_run.py"), "ask", *coo_args, "--batch", "<tmp.json>", "--quiet", "--json"],
         }
     run_fn = runner or subprocess.run
     with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8", delete=True) as tf:
@@ -1562,6 +1727,7 @@ def raise_audit_group_card(
             sys.executable,
             str(ROOT / "tools" / "ask_run.py"),
             "ask",
+            *coo_args,
             "--batch", tf.name,
             "--quiet",
             "--json",
@@ -1647,6 +1813,9 @@ def run_daily(
         return {"status": "no_new_chats", "date": eff_date, "count": 0, "pngs": [], "card": None}
 
     day_dir = Path(out_dir) if out_dir is not None else (WORK_AUDIT_DIR / eff_date)
+    if not dry_run and out_dir is None:
+        WORK_AUDIT_DIR.mkdir(parents=True, exist_ok=True)
+        _ensure_audit_group_perms(WORK_AUDIT_DIR, is_dir=True)
     png_paths: list[Path] = []
     manifest_cases: list[dict[str, Any]] = []
     for idx, case in enumerate(picked, start=1):
@@ -1686,6 +1855,23 @@ def run_daily(
         card_res = raiser(manifest_cases, png_paths, date_str=eff_date, dry_run=dry_run)
 
     if not dry_run:
+        if not no_raise:
+            raise_ok = bool(
+                card_res
+                and card_res.get("ok") is not False
+                and (card_res.get("group_id") or card_res.get("card_id"))
+            )
+            if not raise_ok:
+                return {
+                    "status": "raise_failed",
+                    "ok": False,
+                    "mode": eff_mode,
+                    "date": eff_date,
+                    "count": len(manifest_cases),
+                    "pngs": [str(p) for p in png_paths],
+                    "card": card_res,
+                    "cases": manifest_cases,
+                }
         new_ids = sorted(sampled_ids | {c["dedupe_key"] for c in manifest_cases if c.get("dedupe_key")})
         _write_json_atomic(sampled_path, new_ids)
         if card_res:
@@ -2099,14 +2285,20 @@ def main(argv: list[str] | None = None) -> int:
             no_raise=args.no_raise,
         )
         print(json.dumps(out, ensure_ascii=False, indent=2))
+        if out.get("status") == "raise_failed" or out.get("ok") is False:
+            return 1
         return 0
     if args.verb == "ingest-review":
         out = ingest_review(card_id=args.card_id, stars=args.stars, comment=args.comment, reviews_path=args.reviews_path)
         print(json.dumps(out, ensure_ascii=False, indent=2))
+        if out.get("status") == "raise_failed" or out.get("ok") is False:
+            return 1
         return 0
     if args.verb == "process-ratings":
         out = process_ratings(ratings_path=args.ratings_path, reviews_path=args.reviews_path)
         print(json.dumps(out, ensure_ascii=False, indent=2))
+        if out.get("status") == "raise_failed" or out.get("ok") is False:
+            return 1
         return 0
     print(json.dumps({"error": "specify verb (run | ingest-review | process-ratings) or --weekly-summary"}), file=sys.stderr)
     return 2

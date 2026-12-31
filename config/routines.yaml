@@ -1,0 +1,59 @@
+# Standing 2-tier KPI & Routine Registry seed (CEO rule 31 Dec 11:31 TH).
+#
+#   origin: "ceo" -> HARD LOCK. No C-level may modify, reschedule, pause,
+#                    disable, or delete without BOTH:
+#                      --approved-card <RUN/Q-YYYYMMDD-HHMM-xxxx>
+#                      AND ORG_CEO_ROUTINE_UNLOCK=1 on a CEO /run card.
+#   origin: "cxo" -> Owning C-level may manage autonomously inside its own lane.
+#
+schema_version: routines.v1
+entries:
+  - id: coo-lunar-daily-audit
+    lane: coo
+    kind: routine
+    origin: ceo
+    order_ref: O-20261230-162
+    title: LuNar daily random chat and comment audit card
+    schedule: 08:35 TH
+    unit: org-lunar-daily-audit-card.timer
+    enabled: true
+
+  - id: cto-friction-audit
+    lane: cto
+    kind: routine
+    origin: ceo
+    order_ref: O-20261230-1414
+    title: Daily friction and precision audit
+    schedule: 06:20 TH
+    unit: org-cto-friction-audit.timer
+    enabled: true
+
+  - id: cgo-daily-pull
+    lane: cgo
+    kind: routine
+    origin: ceo
+    order_ref: O-20261230-1372
+    title: CGO daily post-midnight analytics pull
+    schedule: 00:05 TH
+    unit: org-cgo-daily.timer
+    enabled: true
+
+  - id: cgo-daily-wake
+    lane: cgo
+    kind: routine
+    origin: ceo
+    order_ref: O-20261230-1399
+    title: CGO daily digest wake after pull finishes
+    schedule: 00:30 TH
+    unit: org-cgo-daily-wake.timer
+    enabled: true
+
+  - id: cto-systemd-health
+    lane: cto
+    kind: routine
+    origin: ceo
+    order_ref: O-20261230-1400
+    title: Systemd timers and units health monitor
+    schedule: hourly
+    unit: org-systemd-health.timer
+    enabled: true
