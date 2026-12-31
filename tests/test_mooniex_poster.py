@@ -120,3 +120,18 @@ def test_validate_caption_blocks_internal_tags():
     ):
         with pytest.raises(ValueError, match="E_CAPTION_INTERNAL_LEAK"):
             mp._validate_caption_no_internal_leaks(bad)
+
+
+def test_shrink_encode_is_light_on_contabo_and_full_speed_elsewhere(monkeypatch, tmp_path: Path):
+    from tools import mooniex_poster as mp
+
+    src, out = tmp_path / "in.mp4", tmp_path / "out.mp4"
+    monkeypatch.setattr(mp, "_is_on_contabo", lambda: True)
+    light = mp._shrink_command(src, out)
+    assert light[:4] == ["nice", "-n", "15", "ffmpeg"]
+    assert light[light.index("-threads") + 1] == "1"
+    assert light.index("-threads") > light.index("-i") and light[-1] == str(out)
+
+    monkeypatch.setattr(mp, "_is_on_contabo", lambda: False)
+    full = mp._shrink_command(src, out)
+    assert full[0] == "ffmpeg" and "-threads" not in full and "nice" not in full
