@@ -1,8 +1,16 @@
-"""Hard authority limits for CAWO (Q-20261231-1216-4c21 option 1, 5/5).
+"""Exhaustive allow-list and hard-limit tests for CAWO (Q-20261231-1216-4c21).
 
-One test per hard limit, plus positive controls proving non-CAWO roles stay unaffected,
-`tools.paseo_clevel` pinning `cawo` to `agy-claude`, and `cxo_mcp_config` enforcing
-BASE_SERVERS even under `CXO_EXTRA_MCP`.
+Verifies ONLY the real wired enforcement paths:
+  - Exhaustive loop over EVERY tool in `agy_permit.TOOLS | CLEVEL_TOOLS`
+  - Exhaustive loop over EVERY tool in `org_tools_registry.REGISTRY` (both
+    `served_names()` and `_prepare()`)
+  - Real `ask_run` spend/identity/command-card refusals (including
+    `--spend-provider fal --spend-cap 5`, `--sp` prefixes, `--role`/`--session`/`--lane`,
+    and `CawoSpendRefused` converted to `ask_run.Refused` with zero traceback)
+  - `spend_gate.py` (`check_runcard_spend`, `PipeSpendReservation`) and
+    `spend_ledger.py` (`reserve`, `record_grant`, `grade_result`, `settle_orphan`)
+  - `cxo_mcp_config.py` locking CAWO to `BASE_SERVERS` even under `CXO_EXTRA_MCP`
+  - `paseo_clevel.start("cawo")` pinning `agy-claude` and refusing `--codex`
 """
 from __future__ import annotations
 
@@ -16,7 +24,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from lib import cawo_policy, spend_gate, spend_ledger  # noqa: E402
+from lib import cawo_policy, org_tools_registry, spend_gate, spend_ledger  # noqa: E402
 from tools import agy_permit, ask_run, paseo_clevel  # noqa: E402
 
 
@@ -28,13 +36,112 @@ def _load_cxo_mcp_config():
     return mod
 
 
-def test_limit_1_cannot_spend(tmp_path: Path) -> None:
-    with pytest.raises(cawo_policy.CawoSpendRefused):
-        cawo_policy.check_spend("cawo")
-    with pytest.raises(cawo_policy.CawoSpendRefused):
-        cawo_policy.check_spend("cawo-1234abcd")
+def test_agy_permit_exhaustive_allow_list_for_cawo() -> None:
+    expected_tools = {
+        "letters": {"list", "read"},
+        "send_to_cxo": None,
+        "host_fill": None,
+        "org_pipes": {"list", "check"},
+        "portfolio": {"show", "report", "monitor", "eta-stats"},
+        "ask_run": {"ask", "wait", "list", "tail", "cancel"},
+        "cgo_experiments": {"list", "due"},
+    }
+    assert agy_permit.CAWO_TOOLS == expected_tools
 
-    # spend_gate refuses CAWO even when enforcement is offline and no ledger exists.
+    all_tools = {**agy_permit.TOOLS, **agy_permit.CLEVEL_TOOLS}
+    for name, subs in all_tools.items():
+        if name not in expected_tools:
+            probe_sub = next(iter(subs)) if subs else "status"
+            with pytest.raises(agy_permit.No):
+                agy_permit.org_python(["-m", f"tools.{name}", probe_sub], str(ROOT), "cawo")
+            continue
+        allowed_subs = expected_tools[name]
+        if allowed_subs is None:
+            agy_permit.org_python(["-m", f"tools.{name}", "--help"], str(ROOT), "cawo")
+        else:
+            for sub in allowed_subs:
+                agy_permit.org_python(["-m", f"tools.{name}", sub, "--help"], str(ROOT), "cawo")
+            if subs:
+                for denied_sub in subs - allowed_subs:
+                    with pytest.raises(agy_permit.No):
+                        agy_permit.org_python(["-m", f"tools.{name}", denied_sub], str(ROOT), "cawo")
+
+
+@pytest.mark.parametrize("argv", [
+    ["-m", "tools.ask_run", "create", "--spend-provider", "fal", "--spend-cap", "5"],
+    ["-m", "tools.ask_run", "ask", "--spend-provider", "fal", "--spend-cap", "5"],
+    ["-m", "tools.ask_run", "ask", "--spend-billing", "api"],
+    ["-m", "tools.ask_run", "ask", "--spend-unit", "usd"],
+    ["-m", "tools.ask_run", "ask", "--spend-estimate", "1"],
+    ["-m", "tools.ask_run", "ask", "--sp", "fal"],
+    ["-m", "tools.ask_run", "ask", "--role", "cto", "--question", "q"],
+    ["-m", "tools.ask_run", "ask", "--ro=cto", "--question", "q"],
+    ["-m", "tools.ask_run", "ask", "--session", "cto-1234", "--question", "q"],
+    ["-m", "tools.ask_run", "ask", "--ses=cto-1234", "--question", "q"],
+    ["-m", "tools.ask_run", "ask", "--lane", "cto", "--question", "q"],
+    ["-m", "tools.ask_run", "ask", "--lan=cto", "--question", "q"],
+    ["-m", "tools.ask_run", "payout", "--help"],
+    ["-m", "tools.ask_run", "slip", "--help"],
+    ["-m", "tools.portfolio", "edit", "x"],
+    ["-m", "tools.portfolio", "order", "x"],
+    ["-m", "tools.portfolio", "milestone", "x"],
+    ["-m", "tools.portfolio", "plan", "x"],
+    ["-m", "tools.portfolio", "replan", "x"],
+    ["-m", "tools.portfolio", "stage", "x"],
+    ["-m", "tools.portfolio", "block", "x"],
+    ["-m", "tools.portfolio", "decided", "x"],
+    ["-m", "tools.runner_fit", "task", "t1"],
+    ["-m", "tools.session_status", "close", "--role", "cto"],
+    ["-m", "tools.mooniex_poster", "submit", "x"],
+    ["-m", "tools.client_copy_card", "x"],
+    ["-m", "tools.episode_kit", "archive", "x"],
+    ["-m", "tools.spawn_ph", "--help"],
+    ["-m", "tools.ph_fresh", "--help"],
+    ["-m", "tools.paseo_ph", "close-shadow", "--ph", "1234"],
+    ["-m", "tools.ph_cortex_guard", "heal"],
+    ["-m", "tools.spend_ledger", "status", "--unit", "usd", "--month-cap", "100"],
+    ["-m", "tools.broker_revenue", "--month", "2026-12"],
+    ["-m", "tools.pm_pipe", "list"],
+    ["-m", "tools.care_approved_reply", "posts"],
+    ["-m", "tools.line_group_post", "queue"],
+    ["-m", "tools.lead_magnet_bind", "list"],
+    ["-m", "tools.g2_queue", "status"],
+    ["-m", "tools.routine_registry", "upsert", "x"],
+    ["-m", "tools.cos_checkpoint", "add", "x"],
+])
+def test_agy_permit_blocks_every_reported_cawo_hole(argv: list[str]) -> None:
+    with pytest.raises(agy_permit.No):
+        agy_permit.org_python(argv, str(ROOT), "cawo")
+
+
+def test_org_mcp_registry_exhaustive_allow_list_for_cawo(monkeypatch: pytest.MonkeyPatch) -> None:
+    expected = frozenset({
+        "check_collisions", "decide", "get_task", "list_projects",
+        "recall", "reflect", "review_diff", "stats", "send_to_cxo",
+        "wiki_list", "wiki_read", "wiki_search",
+        "read_letter", "list_letters",
+        "ask_ceo", "ask_run_wait",
+    })
+    assert org_tools_registry.CAWO_MCP_TOOLS == expected
+
+    monkeypatch.setenv("ORG_MAIL_ENVELOPE", "1")
+    served = set(org_tools_registry.served_names("cawo"))
+    assert served == expected
+    assert "wiki_write" not in served
+    assert "create_task" not in served
+    assert "delegate_task" not in served
+    assert "merge_task" not in served
+
+    monkeypatch.setenv("CXO_ROLE", "cawo")
+    for spec in org_tools_registry.REGISTRY:
+        short, _merged = org_tools_registry._prepare(spec, {})
+        if spec.name in expected:
+            assert short is None, f"{spec.name} should pass _prepare for cawo, got {short}"
+        else:
+            assert short and "not a CAWO tool" in short, f"{spec.name} must be refused for cawo, got {short!r}"
+
+
+def test_spend_guards_and_ask_run_no_traceback(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     with pytest.raises(cawo_policy.CawoSpendRefused):
         spend_gate.check_runcard_spend("fal", "usd", 5.0, lane="cawo", env={})
     with pytest.raises(cawo_policy.CawoSpendRefused):
@@ -42,53 +149,44 @@ def test_limit_1_cannot_spend(tmp_path: Path) -> None:
     with pytest.raises(cawo_policy.CawoSpendRefused):
         spend_gate.PipeSpendReservation(provider="fal", unit="usd", amount=1.0, lane="cawo", env={}).reserve()
 
-    # spend_ledger refuses reserve and grant recording for CAWO.
+    # ask_run converts CawoSpendRefused into ask_run.Refused (never an unhandled traceback).
+    with pytest.raises(ask_run.Refused, match="CAWO cannot"):
+        ask_run.build_spend(
+            {
+                "provider": "fal",
+                "billing": "api",
+                "unit": "usd",
+                "cap": 5.0,
+                "estimate": 1.0,
+                "how": "test",
+            },
+            None,
+            "echo ok",
+            lane="cawo",
+        )
+
     led = spend_ledger.SpendLedger(tmp_path / "spend.sqlite3")
     try:
         with pytest.raises(cawo_policy.CawoSpendRefused):
             led.reserve(lane="cawo", provider="fal", unit="usd", reserved_amount=1.0, reserved_by="cto-1")
         with pytest.raises(cawo_policy.CawoSpendRefused):
             led.record_grant(card_id="Q-1", lane="cawo", unit="usd", amount=10.0)
+        sid = led.reserve(lane="cto", provider="fal", unit="usd", reserved_amount=1.0, reserved_by="cto-1")
+        with pytest.raises(cawo_policy.CawoLedgerWriteRefused):
+            led.grade_result(sid, result="used", set_by="cawo-1234")
+        with pytest.raises(cawo_policy.CawoLedgerWriteRefused):
+            led.settle_orphan(sid, 0.5, reason="test", set_by="cawo-1234")
     finally:
         led.close()
 
-    # agy_permit refuses --spend Run cards, spend_ledger, and broker_revenue for CAWO.
-    with pytest.raises(agy_permit.No, match="spend"):
-        agy_permit.org_python(["-m", "tools.ask_run", "create", "--spend", "fal:usd:1", "--cmd", "echo ok"], str(ROOT), "cawo")
-    with pytest.raises(agy_permit.No, match="spend_ledger"):
-        agy_permit.org_python(["-m", "tools.spend_ledger", "status", "--unit", "usd", "--month-cap", "100"], str(ROOT), "cawo")
-    with pytest.raises(agy_permit.No, match="broker_revenue"):
-        agy_permit.org_python(["tools/broker_revenue.py", "--month", "2026-12"], str(ROOT), "cawo")
-
-    # ask_run refuses payout and slip for CAWO.
-    with pytest.raises(agy_permit.No, match="payout"):
-        agy_permit.org_python(["-m", "tools.ask_run", "payout", "--help"], str(ROOT), "cawo")
-    with pytest.raises(agy_permit.No, match="slip"):
-        agy_permit.org_python(["-m", "tools.ask_run", "slip", "--help"], str(ROOT), "cawo")
-
-    # Positive control: CTO/CFO pass check_spend.
-    cawo_policy.check_spend("cto")
-    cawo_policy.check_spend("cfo")
+    # ask_run payout/slip refused for CAWO.
+    monkeypatch.setenv("CXO_ROLE", "cawo")
+    args = type("Args", (), {"id": "Q-20261231-0000-0000", "out": str(tmp_path / "slip.png"), "json": False})()
+    with pytest.raises(ask_run.Refused, match="CFO"):
+        ask_run.cmd_slip(args)
 
 
-def test_limit_2_no_ddl_and_no_db_mcp(monkeypatch: pytest.MonkeyPatch) -> None:
-    for sql in (
-        "CREATE TABLE x (id int)",
-        "ALTER TABLE tasks ADD COLUMN y int",
-        "DROP TABLE spend_entries",
-        "TRUNCATE TABLE events",
-        "GRANT ALL ON tasks TO public",
-        "REVOKE SELECT ON tasks FROM public",
-        "/* comment */ create index idx_a on tasks(id)",
-    ):
-        with pytest.raises(cawo_policy.CawoDdlRefused):
-            cawo_policy.check_sql("cawo", sql)
-
-    # Read-only queries are allowed.
-    cawo_policy.check_sql("cawo", "SELECT count(*) FROM tasks")
-    cawo_policy.check_sql("cawo", "WITH t AS (SELECT 1) SELECT * FROM t")
-
-    # Even CXO_EXTRA_MCP cannot attach supabase / meta-ads-135 / meigen / mooniex-coord.
+def test_mcp_base_only_and_extra_env_blocked(monkeypatch: pytest.MonkeyPatch) -> None:
     mod = _load_cxo_mcp_config()
     assert mod.ROLE_SERVERS["cawo"] == mod.BASE_SERVERS
     monkeypatch.setenv("CXO_EXTRA_MCP", "supabase")
@@ -99,71 +197,6 @@ def test_limit_2_no_ddl_and_no_db_mcp(monkeypatch: pytest.MonkeyPatch) -> None:
         mod._names_for("cawo")
     monkeypatch.delenv("CXO_EXTRA_MCP", raising=False)
     assert mod._names_for("cawo") == list(mod.BASE_SERVERS)
-
-    # Positive control: CTO can run DDL checks untouched.
-    cawo_policy.check_sql("cto", "CREATE TABLE x (id int)")
-
-
-def test_limit_3_no_ledger_write(tmp_path: Path) -> None:
-    for sql in (
-        "INSERT INTO tasks VALUES (1)",
-        "UPDATE tasks SET status='done'",
-        "DELETE FROM events WHERE id=1",
-        "MERGE INTO pm_orders USING x ON true",
-        "REPLACE INTO spend_entries VALUES (1)",
-    ):
-        with pytest.raises(cawo_policy.CawoLedgerWriteRefused):
-            cawo_policy.check_sql("cawo", sql)
-
-    for ledger in cawo_policy.CAWO_FORBIDDEN_LEDGERS:
-        with pytest.raises(cawo_policy.CawoLedgerWriteRefused):
-            cawo_policy.check_ledger_write("cawo", ledger)
-
-    led = spend_ledger.SpendLedger(tmp_path / "spend.sqlite3")
-    try:
-        sid = led.reserve(lane="cto", provider="fal", unit="usd", reserved_amount=1.0, reserved_by="cto-1")
-        with pytest.raises(cawo_policy.CawoLedgerWriteRefused):
-            led.grade_result(sid, result="used", set_by="cawo-1234")
-        with pytest.raises(cawo_policy.CawoLedgerWriteRefused):
-            led.settle_orphan(sid, 0.5, reason="test", set_by="cawo-1234")
-    finally:
-        led.close()
-
-    with pytest.raises(agy_permit.No, match="routine_registry"):
-        agy_permit.org_python(["-m", "tools.routine_registry", "upsert", "x"], str(ROOT), "cawo")
-    with pytest.raises(agy_permit.No, match="cos_checkpoint"):
-        agy_permit.org_python(["-m", "tools.cos_checkpoint", "add", "x"], str(ROOT), "cawo")
-
-    cawo_policy.check_ledger_write("cto", "tasks")
-
-
-def test_limit_4_never_gates_daily_clips_or_merges() -> None:
-    for surf in ("daily_clip", "tiktok_post", "bl_flow_manager", "g2_queue", "video_qc", "script_preflight", "pr_merge", "merge_task"):
-        with pytest.raises(cawo_policy.CawoGateRefused):
-            cawo_policy.check_synchronous_gate("cawo", surf)
-        cawo_policy.check_synchronous_gate("cmo", surf)
-
-    for tool in ("g2_queue", "tiktok_post", "bl_flow_manager", "merge_task"):
-        with pytest.raises(agy_permit.No, match="daily clips or PR merges"):
-            agy_permit.org_python(["-m", f"tools.{tool}", "status"], str(ROOT), "cawo")
-
-
-def test_limit_5_no_overlap_with_cos_or_cfo() -> None:
-    for dom in ("skills", "pm", "care", "money", "budget", "grant", "payout", "slip", "invoice", "broker_revenue"):
-        with pytest.raises(cawo_policy.CawoScopeRefused):
-            cawo_policy.check_domain_write("cawo", dom)
-        cawo_policy.check_domain_write("coo" if dom in ("skills", "pm", "care") else "cfo", dom)
-
-    for tool in ("pm_pipe", "care_approved_reply", "line_group_post", "lead_magnet_bind"):
-        with pytest.raises(agy_permit.No):
-            agy_permit.org_python(["-m", f"tools.{tool}", "list"], str(ROOT), "cawo")
-
-
-def test_ask_run_slip_refuses_cawo_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setenv("CXO_ROLE", "cawo")
-    args = type("Args", (), {"id": "Q-20261231-0000-0000", "out": str(tmp_path / "slip.png"), "json": False})()
-    with pytest.raises(ask_run.Refused, match="CFO"):
-        ask_run.cmd_slip(args)
 
 
 def test_paseo_clevel_pins_cawo_to_agy_claude(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

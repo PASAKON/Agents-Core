@@ -1025,6 +1025,16 @@ PM_TOOLS: dict[str, set[str] | None] = {
     "portfolio": {"show", "report", "monitor", "eta-stats"},
     "org_pipes": {"list", "check"},
 }
+CAWO_ROLE = "cawo"
+CAWO_TOOLS: dict[str, set[str] | None] = {
+    "letters": {"list", "read"},
+    "send_to_cxo": None,
+    "host_fill": None,
+    "org_pipes": {"list", "check"},
+    "portfolio": {"show", "report", "monitor", "eta-stats"},
+    "ask_run": {"ask", "wait", "list", "tail", "cancel"},
+    "cgo_experiments": {"list", "due"},
+}
 CLEVEL_TOOLS: dict[str, set[str] | None] = {
     "spawn_ph": None,
     "ph_fresh": None,
@@ -1078,14 +1088,29 @@ def org_python(words: list[str], cwd: str, role: str, *, session_id: str = "", h
             if str(path.parent) == os.path.realpath(ROOT / "tools") and path.suffix == ".py":
                 name = path.stem
     rest = words[1:]
-    if role == "cawo":
-        from lib import cawo_policy
-        try:
-            cawo_policy.check_org_python_tool(role, name, rest[0] if rest else "")
-        except cawo_policy.CawoLimitRefused as exc:
-            raise No(str(exc)) from exc
-        if name == "ask_run" and any(w == "--spend" or w.startswith("--spend=") for w in rest):
-            raise No("CAWO cannot raise --spend Run cards (Q-20261231-1216-4c21: can_spend=false)")
+    if role == CAWO_ROLE:
+        if name not in CAWO_TOOLS:
+            raise No(f"CAWO cannot run org tool {name or 'you named'} (allow-list only, Q-20261231-1216-4c21)")
+        allowed_sub = CAWO_TOOLS[name]
+        if allowed_sub is not None and (not rest or rest[0] not in allowed_sub | {"--help", "-h"}):
+            raise No(f"CAWO cannot run {name} {rest[0] if rest else ''} (allow-list only, Q-20261231-1216-4c21)")
+        if name == "ask_run":
+            from lib import cawo_policy
+            try:
+                cawo_policy.check_ask_run_args(rest)
+            except cawo_policy.CawoLimitRefused as exc:
+                raise No(str(exc)) from exc
+        words_readable(rest, cwd, files_only=True, role=role, session_id=session_id, host=host)
+        for k, w in enumerate(rest):
+            if _looks_like_cli_path(w):
+                readable(w, cwd, role, session_id=session_id, host=host)
+            elif (rhs := _flag_path_value(w)) is not None:
+                readable(rhs, cwd, role, session_id=session_id, host=host)
+            elif w in {"--media", "--image", "--file", "--batch"} and k + 1 < len(rest):
+                target = rest[k + 1]
+                if target and target != "-" and not target.startswith("-"):
+                    readable(target, cwd, role, session_id=session_id, host=host)
+        return
     if name == "spend_ledger":
         if (
             role == "cfo"

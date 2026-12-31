@@ -941,6 +941,7 @@ def build_spend(spend: dict | None, no_spend: str | None, command_text: str,
     live_budget: str | None = None
     if str(ROOT) not in sys.path:      # `python3 tools/ask_run.py` starts with tools/ on the path, not the repo
         sys.path.append(str(ROOT))
+    from lib.cawo_policy import CawoLimitRefused
     from lib.spend_gate import SpendGateRefused, check_runcard_spend
     try:
         live_budget = check_runcard_spend(
@@ -954,7 +955,7 @@ def build_spend(spend: dict | None, no_spend: str | None, command_text: str,
             now=now,
             card_fetcher=card_fetcher,
         )
-    except SpendGateRefused as exc:
+    except (SpendGateRefused, CawoLimitRefused) as exc:
         raise Refused(str(exc)) from exc
     if spend.get("budget"):
         user_budget = _one_line("spend budget", str(spend["budget"]))
@@ -3266,6 +3267,9 @@ def _auto_bind_agy_session(payload: dict, card_id: str, env: dict | None = None)
 # ------------------------------------------------------------------ verbs
 def cmd_create(args: argparse.Namespace, script_args: list[str]) -> int:
     payload = prepare_ask(args, script_args)
+    req = payload.get("requester") if isinstance(payload.get("requester"), dict) else {}
+    if str(req.get("role") or "").strip().lower() == "cawo":
+        raise Refused("CAWO may raise question cards only (ask_run ask), not command cards (Q-20261231-1216-4c21)")
     if args.dry_run:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
         sys.stdout.flush()

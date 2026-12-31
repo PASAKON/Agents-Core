@@ -1,21 +1,25 @@
 """Hard authority limits for CAWO (Chief AI Workforce Officer) — enforced in code.
 
-CEO Q-20261231-1216-4c21 option 1 (5/5, 2026-12-31): opens the CAWO room in tier 2
-on `agy-claude` (`agy:claude-sonnet-5-5-high`, medium) alongside T009 Phase 1.
+CEO Q-20261231-1216-4c21 option 1 (5/5, 2026-12-31): CAWO is the one named
+exception to the opus[1m]/medium C-level standard, pinned to `agy-claude`
+(`agy:claude-sonnet-5-5-high`, medium).
 
-Five hard limits (pure stdlib so `scripts/lib/cxo_mcp_config.py` and hooks can
-import this module under system `python3` with zero third-party deps):
-  1. Cannot spend (`CawoSpendRefused`): no paid Run cards, no spend grants, no
-     paid pipe reservations, no ad-spend or payout actions.
-  2. No DDL (`CawoDdlRefused`): no schema changes (`CREATE/ALTER/DROP/TRUNCATE/
-     GRANT/REVOKE/COMMENT ON/RENAME TABLE`) and no Supabase/DB MCP servers.
-  3. No ledger write (`CawoLedgerWriteRefused`): no `INSERT/UPDATE/DELETE/MERGE/
-     REPLACE/UPSERT` SQL and no writes to task, spend, PM, care, or funnel ledgers.
-  4. Never a gate in front of daily clips or merges (`CawoGateRefused`): never
-     placed synchronously before daily clips, posting, QC, preflight, or PR merges.
-  5. No overlap with COS or CFO (`CawoScopeRefused`): COS owns skills, PM (`pm_pipe`),
-     and care (`@mooniex`); CFO owns money, budgets, grants, payouts, slips,
-     invoices, and broker revenue.
+Primary enforcement is default-deny ALLOW-LISTS:
+  - `tools/agy_permit.py` (`CAWO_TOOLS`): `org-python.sh` allows only read/mail/
+    question-card verbs; every other tool and subcommand (including spend, DDL,
+    ledger writes, PH/room control, COS care/PM, and clip/merge tools) is refused.
+  - `lib/org_tools_registry.py` (`CAWO_MCP_TOOLS`): applied in both
+    `served_names()` and `_prepare()` identically to `PH_TOOLS`; `can_write_wiki`
+    is `false`.
+
+Secondary wired guards in this module (pure stdlib so `scripts/lib/cxo_mcp_config.py`
+imports cleanly under system `python3`):
+  - `check_spend`: called by `lib/spend_gate.py` and `lib/spend_ledger.py`.
+  - `check_ledger_write`: called by `lib/spend_ledger.py`.
+  - `check_domain_write`: called by `tools/ask_run.py` (`cmd_payout`, `cmd_slip`).
+  - `check_mcp_servers`: called by `scripts/lib/cxo_mcp_config.py`.
+  - `check_ask_run_args`: called by `tools/agy_permit.py` (blocks `--sp*` spend
+    prefixes and `--role`/`--session`/`--lane` identity overrides).
 """
 from __future__ import annotations
 
@@ -34,63 +38,13 @@ CAWO_FORBIDDEN_MCP_SERVERS = frozenset({
     "mooniex-coord",
 })
 
-CAWO_FORBIDDEN_LEDGERS = frozenset({
-    "tasks",
-    "spend_entries",
-    "spend_grants",
-    "pm_orders",
-    "pm_registry",
-    "cgo_funnel_events",
-    "care_outbox",
-    "care_messages",
-    "care_turns",
-    "care_follow_events",
-})
-
-CAWO_FORBIDDEN_GATES = frozenset({
-    "daily_clip",
-    "tiktok_post",
-    "bl_flow_manager",
-    "g2_queue",
-    "video_qc",
-    "script_preflight",
-    "pr_merge",
-    "merge_task",
-})
-
 CAWO_COS_DOMAINS = frozenset({"skills", "pm", "care"})
 CAWO_CFO_DOMAINS = frozenset({"money", "budget", "grant", "payout", "slip", "invoice", "broker_revenue"})
 CAWO_FORBIDDEN_DOMAINS = CAWO_COS_DOMAINS | CAWO_CFO_DOMAINS
 
-_CAWO_FORBIDDEN_TOOLS_ALL = frozenset({
-    "spend_ledger",
-    "broker_revenue",
-    "pm_pipe",
-    "care_approved_reply",
-    "line_group_post",
-    "lead_magnet_bind",
-    "g2_queue",
-    "tiktok_post",
-    "bl_flow_manager",
-    "merge_task",
-})
-
-_CAWO_FORBIDDEN_TOOL_SUBCMDS: dict[str, frozenset[str]] = {
-    "routine_registry": frozenset({"upsert", "delete"}),
-    "cos_checkpoint": frozenset({"add", "cancel", "update"}),
-    "cgo_experiments": frozenset({"upsert", "activate", "status"}),
-    "ask_run": frozenset({"payout", "slip"}),
-}
-
-_DDL_RE = re.compile(
-    r"\b(?:CREATE|ALTER|DROP|TRUNCATE|GRANT|REVOKE|RENAME\s+TABLE|COMMENT\s+ON)\b",
-    re.IGNORECASE,
-)
-_DML_WRITE_RE = re.compile(
-    r"\b(?:INSERT\s+INTO|UPDATE\s+|DELETE\s+FROM|MERGE\s+INTO|REPLACE\s+INTO|UPSERT\b)",
-    re.IGNORECASE,
-)
-_COMMENT_STRIP_RE = re.compile(r"--[^\n]*|/\*[\s\S]*?\*/")
+_IDENTITY_FLAGS = ("--role", "--session", "--lane")
+_IDENTITY_PREFIXES = ("--ro", "--ses", "--lan")
+_SPEND_OPT_RE = re.compile(r"^--sp", re.IGNORECASE)
 
 
 class CawoLimitRefused(PermissionError):
@@ -102,19 +56,15 @@ class CawoSpendRefused(CawoLimitRefused):
 
 
 class CawoDdlRefused(CawoLimitRefused):
-    """CAWO cannot run DDL or attach database MCP servers."""
+    """CAWO cannot attach database/DDL MCP servers."""
 
 
 class CawoLedgerWriteRefused(CawoLimitRefused):
-    """CAWO cannot mutate org, spend, PM, care, or funnel ledgers."""
-
-
-class CawoGateRefused(CawoLimitRefused):
-    """CAWO can never sit synchronously in front of daily clips or PR merges."""
+    """CAWO cannot write to spend or org ledgers."""
 
 
 class CawoScopeRefused(CawoLimitRefused):
-    """CAWO cannot cross into COS (skills/PM/care) or CFO (money) ownership."""
+    """CAWO cannot cross into COS (skills/PM/care) or CFO (money) domains."""
 
 
 def is_cawo(identity: str | None) -> bool:
@@ -131,39 +81,14 @@ def check_spend(identity: str | None, *, action: str = "spend") -> None:
         )
 
 
-def check_sql(identity: str | None, sql: str) -> None:
-    """Refuse DDL or DML ledger writes for CAWO; allow read-only SELECT/WITH/EXPLAIN."""
-    if not is_cawo(identity):
-        return
-    cleaned = _COMMENT_STRIP_RE.sub(" ", str(sql or ""))
-    if _DDL_RE.search(cleaned):
-        raise CawoDdlRefused("CAWO cannot execute DDL (Q-20261231-1216-4c21: 0-DDL hard limit)")
-    if _DML_WRITE_RE.search(cleaned):
-        raise CawoLedgerWriteRefused(
-            "CAWO cannot write to database ledgers (Q-20261231-1216-4c21: read-only telemetry)"
-        )
-
-
 def check_ledger_write(identity: str | None, ledger: str) -> None:
-    """Refuse writes to any org ledger by CAWO."""
+    """Refuse writes to any spend/org ledger by CAWO."""
     if not is_cawo(identity):
         return
     target = str(ledger or "").strip().lower() or "ledger"
     raise CawoLedgerWriteRefused(
-        f"CAWO cannot write ledger {target!r} (Q-20261231-1216-4c21: 0-ledger-write hard limit)"
+        f"CAWO cannot write ledger {target!r} (Q-20261231-1216-4c21: read-only telemetry)"
     )
-
-
-def check_synchronous_gate(identity: str | None, surface: str) -> None:
-    """Refuse placing CAWO as a synchronous gate before daily clips or PR merges."""
-    if not is_cawo(identity):
-        return
-    surf = str(surface or "").strip().lower()
-    if surf in CAWO_FORBIDDEN_GATES or any(tok in surf for tok in ("clip", "merge", "tiktok_post")):
-        raise CawoGateRefused(
-            f"CAWO may never act as a synchronous gate on {surface!r} "
-            "(Q-20261231-1216-4c21: async telemetry only)"
-        )
 
 
 def check_domain_write(identity: str | None, domain: str) -> None:
@@ -197,27 +122,22 @@ def check_mcp_servers(identity: str | None, servers: Iterable[str]) -> None:
     )
 
 
-def check_org_python_tool(identity: str | None, tool_name: str, subcmd: str = "") -> None:
-    """Enforce CAWO's 5 hard limits on `org-python.sh` tool invocations inside rooms."""
-    if not is_cawo(identity):
-        return
-    name = str(tool_name or "").strip().lower()
-    sub = str(subcmd or "").strip().lower()
-    if name in ("spend_ledger", "broker_revenue"):
-        raise CawoSpendRefused(f"CAWO cannot run {name} (money belongs to CFO)")
-    if name == "pm_pipe":
-        raise CawoScopeRefused("CAWO cannot run pm_pipe (PM belongs to COS/project_manager)")
-    if name in ("care_approved_reply", "line_group_post", "lead_magnet_bind"):
-        raise CawoScopeRefused(f"CAWO cannot run {name} (care/LINE belongs to COS/CMO)")
-    if name in ("g2_queue", "tiktok_post", "bl_flow_manager", "merge_task"):
-        raise CawoGateRefused(
-            f"CAWO cannot run {name} (never sits in front of daily clips or PR merges)"
-        )
-    if name in _CAWO_FORBIDDEN_TOOL_SUBCMDS and sub in _CAWO_FORBIDDEN_TOOL_SUBCMDS[name]:
-        if name == "ask_run":
-            raise CawoSpendRefused(f"CAWO cannot run ask_run {sub} (payout/slip belong to CFO/COS)")
-        raise CawoLedgerWriteRefused(
-            f"CAWO cannot run {name} {sub} (0-ledger-write / no COS overlap)"
-        )
-    if name in _CAWO_FORBIDDEN_TOOLS_ALL:
-        raise CawoLimitRefused(f"CAWO cannot run {name}")
+def check_ask_run_args(rest: Iterable[str]) -> None:
+    """Refuse spend option prefixes (`--sp*`) and identity overrides on `ask_run` for CAWO."""
+    for word in rest:
+        if word == "--":
+            break
+        opt = word.split("=", 1)[0].strip().lower()
+        if not opt.startswith("--"):
+            continue
+        if _SPEND_OPT_RE.match(opt):
+            raise CawoSpendRefused(
+                f"CAWO cannot pass spend option {opt!r} to ask_run (can_spend=false)"
+            )
+        if opt in _IDENTITY_FLAGS or any(
+            opt.startswith(pref) and any(fl.startswith(opt) for fl in _IDENTITY_FLAGS)
+            for pref in _IDENTITY_PREFIXES
+        ):
+            raise CawoScopeRefused(
+                f"CAWO cannot override ask_run identity with {opt!r}"
+            )

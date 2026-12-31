@@ -139,7 +139,7 @@ roles:
     bucket: "agy-claude"
     model: "agy:claude-sonnet-5-5-high"
     effort: "medium"
-    can_write_wiki: true
+    can_write_wiki: false
     can_create_task: false
     can_merge: false
     can_push: false

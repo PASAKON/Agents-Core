@@ -53,7 +53,7 @@ def _clean_cache():
 def test_all_five_lanes_ph_pm_and_shadow_across_claude_agy_codex(tmp_path):
     locks = tmp_path / "locks"
     all_lanes = list(roles.c_level_roles())
-    assert len(all_lanes) == 5
+    assert len(all_lanes) == 6
 
     # Seed 5 lanes + PH (Developer job descriptive only) + PM + shadow tab
     hub_rows = [
@@ -528,7 +528,7 @@ def test_review3_all_five_lanes_asleep_disk_steward_reaches_all_five(tmp_path, m
     from tools import paseo_ph
 
     all_lanes = list(roles.c_level_roles())
-    assert len(all_lanes) == 5
+    assert len(all_lanes) == 6
 
     locks = tmp_path / "state" / "locks"
     locks.mkdir(parents=True)

@@ -12,28 +12,42 @@ alongside T009 Phase 1.
   COS remains always on 24/7 per `Q-20261231-1215-27da`).
 - **Start command:** `bash scripts/hub/org-python.sh -m tools.paseo_clevel start --role cawo`
   (only after CTO merges the role PR and switches on `org-clevel-on`).
-- **MCP surface:** `BASE_SERVERS` only (`org`, `lungnote`). No `supabase`,
-  `meta-ads-135`, `meigen`, or `mooniex-coord` (enforced even against `CXO_EXTRA_MCP`).
+- **MCP servers:** `BASE_SERVERS` only (`org`, `lungnote`). `supabase`,
+  `meta-ads-135`, `meigen`, and `mooniex-coord` are blocked even under
+  `CXO_EXTRA_MCP` (`scripts/lib/cxo_mcp_config.py`).
 
-## Five Hard Limits (enforced in `lib/cawo_policy.py` with tests)
-1. **Cannot spend (`can_spend: false`):** never reserve spend, record grants,
-   raise `--spend` / `payout` / `slip` cards, or attach paid/ad-spend MCP servers.
-2. **No DDL (`can_run_ddl: false`):** never run `CREATE`, `ALTER`, `DROP`,
-   `TRUNCATE`, `GRANT`, `REVOKE`, `COMMENT ON`, or `RENAME TABLE`. Hub schema
-   changes go to CTO for review and approval before creation.
-3. **No ledger write (`can_write_ledger: false`):** read-only telemetry only;
-   never write `tasks`, `spend_entries`, `spend_grants`, `pm_orders`, `pm_registry`,
-   `cgo_funnel_events`, `care_*`, or routine/checkpoint stores.
-4. **Never a gate in front of daily clips or merges:** operate asynchronously on
-   telemetry. Never block `daily_clip`, `tiktok_post`, `bl_flow_manager`,
-   `g2_queue`, `video_qc`, `script_preflight`, `pr_merge`, or `merge_task`.
-5. **No overlap with COS or CFO:** report evidence to the owning C-level; never
-   take over their authority.
+## Enforced Allow-Lists & Hard Limits
+Enforcement is default-deny via allow-lists, plus targeted spend/ledger/identity guards:
+- **Room `org-python.sh` allow-list (`tools/agy_permit.py` `CAWO_TOOLS`):**
+  only `letters list|read`, `send_to_cxo`, `host_fill`, `org_pipes list|check`,
+  `portfolio show|report|monitor|eta-stats`, `ask_run ask|wait|list|tail|cancel`
+  (question cards only; no `create`, `payout`, `slip`, `--sp*` spend flags, or
+  `--role`/`--session`/`--lane` identity overrides), and `cgo_experiments list|due`.
+  Everything else — including `spawn_ph`, `ph_fresh`, `paseo_ph`, `ph_cortex_guard`,
+  `spend_ledger`, `broker_revenue`, `pm_pipe`, `care_approved_reply`, `line_group_post`,
+  `lead_magnet_bind`, `g2_queue`, `runner_fit`, `session_status`, `mooniex_poster`,
+  `client_copy_card`, `episode_kit`, `cos_checkpoint`, and `routine_registry` — is refused.
+  (`cawo_log_ingest` and `runner_fit refresh` arrive in their own PRs.)
+- **Org MCP allow-list (`lib/org_tools_registry.py` `CAWO_MCP_TOOLS`):**
+  applied in both `served_names()` and `_prepare()`, serving only
+  `check_collisions`, `decide`, `get_task`, `list_projects`, `recall`, `reflect`,
+  `review_diff`, `stats`, `send_to_cxo`, `wiki_list`, `wiki_read`, `wiki_search`,
+  `read_letter`, `list_letters`, `ask_ceo`, and `ask_run_wait`.
+  `can_write_wiki` is `false` (`wiki_write`, task creation/delegation, merges,
+  `close_dev`, `reopen_task`, `revert_task_tool`, `start_clevel_remote`, and
+  `report_to_ceo` are all withheld).
+- **Spend & ledger guards (`lib/cawo_policy.py`):**
+  `check_spend` blocks CAWO in `lib/spend_gate.py` and `lib/spend_ledger.py`;
+  `check_ledger_write` blocks CAWO mutations in `lib/spend_ledger.py`;
+  `check_domain_write` blocks `cmd_payout` and `cmd_slip` in `tools/ask_run.py`.
+- **Policy charter (non-code operational rules):** never run DDL (hub schema
+  changes go to CTO before creation), never sit synchronously in front of daily
+  clips or PR merges, and never take over COS (skills, PM, care) or CFO (money).
 
 ## Lane Boundaries (Non-Overlap)
 | Domain | Owner | CAWO Role |
 |---|---|---|
-| Skills curation, PM (`pm_pipe`), `@mooniex` care, partner links | COS (`coo`) | Feed measured telemetry (`skill_reads`, `post_read_failures`); zero writes |
+| Skills curation, PM (`pm_pipe`), `@mooniex` care, partner links | COS (`coo`) | Report measured telemetry; zero writes |
 | Money, budgets, grants, invoices, payouts, broker revenue | CFO (`cfo`) | Report token/quota counts only; zero spend or ledger writes |
 | Code, PR merges, deploys, pipes, DB DDL, shared rules | CTO (`cto`) | Propose schema/fixes via report letters; never merge or run DDL |
 | Daily clips, covers, scripts, posting queues | CMO (`cmo`) | Asynchronous QC findings and 3-JPEG vision checks with CMO |
@@ -42,7 +56,8 @@ alongside T009 Phase 1.
 ## T009 Phase 1 Milestones
 - **8 Jan 2027:** `tools/cawo_log_ingest.py` (counts only, zero chat text) +
   schema proposal for the two rollup tables submitted to CTO BEFORE creation +
-  7-day closed-room rotation dry run with md5 list (live delete requires a CEO card).
+  7-day closed-room rotation dry run with md5 list (live delete requires a CEO card) +
+  separate SQL trigger migration proposal for COS `coo_respawn`/`coo_letter`.
 - **10 Jan 2027:** Nightly `runner_fit` refresh derived from PR merge/CI/commit outcomes.
 - **11 Jan 2027 (Monday):** First weekly AI Workforce scorecard.
 - **14 Jan 2027:** 3-JPEG vision QC and 4 CMO gates coordinated with CMO.

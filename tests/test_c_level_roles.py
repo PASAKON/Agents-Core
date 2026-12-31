@@ -244,6 +244,9 @@ _ALLOWED_SUBSETS = {
     ("tools/discord_voice_bridge.py", ("coo", "cos", "cto", "cmo", "cgo", "cfo")),
     # Exclusion tuple inside tools/agy_permit.py (roles denied lead_magnet_bind / line_group_post).
     ("tools/agy_permit.py", ("cgo", "cfo", "cawo")),
+    # Hub SQL trigger deploy/coo-gate/org_coo_role.sql allows only the 4 peer roles; adding
+    # CAWO waits for its separate trigger migration submitted with the F schema (8 Jan).
+    ("lib/cos_policy.py", ("cto", "cmo", "cgo", "cfo", "coo")),
 }
 _QUOTED_SEQ = re.compile(
     r"[(\[{]\s*((?:[\"'][A-Za-z_ ]+[\"']\s*,\s*){2,}[\"'][A-Za-z_ ]+[\"'])\s*,?\s*[)\]}]")

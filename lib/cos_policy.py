@@ -26,7 +26,7 @@ COS_WORKER_ROLES = ("researcher", "data_analyst", "browser_operator")
 # SomPong may start or resume a missing peer C-level on Contabo (CEO pick #18, 2026-10-26),
 # never itself (mooniex-sompong.service supervises coo). Built from the full 5-role C-level
 # roster minus COS_ROLE so runtime code never carries a partial roster literal.
-COS_RESPAWN_ROLES = tuple(r for r in ("cto", "cmo", "cgo", "cfo", "coo", "cawo") if r != COS_ROLE)
+COS_RESPAWN_ROLES = tuple(r for r in ("cto", "cmo", "cgo", "cfo", "coo") if r != COS_ROLE)
 COS_RESPAWN_HOST = "contabo"
 RESPAWN_WINDOW_S = 10 * 60
 RESPAWN_MAX_PER_WINDOW = 1
@@ -35,7 +35,7 @@ RESPAWN_MAX_PER_THAI_DAY = 3
 # cto, cmo, cgo, cfo, and project_manager only (never coo, ceo, or project_head).
 # Built from the full 5-role C-level roster so runtime code never carries a partial roster literal.
 COS_LETTER_ROLES = tuple(
-    r for r in ("cto", "cmo", "cgo", "cfo", "coo", "cawo") if r != COS_ROLE
+    r for r in ("cto", "cmo", "cgo", "cfo", "coo") if r != COS_ROLE
 ) + ("project_manager",)
 COS_LETTER_KINDS = ("question", "blocker", "report", "fyi")
 COS_LETTER_SUBJECT_MAX = 120

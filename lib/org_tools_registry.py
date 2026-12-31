@@ -1080,6 +1080,17 @@ PH_TOOLS = frozenset({
     "ask_ceo", "ask_run", "ask_run_wait",
 })
 
+# CAWO (CEO Q-20261231-1216-4c21): strict read-only/advisory allow-list applied in
+# both served_names() and _prepare() identically to PH_TOOLS. No task creation,
+# delegation, close/reopen/revert/merge, wiki_write, start_clevel_remote, or report_to_ceo.
+CAWO_MCP_TOOLS = frozenset({
+    "check_collisions", "decide", "get_task", "list_projects",
+    "recall", "reflect", "review_diff", "stats", "send_to_cxo",
+    "wiki_list", "wiki_read", "wiki_search",
+    "read_letter", "list_letters",
+    "ask_ceo", "ask_run_wait",
+})
+
 
 def caller_role() -> str:
     """CXO_ROLE of the session this process serves, lower-cased; "" if unset."""
@@ -1095,10 +1106,14 @@ def served_names(role: str | None = None) -> tuple[str, ...]:
     runners/cto.py and runners/cto_chat.py."""
     from lib import mailbox
     on = mailbox.envelope_on()
-    ph = org_roles.is_project_head(caller_role() if role is None else role)
+    eff_role = caller_role() if role is None else role
+    ph = org_roles.is_project_head(eff_role)
+    cawo = (eff_role or "").strip().lower() == "cawo"
     return tuple(
         s.name for s in REGISTRY
-        if (on or s.name not in ENVELOPE_TOOLS) and not (ph and s.name not in PH_TOOLS)
+        if (on or s.name not in ENVELOPE_TOOLS)
+        and not (ph and s.name not in PH_TOOLS)
+        and not (cawo and s.name not in CAWO_MCP_TOOLS)
     )
 
 # PH tools that act on a task but carry no needs_ownership_check of their own.
@@ -1140,6 +1155,9 @@ def _prepare(spec: ToolSpec, kwargs: dict) -> tuple[str | None, dict]:
     if spec.name not in PH_TOOLS and org_roles.is_project_head(caller_role()):
         return (f"ERROR: {spec.name} is not a Project Head tool (plan §3.2) — "
                 f"send it to your C-level as an ask letter"), merged
+    if spec.name not in CAWO_MCP_TOOLS and caller_role() == "cawo":
+        return (f"ERROR: {spec.name} is not a CAWO tool (Q-20261231-1216-4c21) — "
+                f"send it to the owning C-level as a letter"), merged
     # close_dev checks no owner for anyone; a Project Head may close only its
     # own workers (delegate/reopen get the same rule through is_mine below).
     if spec.name in PH_OWN_TASK_TOOLS and org_roles.is_project_head(caller_role()):
