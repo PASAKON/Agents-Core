@@ -62,6 +62,7 @@ def test_build_policy_minute_classes_label_resolution_and_cos_protection(tmp_pat
         locks_dir=tmp_path / "locks",
         agents_fn=lambda: agents,
         claims_fn=lambda _ld: claims,
+        enforce_live_switch=False,
     )
     assert payload["version"] == 1
     assert payload["default_minutes"] == 60
@@ -77,6 +78,118 @@ def test_build_policy_minute_classes_label_resolution_and_cos_protection(tmp_pat
     loaded = json.loads(out_file.read_text(encoding="utf-8"))
     assert loaded == payload
     assert not list(paseo_home.glob("*.tmp"))
+
+
+def test_part_b_default_off_kill_switch_and_staged_rollout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    paseo_home = tmp_path / "home"
+    paseo_home.mkdir()
+    (paseo_home / "org-coo.json").write_text(json.dumps({"agent": COS_AID}), encoding="utf-8")
+    agents = [
+        {"id": COS_AID, "labels": {"org.role": "coo", "org.sid": "cos1"}},
+        {"id": CTO_AID, "labels": {"org.role": "cto", "org.sid": "cto1"}},
+        {"id": BL_AID, "labels": {"org.role": "project_head", "org.sid": "bl1", "org.project": "BlackLiquidity"}},
+        {"id": DESK_AID, "labels": {"org.role": "project_head", "org.sid": "desk1", "org.project": "CtoDesk"}},
+        {"id": MISC_AID, "labels": {"org.role": "custom_no_policy", "org.sid": "m1"}},
+    ]
+    monkeypatch.setattr(rh, "_default_paseo_agents", lambda: agents)
+
+    # 1. Default OFF (no hibernate-live.json): Paseo as shipped (rooms={}, never=[COS], default 60m).
+    b_off = rh.build_policy_bundle(paseo_home=paseo_home, locks_dir=tmp_path / "locks", agents_fn=lambda: agents, claims_fn=lambda _ld: [])
+    assert b_off["state"]["enabled"] is False
+    assert b_off["policy"]["rooms"] == {}
+    assert b_off["policy"]["default_minutes"] == 60
+    assert b_off["policy"]["never"] == [COS_AID]
+    assert b_off["pending_by_stage"] == {"CtoDesk": 1, "cto": 1, "project_head": 1}
+
+    # 2. Staged rollout via CLI preserves saved_stages while OFF and across kill switch off/on.
+    assert rh.main(["switch", "enable-stage", "CtoTools", "--paseo-home", str(paseo_home), "--state-dir", str(tmp_path)]) == 0
+    assert rh.main(["switch", "enable-stage", "CtoDesk", "--paseo-home", str(paseo_home), "--state-dir", str(tmp_path)]) == 0
+    st_off = rh.read_live_state(paseo_home)
+    assert st_off["enabled"] is False
+    assert st_off["saved_stages"] == ["CtoTools", "CtoDesk"]
+    assert st_off["enabled_stages"] == []
+
+    assert rh.main(["switch", "on", "--paseo-home", str(paseo_home), "--state-dir", str(tmp_path)]) == 0
+    p1 = rh.build_policy_map(paseo_home=paseo_home, locks_dir=tmp_path / "locks", agents_fn=lambda: agents, claims_fn=lambda _ld: [])
+    assert p1["rooms"] == {DESK_AID: {"minutes": 10}}
+    assert p1["never"] == [COS_AID]
+
+    # 3. Adding project_head + cto still keeps never=[COS] only.
+    cfg = rh.load_lifecycle_config()
+    rh.write_live_state_atomic(paseo_home, enabled=True, enabled_stages=["CtoDesk", "project_head", "cto"], cfg=cfg)
+    p2 = rh.build_policy_map(paseo_home=paseo_home, locks_dir=tmp_path / "locks", agents_fn=lambda: agents, claims_fn=lambda _ld: [])
+    assert p2["rooms"] == {DESK_AID: {"minutes": 10}, BL_AID: {"minutes": 15}, CTO_AID: {"minutes": 20}}
+    assert p2["never"] == [COS_AID]
+
+    # 4. COS stage refused explicitly.
+    with pytest.raises(ValueError, match="COS"):
+        rh.write_live_state_atomic(paseo_home, enabled=True, enabled_stages=["coo"], cfg=cfg)
+
+    # 5. `switch off` preserves saved_stages and emits Paseo-as-shipped policy (rooms={}, never=[COS]).
+    assert rh.main(["switch", "off", "--paseo-home", str(paseo_home), "--state-dir", str(tmp_path)]) == 0
+    st_killed = rh.read_live_state(paseo_home, cfg)
+    assert st_killed["kill_switch_active"] is True
+    assert st_killed["saved_stages"] == ["CtoDesk", "project_head", "cto"]
+    assert st_killed["enabled_stages"] == []
+    p3 = rh.build_policy_map(paseo_home=paseo_home, locks_dir=tmp_path / "locks", agents_fn=lambda: agents, claims_fn=lambda _ld: [])
+    assert p3["rooms"] == {}
+    assert p3["never"] == [COS_AID]
+
+
+def test_part_b_probe_harness_verifies_lifecycle_and_refuses_real_rooms(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    locks = tmp_path / "locks"
+    locks.mkdir()
+    probe_sid = "pr0b0001"
+    (locks / f"probe-{probe_sid}.paseo").write_text(DESK_AID, encoding="utf-8")
+
+    # Refuse real CXO/COS/PH rooms.
+    for bad_role, bad_proj in (("coo", ""), ("cto", ""), ("project_head", "BlackLiquidity")):
+        with pytest.raises(ValueError, match="refused"):
+            rh.run_hibernate_probe(probe_sid=probe_sid, probe_role=bad_role, probe_project=bad_proj, locks_dir=locks)
+
+    # Status turns idle on poll 3 before mailbox is drained (0), then drained (1) on poll 4.
+    seq = iter([
+        {"Id": DESK_AID, "Status": "idle", "SessionId": "conv-1"},
+        {"Id": DESK_AID, "Status": "closed", "SessionId": "conv-1"},
+        {"Id": DESK_AID, "Status": "idle", "SessionId": "conv-1"},
+        {"Id": DESK_AID, "Status": "idle", "SessionId": "conv-1"},
+    ])
+    rss_seq = iter([320.5, 40.5])
+    drain_seq = iter([0, 1])
+    tok_seq = iter([1000, 1420])
+    sent = []
+    wakes = []
+    t = [10.0]
+
+    def _clock():
+        return t[0]
+
+    def _wake(sid, text, role):
+        wakes.append((sid, text, role))
+        t[0] += 3.25
+        return {"woke": True, "reloaded": True, "agent_id": DESK_AID, "error": None}
+
+    rep = rh.run_hibernate_probe(
+        probe_sid=probe_sid,
+        probe_role="probe",
+        locks_dir=locks,
+        inspect_fn=lambda _aid: next(seq),
+        rss_mb_fn=lambda _info: next(rss_seq),
+        send_letter_fn=lambda r, s, n: sent.append((r, s, n)),
+        wake_fn=_wake,
+        drain_count_fn=lambda _r, _s, _n: next(drain_seq),
+        tokens_fn=lambda _info: next(tok_seq),
+        clock_fn=_clock,
+        sleep_fn=lambda _dt: None,
+    )
+    assert rep["verdict"] == "pass"
+    assert rep["slept"] is True and rep["woke"] is True
+    assert rep["same_agent_id"] is True and rep["same_conversation"] is True
+    assert rep["letter_read_once"] is True
+    assert rep["ram_freed_mb"] == 280.0
+    assert rep["wake_seconds"] == 3.25
+    assert rep["tokens_per_wake"] == 420
+    assert len(sent) == 1 and len(wakes) == 1
 
 
 def test_build_policy_bad_config_falls_back_and_keeps_cos(tmp_path: Path) -> None:
