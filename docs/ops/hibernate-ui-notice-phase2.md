@@ -44,8 +44,8 @@ staged rollout order, instant kill switch, and throwaway probe harness WITHOUT s
    - `switch enable-stage cto`
 3. Emergency kill switch (takes effect immediately when run via CLI, or on next 5 m timer tick if file touched):
    `bash scripts/hub/org-python.sh -m tools.room_hibernate switch off --paseo-home /opt/mooniex-paseo/home`
-   (creates `<paseo_home>/hibernate-off`, sets `enabled: false`, and atomically writes `room-lifecycle.json`
-   with `rooms: {}` and all org rooms in `never`).
+   (creates `<paseo_home>/hibernate-off`, sets `enabled: false` while preserving `saved_stages`, and atomically writes
+   `room-lifecycle.json` with Paseo-as-shipped defaults: `rooms: {}`, `default_minutes: 60`, and `never` = COS only).
 
 ## Mac Editors
 

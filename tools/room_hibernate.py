@@ -7,7 +7,8 @@ inside the daemon process), reading `<paseo_home>/room-lifecycle.json`.
 Part B safety invariants (off by default):
   - Default OFF: when `<paseo_home>/hibernate-live.json` is missing, invalid, or has
     `enabled: false`, OR when `<paseo_home>/hibernate-off` exists, `build-policy` emits
-    `rooms: {}` and places every non-archived org room (including COS) into `never`.
+    Paseo-as-shipped defaults: `rooms: {}`, `default_minutes: 60`, and `never` = COS only.
+    Rooms with no policy or whose stage is not enabled yet are omitted from `rooms` (60m default).
   - Staged rollout follows `config/room-lifecycle.yaml` `hibernate_order`:
     `CtoTools`, `CtoDesk`, `project_head`, `cfo`, `cgo`, `cmo`, `cto` (plus optional
     `cawo` / `probe`). `coo` (COS) is NEVER allowed to hibernate.
@@ -42,6 +43,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from lib import roles as org_roles  # noqa: E402
 from tools import paseo_ph  # noqa: E402
 
 TH = timezone(timedelta(hours=7))
@@ -51,9 +53,12 @@ MIN_MINUTES = 5
 MAX_MINUTES = 1440
 DEFAULT_LIVE_STATE_FILE = "hibernate-live.json"
 DEFAULT_KILL_SWITCH_FILE = "hibernate-off"
-NEVER_ALLOW_STAGES = frozenset({"coo", "cos"})
-ALLOWED_STAGES_FALLBACK = ("CtoTools", "CtoDesk", "project_head", "cfo", "cgo", "cmo", "cto")
-PROTECTED_ROLES_FROM_PROBE = frozenset({"coo", "cos", "cto", "cmo", "cgo", "cfo", "cawo"})
+NEVER_ALLOW_STAGES = frozenset(org_roles.SINGLETON_ROLES) | {"cos"}
+PROTECTED_ROLES_FROM_PROBE = frozenset(org_roles.c_level_roles()) | {"cos"}
+
+
+def _non_cos_c_level_roles() -> tuple[str, ...]:
+    return tuple(r for r in org_roles.c_level_roles() if r not in NEVER_ALLOW_STAGES)
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _SAFE_BOX_RE = re.compile(r"^[a-z][a-z0-9_]*-[A-Za-z0-9_-]{1,40}$")
 _SAFE_BASENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -112,8 +117,9 @@ def live_state_path(paseo_home: Path) -> Path:
 def allowed_stages(cfg: Mapping[str, Any] | None = None) -> tuple[str, ...]:
     out: list[str] = []
     raw = (cfg or {}).get("hibernate_order")
-    src = raw if isinstance(raw, list) else list(ALLOWED_STAGES_FALLBACK)
-    for item in [*src, "cawo", "probe"]:
+    non_cos = _non_cos_c_level_roles()
+    src = raw if isinstance(raw, list) else ["CtoTools", "CtoDesk", "project_head", *non_cos]
+    for item in [*src, *non_cos, "probe"]:
         s = str(item or "").strip()
         if not s or s.lower() in NEVER_ALLOW_STAGES:
             continue
@@ -133,21 +139,47 @@ def stage_for_room(*, role: str, project: str = "") -> str | None:
         return "probe"
     if r == "project_head":
         return "project_head"
-    if r in ("cfo", "cgo", "cmo", "cto", "cawo"):
+    if r in _non_cos_c_level_roles():
         return r
     return None
 
 
+def _read_saved_stages_best_effort(spath: Path, valid: set[str]) -> list[str]:
+    if not spath.exists() or spath.is_symlink():
+        return []
+    try:
+        raw = json.loads(spath.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(raw, dict) or raw.get("version") != 1:
+        return []
+    raw_stages = raw.get("enabled_stages")
+    if not isinstance(raw_stages, list):
+        return []
+    stages: list[str] = []
+    for item in raw_stages:
+        s = str(item or "").strip()
+        if s in valid and s.lower() not in NEVER_ALLOW_STAGES and s not in stages:
+            stages.append(s)
+    return stages
+
+
 def read_live_state(paseo_home: Path, cfg: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """Fail-closed reader for kill switch and staged live hibernate state (default OFF)."""
+    """Fail-closed reader for kill switch and staged live hibernate state (default OFF).
+
+    `saved_stages` preserves the configured stage list while `enabled` is False or the kill
+    switch is active; `enabled_stages` holds only the currently active stages.
+    """
     eff_home = Path(paseo_home)
     kpath = kill_switch_path(eff_home, cfg)
     spath = live_state_path(eff_home)
     valid = set(allowed_stages(cfg))
+    saved_stages = _read_saved_stages_best_effort(spath, valid)
     if kpath.exists() or kpath.is_symlink():
         return {
             "kill_switch_active": True,
             "enabled": False,
+            "saved_stages": saved_stages,
             "enabled_stages": [],
             "state_file": str(spath),
             "kill_switch_file": str(kpath),
@@ -157,6 +189,7 @@ def read_live_state(paseo_home: Path, cfg: Mapping[str, Any] | None = None) -> d
         return {
             "kill_switch_active": False,
             "enabled": False,
+            "saved_stages": [],
             "enabled_stages": [],
             "state_file": str(spath),
             "kill_switch_file": str(kpath),
@@ -166,6 +199,7 @@ def read_live_state(paseo_home: Path, cfg: Mapping[str, Any] | None = None) -> d
         return {
             "kill_switch_active": False,
             "enabled": False,
+            "saved_stages": [],
             "enabled_stages": [],
             "state_file": str(spath),
             "kill_switch_file": str(kpath),
@@ -177,6 +211,7 @@ def read_live_state(paseo_home: Path, cfg: Mapping[str, Any] | None = None) -> d
         return {
             "kill_switch_active": False,
             "enabled": False,
+            "saved_stages": [],
             "enabled_stages": [],
             "state_file": str(spath),
             "kill_switch_file": str(kpath),
@@ -186,24 +221,18 @@ def read_live_state(paseo_home: Path, cfg: Mapping[str, Any] | None = None) -> d
         return {
             "kill_switch_active": False,
             "enabled": False,
+            "saved_stages": [],
             "enabled_stages": [],
             "state_file": str(spath),
             "kill_switch_file": str(kpath),
             "reason": "state_file_invalid",
         }
-    raw_stages = raw.get("enabled_stages")
-    if not isinstance(raw_stages, list):
-        raw_stages = []
-    stages: list[str] = []
-    for item in raw_stages:
-        s = str(item or "").strip()
-        if s in valid and s.lower() not in NEVER_ALLOW_STAGES and s not in stages:
-            stages.append(s)
     enabled = raw.get("enabled") is True
     return {
         "kill_switch_active": False,
         "enabled": enabled,
-        "enabled_stages": stages if enabled else [],
+        "saved_stages": saved_stages,
+        "enabled_stages": saved_stages if enabled else [],
         "state_file": str(spath),
         "kill_switch_file": str(kpath),
         "reason": "live" if enabled else "disabled",
@@ -392,9 +421,7 @@ def build_policy_bundle(
             continue
         policy = resolve_policy(cfg, role=role, project=project)
         if policy is None:
-            # Unclassified org room: protect when live switch is OFF so stock 60m does not sleep it.
-            if role and not live_active:
-                never.add(aid)
+            # No policy: leave Paseo default 60m behavior untouched (do not add to `never`).
             continue
         if policy.get("always_on") is True:
             never.add(aid)
@@ -408,10 +435,9 @@ def build_policy_bundle(
             rooms_out[aid] = {"minutes": minutes}
             if stage:
                 active_by_stage[stage] += 1
-        else:
-            never.add(aid)
-            if stage:
-                pending_by_stage[stage] += 1
+        elif stage:
+            # OFF / stage not enabled yet: omit from `rooms` so Paseo keeps shipped 60m default.
+            pending_by_stage[stage] += 1
 
     policy_map = {
         "version": 1,
@@ -658,20 +684,25 @@ def run_hibernate_probe(
     wake_res = do_wake(probe_sid, "[New message from probe]", role) or {}
 
     woke = False
+    wake_seconds: float | None = None
     after_wake_info: dict[str, Any] = {}
+    drain_count = 0
     wake_deadline = t_wake0 + max(0.0, float(wake_timeout_s))
     while True:
         cur = do_inspect(aid) or {}
         st = str(cur.get("Status") or cur.get("status") or "").strip().lower()
         if st in ("running", "idle"):
-            woke = True
+            if not woke:
+                woke = True
+                wake_seconds = round(clock_fn() - t_wake0, 3)
             after_wake_info = cur
-            break
+            drain_count = int(do_drain(role, probe_sid, nonce))
+            if drain_count >= 1:
+                break
         if clock_fn() >= wake_deadline:
             break
         sleep_fn(max(0.01, float(poll_interval_s)))
 
-    wake_seconds = round(clock_fn() - t_wake0, 3) if woke else None
     after_aid = str(after_wake_info.get("Id") or after_wake_info.get("id") or aid)
     same_agent_id = (after_aid == aid)
     after_sess = after_wake_info.get("SessionId") or after_wake_info.get("sessionId")
@@ -680,7 +711,6 @@ def run_hibernate_probe(
         if (before_sess is not None and after_sess is not None)
         else None
     )
-    drain_count = int(do_drain(role, probe_sid, nonce))
     letter_read_once = (drain_count == 1)
     tokens_after = do_tokens(after_wake_info) if woke else None
     tokens_per_wake = (
@@ -939,24 +969,24 @@ def main(argv: list[str] | None = None) -> int:
             if args.action == "off":
                 eff_home.mkdir(parents=True, exist_ok=True)
                 kpath.write_text("hibernate-off\n", encoding="utf-8")
-                write_live_state_atomic(eff_home, enabled=False, enabled_stages=st["enabled_stages"], cfg=cfg)
+                write_live_state_atomic(eff_home, enabled=False, enabled_stages=st["saved_stages"], cfg=cfg)
             elif args.action == "on":
                 if st["kill_switch_active"] and not args.clear_kill_switch:
                     raise ValueError("kill switch file exists; pass --clear-kill-switch to turn hibernate on")
                 if args.clear_kill_switch and kpath.exists():
                     kpath.unlink()
-                write_live_state_atomic(eff_home, enabled=True, enabled_stages=st["enabled_stages"], cfg=cfg)
+                write_live_state_atomic(eff_home, enabled=True, enabled_stages=st["saved_stages"], cfg=cfg)
             elif args.action == "enable-stage":
                 if not args.stage:
                     raise ValueError("stage is required for enable-stage")
                 if st["kill_switch_active"]:
                     raise ValueError("kill switch file exists; clear it before enabling a stage")
-                stages = [*st["enabled_stages"], args.stage]
+                stages = [*st["saved_stages"], args.stage]
                 write_live_state_atomic(eff_home, enabled=st["enabled"], enabled_stages=stages, cfg=cfg)
             elif args.action == "disable-stage":
                 if not args.stage:
                     raise ValueError("stage is required for disable-stage")
-                stages = [s for s in st["enabled_stages"] if s != args.stage]
+                stages = [s for s in st["saved_stages"] if s != args.stage]
                 write_live_state_atomic(eff_home, enabled=st["enabled"], enabled_stages=stages, cfg=cfg)
             res = _rebuild_and_write(args.config, eff_home, args.state_dir)
             print(json.dumps({"state": res["state"], "rooms": len(res["policy"]["rooms"]), "never": len(res["policy"]["never"])}, ensure_ascii=False, indent=2))
