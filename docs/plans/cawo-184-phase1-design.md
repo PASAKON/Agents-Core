@@ -59,13 +59,14 @@ Free text cannot land: every text column must match a short token pattern (lette
 ## 2. cawo_log_ingest
 
 Command: `bash scripts/hub/org-python.sh -m tools.cawo_log_ingest --day YYYY-MM-DD [--host H] [--dry-run]`.
-Default is `--dry-run` printing counts; `--write` upserts into the tables above.
+Days are bucketed in **Asia/Bangkok (UTC+7)**. Files whose mtime is before the start of that Bangkok day are skipped without opening.
+Default is `--dry-run` printing counts; `--write` upserts into both rollup tables above.
 
 Reads (read-only, parsed in memory, nothing copied out):
-- Claude Code session logs (jsonl): per assistant message the `usage` block (input, output, cache read, cache write), model name, tool_use and tool_result is_error flags.
-- Codex session logs: token_count events, model, exit codes of tool calls.
-- AGY sessions: state/agy-sessions/*.json and the agy transcript files, same fields where present.
-- Role comes from the session name prefix (cto-, cmo-, project_head-); no content is read to decide it.
+- Claude Code session logs (jsonl): per assistant `message.id` (deduplicated across lines and resumed/forked files, keeping the last line's `usage` block), model name, `tool_use` (deduped by block id) and `tool_result` `is_error` flags (deduped by `tool_use_id`).
+- Codex session logs: `token_count` events (handling `event_msg` wrappers and never double-counting `token_usage_record`), storing `input_tokens - cached_input_tokens` so `input_tokens` excludes cache reads for every runner, reading `cache_write_input_tokens`, model, and exit codes of tool calls.
+- AGY sessions: state/agy-sessions/*.json and the agy transcript files, same fields where present (missing fields stay NULL).
+- Role comes from `state/locks/<role>-<sid>.uuid` mapped by session UUID (fallback: path prefix, else `'unknown'`); no content is read to decide it.
 
 Fields kept: the columns of cawo_usage_daily and nothing else. A message body is never stored, logged or hashed. Fields a runner does not carry stay NULL ("not measured"). `retries` = same tool call repeated after an error within 3 turns, computed by count only. `limit_hits` = count of rate-limit error events (kind only). Every text value is checked against the same pattern as the DDL before the write; a value that fails is replaced by 'unknown' and counted, never stored.
 
