@@ -1,0 +1,35 @@
+# unit	nice	cpu_weight	class	reason
+tailscaled.service	-	2000	priority	RUN-20261231-2224-974f tailnet transport priority
+mooniex-paseo.service	-	1500	priority	RUN-20261231-2224-974f Paseo UI/agent responsiveness
+mooniex-console.service	-	1500	priority	RUN-20261231-2224-974f Console /run API responsiveness
+bl-flow-daemon.service	-	30	priority	RUN-20261231-2224-974f background BL flow worker
+care-counts.service	15	25	batch	read-only LINE counts report for COO
+ceo-deadline-feed.service	15	25	batch	LungNote 24h deadline feed digest
+contabo-invoice-reminder.service	15	25	batch	internal invoice reminder mail to CEO
+escalation-watch.service	15	25	batch	internal session and blocker stall sweep
+exness-group-check.service	15	25	batch	daily read-only Exness rebate group check
+lunar-watch.service	15	25	batch	read-only LuNar error/silence/token report
+node-probe.service	15	25	batch	node health probe sweep
+org-bl-multi-drip.service	15	25	batch	scheduled YT/FB drip upload batch
+org-care-drive-drain.service	15	25	batch	background Drive filing queue drain
+org-cfo-reports.service	15	25	batch	CFO 5-cadence report batch
+org-cgo-daily.service	15	25	batch	CGO daily zero-model analytics pull
+org-cgo-daily-wake.service	15	25	batch	CGO daily wake check after pull
+org-cmo-daily-grant.service	15	25	batch	CMO daily standing grant batch
+org-cmo-daily-grant-cfo.service	15	25	batch	CMO daily CFO digest
+org-cmo-festival-wake.service	15	25	batch	2027 festival calendar prep wake check
+org-coo-gmail-billing-harvest.service	15	25	batch	monthly Gmail billing harvest trigger
+org-coo-reports.service	15	25	batch	COS 5-cadence ops report batch
+org-cos-checkpoint.service	15	25	batch	COS non-family checkpoint dispatcher
+org-cto-friction-audit.service	15	25	batch	CTO daily /run friction audit report
+org-disk-steward.service	15	25	batch	disk hygiene sweep
+org-g2-queue.service	15	25	batch	G2 clip breakdown and transcript batch queue
+org-lunar-daily-audit-card.service	15	25	batch	daily random chat audit /run card
+org-pm-watch.service	15	25	batch	PM worker dynamic watcher sweep
+org-room-lifecycle-map.service	15	25	batch	Paseo room-lifecycle policy map refresh
+org-snapshot.service	15	25	batch	hub ledger snapshot export
+org-worktree-reap.service	15	25	batch	stale worktree sweep
+quota-snapshot.service	15	25	batch	AI provider quota snapshot
+spend-guard.service	15	25	batch	OpenRouter and fal spend check
+tool-value-collect.service	15	25	batch	weekly tool-value metrics collect
+tool-value-report.service	15	25	batch	weekly tool-value report
