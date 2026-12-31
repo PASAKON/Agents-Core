@@ -2068,7 +2068,7 @@ def _plan_lunar_turn_inner(
             facts={"sponsor": meta},
         )
 
-    v = _resolve_vars(private_vars)
+    v = _resolve_vars(private_vars, channel_slug=channel_slug)
     facts = extract_conversation_facts(turns, channel_slug=channel_slug)
     had_admin_turn = any(t.direction == "out" for t in turns)
     greet = "" if had_admin_turn else "สวัสดีครับ "
@@ -2128,12 +2128,12 @@ def _plan_lunar_turn_inner(
     if mpk_sg1 is not None:
         return mpk_sg1
 
-    # 2. Image / Screenshot fallback rule on TikTok DM -> zero-domain typed MT5 / isolated BL LINE ID
+    # 2. Image / Screenshot fallback rule on TikTok DM -> zero-domain typed MT5 / this channel's own LINE ID
     if SCREENSHOT_INTENT_RE.search(peer_text) or (latest_has_image and not facts.intent and not facts.broker):
         line_id = v["line_oa_basic_id"]
         reply = (
             "ในแชท TikTok ส่งรูปไม่ได้ครับ รบกวนพิมพ์เลขบัญชี MT5 หรือข้อความบนหน้าจอแจ้งมาในแชทนี้ได้เลยครับ\n"
-            f"หรือแอดไลน์ไอดี {line_id} ส่งรูปให้แอดมินช่อง Black Liquidity เช็กต่อได้ทันทีครับ"
+            f"หรือแอดไลน์ไอดี {line_id} ส่งรูปให้แอดมินช่อง {ch_defaults['brand_name']} เช็กต่อได้ทันทีครับ"
         )
         return LunarDecision(
             action="reply",
@@ -2144,9 +2144,9 @@ def _plan_lunar_turn_inner(
             facts=facts_summary,
         )
 
-    # 3. Self-identity question ("คุณคือใคร / ชื่ออะไร") — isolated Black Liquidity admin persona
+    # 3. Self-identity question ("คุณคือใคร / ชื่ออะไร") — this channel's own admin persona
     if SELF_ID_RE.search(peer_text):
-        reply = "ผมเป็นแอดมินช่อง Black Liquidity ครับ ดูแลเรื่องสิทธิ์คืนค่าสเปรด การตั้งค่าพอร์ต และห้องวงในของช่องครับ"
+        reply = f"ผมเป็นแอดมินช่อง {ch_defaults['brand_name']} ครับ ดูแลเรื่องสิทธิ์คืนค่าสเปรด การตั้งค่าพอร์ต และห้องวงในของช่องครับ"
         return LunarDecision(
             action="reply",
             stage="self_identity",

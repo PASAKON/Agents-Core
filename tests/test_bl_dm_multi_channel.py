@@ -257,3 +257,20 @@ def test_build_browser_uses_channel_defaults_when_cli_flags_omitted(tmp_path: Pa
     assert browser.self_handle == "fake_acct"
     assert browser.state_dir == fake.state_dir
     assert browser.lock_purpose == "fake_acct_dm:probe"
+
+
+@pytest.mark.parametrize(
+    "peer_text",
+    ["ส่งรูปหน้าจอให้ดูได้ไหมครับ", "คุณคือใครครับ", "ชื่ออะไรครับ", "ส่งสลิปให้ดูได้ไหม"],
+)
+def test_mypasakon_replies_never_name_another_channel(peer_text: str) -> None:
+    """31 Dec 2026: the first live @mypasakon DM told a customer we were 'แอดมินช่อง Black Liquidity'."""
+    from tools.bl_dm.lunar import plan_lunar_turn
+
+    messages = [{"direction": "in", "text": peer_text, "is_text": True}]
+    mpk = plan_lunar_turn(messages, channel_slug="mypasakon").reply_text
+    bl = plan_lunar_turn(messages, channel_slug="black_liquidity").reply_text
+    assert "ช่อง MYPASAKON" in mpk
+    assert "black liquidity" not in mpk.lower()
+    assert "@484hmkqs" not in mpk
+    assert "ช่อง Black Liquidity" in bl
