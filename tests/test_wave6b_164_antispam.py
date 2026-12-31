@@ -432,36 +432,54 @@ def test_lunar_historical_replay_160_kwonly_folder() -> None:
 def test_runcard_friction_audit_placeholders_pg_and_sqlite(monkeypatch: pytest.MonkeyPatch) -> None:
     executed: list[tuple[str, tuple[Any, ...]]] = []
 
-    class _FakeCursor:
-        description = [("id",), ("from_role",), ("from_session",), ("to_role",), ("to_session",), ("body",), ("created_at",)]
+    class _FakeDbPgCursor:
+        """Matches lib.db_pg cursor contract (no .description attribute; accepts ? via wrapper)."""
 
+        def fetchall(self) -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": 1,
+                    "from_role": "coo",
+                    "from_session": "s1",
+                    "to_role": "cto",
+                    "to_session": "s2",
+                    "body": "test",
+                    "created_at": "2026-12-30T00:00:00Z",
+                }
+            ]
+
+    class _FakeSqliteCursor:
         def fetchall(self) -> list[tuple[Any, ...]]:
             return [(1, "coo", "s1", "cto", "s2", "test", "2026-12-30T00:00:00Z")]
 
     class _FakeConn:
-        def execute(self, sql: str, params: tuple[Any, ...]) -> _FakeCursor:
-            executed.append((sql, params))
-            return _FakeCursor()
+        mode = "pg"
 
-    _FakeConn.__module__ = "psycopg.connection"
+        def execute(self, sql: str, params: tuple[Any, ...]) -> Any:
+            executed.append((sql, params))
+            return _FakeDbPgCursor() if self.mode == "pg" else _FakeSqliteCursor()
+
+    conn = _FakeConn()
 
     @contextmanager
-    def _pg_get_conn(readonly: bool = True):
-        yield _FakeConn()
+    def _fake_get_conn(readonly: bool = True):
+        yield conn
 
     import lib.db as hub_db
 
-    monkeypatch.setattr(hub_db, "get_conn", _pg_get_conn)
+    monkeypatch.setattr(hub_db, "get_conn", _fake_get_conn)
     rows, missing = friction.load_hub_letters(since_iso="2026-12-23T00:00:00Z")
     assert missing == []
     assert len(rows) == 1
-    assert "%s" in executed[0][0]
-    assert "?" not in executed[0][0]
+    assert rows[0]["from_role"] == "coo"
+    assert "?" in executed[0][0]
+    assert "%s" not in executed[0][0]
 
     executed.clear()
-    _FakeConn.__module__ = "sqlite3"
+    conn.mode = "sqlite"
     rows_sq, missing_sq = friction.load_hub_letters(since_iso="2026-12-23T00:00:00Z")
     assert missing_sq == []
     assert len(rows_sq) == 1
+    assert rows_sq[0]["from_role"] == "coo"
     assert "?" in executed[0][0]
     assert "%s" not in executed[0][0]
