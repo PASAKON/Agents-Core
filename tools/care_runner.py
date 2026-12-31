@@ -2157,6 +2157,7 @@ def run_hourly_batch(
     read_oa_fn: Callable[..., dict[str, Any]] = care_inbox.read_oa_chat_local,
     screenshot_fn: Callable[..., str] | None = None,
     spend_handoff_sender: Callable[[str], Any] | None = None,
+    follow_sync_fn: Callable[..., dict[str, Any]] | None = None,
     clock_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
 ) -> dict[str, Any]:
     profile = get_channel_profile(account_slug)
@@ -2224,6 +2225,19 @@ def run_hourly_batch(
                         )
         live_send = live_send and outbox.get_flag(care_outbox.SENDER_ENABLED_FLAG) != "false"
         _ensure_auxiliary_tables(conn)
+        from lib.care import follow_events
+
+        eff_follow_sync = follow_sync_fn if follow_sync_fn is not None else follow_events.sync_follow_events_for_account
+        try:
+            eff_follow_sync(
+                conn,
+                outbox=outbox,
+                account_slug=profile.account_slug,
+                crm_store=_load_default_crm_store(),
+                now_utc=now_utc,
+            )
+        except Exception as exc:  # noqa: BLE001 -- never block chat loop or log user ids
+            print(f"[follow-events] sync skipped account={profile.account_slug} err={type(exc).__name__}", file=sys.stderr)
         pending_outbox = outbox.pending()
         active_standby_now = list_active_care_standby(conn, now_utc=now_utc)
         skip_oa_when_webhook_healthy = (
@@ -2661,6 +2675,26 @@ def run_hourly_batch(
                             )
 
             # Arm 15m sliding / 60m hard-cap Gear-2 standby on active replies; exit immediately on escalation or closing!
+            from lib.care import follow_events
+
+            parsed_msg_dts = [
+                dt for dt in (_parse_iso_utc(str(r.get("created_at") or "")) for r in crows) if dt is not None
+            ]
+            if parsed_msg_dts:
+                try:
+                    follow_events.record_follow_state(
+                        conn,
+                        account_slug=profile.account_slug,
+                        line_user_id=cid,
+                        state="message",
+                        event_at=max(parsed_msg_dts),
+                        now_utc=now_utc,
+                    )
+                except Exception as exc:  # noqa: BLE001 -- never interrupt reply/standby or log user ids
+                    print(
+                        f"[follow-events] message state skipped account={profile.account_slug} err={type(exc).__name__}",
+                        file=sys.stderr,
+                    )
             reset_care_followup(conn, customer_id=cid, now_utc=now_utc)
             standby_until = None
             if applied.get("status") == "reply":
@@ -3046,6 +3080,7 @@ def run_line_oa_followup_batch(
     max_per_run: int = 5,
     crm_store: Any | None = None,
     case_dirs: Sequence[Path] | None = None,
+    follow_sync_fn: Callable[..., dict[str, Any]] | None = None,
     clock_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
 ) -> dict[str, Any]:
     """LINE OA +24h and +48h auto follow-up (`max 2`, hard stop at 2, reset to 0 on customer reply).
@@ -3074,7 +3109,21 @@ def run_line_oa_followup_batch(
     suppressed: list[dict[str, Any]] = []
     sync_res: dict[str, Any] = {"checked": 0, "synced": 0, "matched": []}
     try:
+        from lib.care import follow_events
+
         _ensure_auxiliary_tables(conn)
+        follow_events.ensure_follow_state_tables(conn)
+        eff_follow_sync = follow_sync_fn if follow_sync_fn is not None else follow_events.sync_follow_events_for_account
+        try:
+            eff_follow_sync(
+                conn,
+                outbox=outbox,
+                account_slug=profile.account_slug,
+                crm_store=eff_crm_store,
+                now_utc=now_utc,
+            )
+        except Exception as exc:  # noqa: BLE001 -- never break followup batch or log user ids
+            print(f"[follow-events] sync skipped account={profile.account_slug} err={type(exc).__name__}", file=sys.stderr)
         sync_res = sync_verified_care_followups(conn, crm_store=eff_crm_store, case_dirs=case_dirs, now_utc=now_utc)
         _v_ids, _v_names, crm_last_out_by_id, crm_last_out_by_name = _read_crm_verified_and_last_out(eff_crm_store)
         live_enabled = live_send and outbox.get_flag(care_outbox.SENDER_ENABLED_FLAG) != "false"
@@ -3167,6 +3216,14 @@ def run_line_oa_followup_batch(
                 )
                 continue
             if norm_name and norm_name in sib_has_hold:
+                continue
+            if any(
+                follow_events.is_line_user_blocked(conn, account_slug=profile.account_slug, line_user_id=scid)
+                for scid in group_cids
+            ):
+                suppressed.append(
+                    {"customer_id": cid, "display_name": dname, "followup_count": fu_cnt, "action": "suppressed_line_unfollow"}
+                )
                 continue
             # Sibling follow-up cap: if ANY row sharing this normalized display_name reached >=2, cap & suppress all.
             if norm_name and sib_max_fu.get(norm_name, 0) >= 2:
@@ -3383,6 +3440,12 @@ def run_line_oa_followup_batch(
                 checked.append({**item, "action": "would_followup", "stage": stage_tag, "text": text})
                 continue
 
+            from lib.care import follow_events as _follow_events_chk
+
+            if _follow_events_chk.is_line_user_blocked(conn, account_slug=profile.account_slug, line_user_id=cid):
+                checked.append({**item, "action": "suppressed_line_unfollow"})
+                continue
+
             idem = care_outbox.make_idempotency_key(
                 profile.channel_basic_id,
                 cid,
@@ -3401,6 +3464,7 @@ def run_line_oa_followup_batch(
                     reply_token=None,
                     channel_basic_id=profile.channel_basic_id,
                 )
+                _follow_events_chk.mark_followup_outbox(conn, out_id, now_utc=now_utc)
             except OutboundFactsBlockedError as exc:
                 notify_enqueue_blocked(
                     "care_runner_followup",

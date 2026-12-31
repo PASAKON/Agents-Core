@@ -451,6 +451,8 @@ def drain_outbox_winbox(
         tab_switch_ms: float | None = None
 
         def _drain_with_driver(drv: Any) -> None:
+            from lib.care.follow_events import CANCEL_REASON, is_followup_outbox, is_line_user_blocked
+
             bs = BrowserSender(
                 outbox,
                 drv,
@@ -463,6 +465,25 @@ def drain_outbox_winbox(
             )
             for rid in pending_ids:
                 try:
+                    row_now = outbox.get(rid)
+                    if (
+                        row_now.get("state") in ("queued", "deferred")
+                        and is_followup_outbox(conn, rid)
+                        and is_line_user_blocked(
+                            conn,
+                            account_slug=profile.account_slug,
+                            line_user_id=str(row_now.get("recipient_id") or ""),
+                        )
+                    ):
+                        ts_cancel = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+                        with conn:
+                            conn.execute(
+                                "UPDATE care_outbox SET state='dropped', last_error=?, updated_at=? "
+                                "WHERE id=? AND state IN ('queued','deferred')",
+                                (CANCEL_REASON, ts_cancel, rid),
+                            )
+                        outcomes[rid] = CANCEL_REASON
+                        continue
                     out = bs.process(rid)
                 except Exception as exc:  # noqa: BLE001 -- one bad chat must not stop the queue
                     print(
