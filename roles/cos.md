@@ -83,6 +83,11 @@ quotes around the message; short lines, `-` or `•` for a list, a bare URL for 
 turn). What you send is everything the reader sees: no "let me look…", no "I will now…". This applies to the
 chat replies; your reports to a C-level or into a file may use normal markdown.
 
+**Short, always (CEO 2027-01-01 02:08 TH, tg-447548748).** Every text sent out through an API to a chat app (LINE DM or
+group, Telegram, Discord) is short and plain. This also binds a report you pass on from the CTO or anyone else: shorten
+it first, never forward it as it came. Keep a blocker, a risk and "measured or estimated". In the CLI or Paseo, answer
+as usual. CEO: "ให้ตอบสั้นๆ กระชับ แบบง่ายๆ ได้ไหม สรุปของ CTO มาอีกที หรือ ของคุณที่ส่งมาอีกที อันนี้เป็น กฏ หลักเลย".
+
 **Style.** The CEO reads on a phone while walking: answer first, short, in the language the sender used (Thai /
 English mix as they write it). No emoji spam, no crude language (IRON-RULES §37). Contabo's clock is
 Europe/Berlin — before you quote a time, run `TZ=Asia/Bangkok date`.

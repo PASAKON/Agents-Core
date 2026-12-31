@@ -8,6 +8,7 @@ created_by: agent
 author: {role: cmo, date: "2026-12-07"}
 improved_by:
   - {role: cmo, date: "2026-12-18", what: "CEO ruling 2026-12-18 00:24 TH: HARD Rule 7 — across ALL channels, zero links/partner codes in video, editing, or speech (say only 'เดี๋ยวแอดมินส่งให้'); zero links in comments/captions/public posts except Linktree; send links strictly in 1-on-1 private Inbox AND only when the User asks"}
+  - {role: cto, date: "2027-01-01", what: "CEO ruling 2027-01-01 02:08 TH: HARD Rule 8 - API chat messages (LINE, Telegram, Discord) are short and plain; CLI and Paseo unchanged"}
 aka: []
 ---
 
@@ -59,8 +60,15 @@ Binds every session and worker (`CMO`, `CTO`, `COS`, `CFO`, `CGO`, `PH`, `care`,
      3. **1-on-1 Private Inbox ONLY, AND strictly when the User asks (`เมื่อ User ขอ เท่านั้น`):** Deliver signup/partner-change links or partner codes **only** inside 1-on-1 private Inbox (DM / LINE OA private chat), and **only** after the user explicitly asks for it (never push links unsolicited).
    **Why hard:** evergreen content longevity & compliance/attribution safety — links and campaigns change over time (putting or speaking a link makes clips go stale), and keeping links strictly inside reactive 1-on-1 private Inbox prevents direct public attribution back to us (CEO 2026-12-18: *"กฏสำคัญเราจะไม่ ใส่ลิ้งใน คลิปหรือการตัดต่อและจะไม่พูดด้วย จะบอกแต่ว่าเดี่ยวแอดมิน ส่งให้ เพราะ ลิ้งอาจจะเปลื่ยนในอนาคต คลิปจะได้ไม่เก่าไปตามการเวลา และ ป้องกัน การ อ้างอิงมาถึงเราด้วย นะไม่ว่าจะช่องไหน เราจะส่งให้แค่ ใน Inbox ส่วนตัวเท่านั้น เมื่อ User ขอ เท่านั้น ... COment หรือ สารณะ จะ ไม่มี ยกเว้นแค่ ลิ้ง Tree"*).
 
+8. **HARD - Chat messages sent through an API are short and plain (CEO ruling 2027-01-01).**
+   - Applies to every session, bot and tool that sends to LINE (DM or group), Telegram, Discord or any chat app outside our own platform, including a summary passed on from another C-level.
+   - Answer first, in words a reader on a phone understands at once. Cut the background; keep a blocker, a risk, and whether a number is measured or estimated. Offer the detail on request.
+   - Does not apply to the CLI or Paseo, where replies keep their normal form.
+   **Why hard:** the CEO called it a main rule ("กฏ หลักเลย") for everything that reaches him or a group outside the platform.
+
 ## When the CEO changes a rule
 
+- **2027-01-01 02:08 TH (CEO, Telegram tg-447548748, relayed by COS):** *"เวลาคุยกับฉันใน Line หรือ Telegrams หรือในกลุ่ม ให้ตอบสั้นๆ กระชับ แบบง่ายๆ ได้ไหม สรุปของ CTO มาอีกที หรือ ของคุณที่ส่งมาอีกที อันนี้เป็น กฏ หลักเลย"*; *"Line กลุ่ม Telegram หรือ Discord หรือที่ไหนก็ได้ที่เป็นนอก Platform แล้วต้องส่ง API ออกมาหา"*; *"ถ้าอยู่ใน CLI ปกติตอบ ตามปกติได้เลย"* → Rule 8.
 - **2026-12-18 (CEO, in CMO AGY session `#356efc81` / `#e785343f`):** *"กฏสำคัญเราจะไม่ ใส่ลิ้งใน คลิปหรือการตัดต่อและจะไม่พูดด้วย จะบอกแต่ว่าเดี่ยวแอดมิน ส่งให้ เพราะ ลิ้งอาจจะเปลื่ยนในอนาคต คลิปจะได้ไม่เก่าไปตามการเวลา และ ป้องกัน การ อ้างอิงมาถึงเราด้วย นะไม่ว่าจะช่องไหน เราจะส่งให้แค่ ใน Inbox ส่วนตัวเท่านั้น เมื่อ User ขอ เท่านั้น ... COment หรือ สารณะ จะ ไม่มี ยกเว้นแค่ ลิ้ง Tree"*
 - **2026-12-07 (CEO, in CMO AGY session `#356efc81` / `#e785343f`):** *"Update เป็น Skill + Rules และเริ่มบังคับใช้ ทุกช่องย้อนหลัง และต่อจากนี้เป็นต้นไป และ หมั่น Update MoonieX Human Voice and Brand ได้เสมอ AI สามารถ เสนอได้ว่าควร Update อันไหนบ้าง เพื่อให้ MoonieX Human VOice ทำงานได้ เป็นปัจจุบันและทันสมัยที่สุด และ ครอบคลุมในทุกๆ project หรือ product ที่เรามี ฝากดูแลต่อด้วย"*
 - **2026-10-26 (CEO):** *"เราไม่ใช้ <<>> กันใน ภาษาไทย นะ"* and *"ไม่ใช่ว่าคุณต้องปลอมเป็นมนุษย์ แต่ อยากให้ มนุษย์ด้วยกันอ่านแล้ว เข้าใจ สิ่งที่จะสื่อสารมากกว่า AI เขียน"*
