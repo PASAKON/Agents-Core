@@ -34,6 +34,7 @@ Input: Client/broker campaign brief (PDF/images/text), client revision notes, or
    - Raise a CardRun v2 Question Card (`tools/ask_run.py ask --project "<CHANNEL>" --lane "cmo" ...`) proposing the `N` canonical folder paths:
      `ALL DRAFT/<CHANNEL>/<CLIENT> [1..N] | <Topic>/` (`Script`, `Audio/`, `AI Drafts/`, `Finals/`, `_MANIFEST.json`).
    - Once approved: create the `N` folders + 3 subfolders (`Audio/`, `AI Drafts/`, `Finals/`), move each Google Doc from `UNKNOWN` into its folder and rename it `Script` (**preserving the exact same `doc_id` and share URL**), upload MD5-verified `_MANIFEST.json`, and update `CXO_Knowledge_GDrive_FolderMap` (tree + ID table) in the same turn.
+   - Set the client's view-only link on each of the `N` folders yourself: `ALL DRAFT` gives none since 2026-12-31 (CEO `Q-20261231-1028-77e9`: clients review, view only). `POST https://www.googleapis.com/drive/v3/files/<folder_id>/permissions` with `{"type":"anyone","role":"reader","allowFileDiscovery":false}`; never `writer`, never on the channel folder or `ALL DRAFT`. Before a `client_copy` card goes out, open every link in it without a Google login (`curl -sL -o /dev/null -w '%{http_code} %{url_effective}' <link>`): `200` on `drive.google.com` or `docs.google.com` is good; `401` or `accounts.google.com` means the client cannot see it.
 
 3. **Apply Client Revisions In-Place (Round 2+)**
    - When the client sends revision feedback (e.g., adding a feature highlight, exact LINE CTA, or live-review shots):
