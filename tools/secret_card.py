@@ -8,6 +8,7 @@ import sys
 
 
 HELPER = Path(__file__).with_name("infisical_setup.py")
+ALLOWED_PATHS = ("/", "/discord-voice")
 
 
 def metadata(item):
@@ -25,6 +26,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project")
     parser.add_argument("env")
+    parser.add_argument("--path", default="/", choices=ALLOWED_PATHS,
+                        help="Infisical folder path (allowed: / or /discord-voice)")
     parser.add_argument("--meta", action="append", type=metadata, default=[])
     parser.add_argument("--comment", help="purpose required by the helper for new secrets")
     args = parser.parse_args(argv)
@@ -57,6 +60,8 @@ def main(argv=None):
     failed = False
     for key, value in secrets:
         command = [sys.executable, str(HELPER), "put", args.project, args.env, key, "--stdin"]
+        if args.path != "/":
+            command.extend(["--path", args.path])
         for item in args.meta:
             command.extend(["--meta", item])
         if args.comment is not None:
