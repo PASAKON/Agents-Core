@@ -83,3 +83,14 @@ def test_list(hub, capsys):
     assert json.loads(capsys.readouterr().out) == dict(runner="codex")
     assert "ORDER BY ts, id" in calls[0][0]
     assert calls[0][1] == ("runner_fit", "2026-10-13")
+
+    assert fit.main(["list", "--since", "2026-10-13", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == [dict(runner="codex")]
+
+    conn.execute = lambda sql, params: SimpleNamespace(
+        fetchall=lambda: [dict(kind="status_in_progress", ts="2026-10-13T12:00:00Z", payload="SECRET_NEVER_SHOWN")]
+    )
+    assert fit.main(["status-events", "task-12345678", "--json"]) == 0
+    se_out = json.loads(capsys.readouterr().out)
+    assert se_out == [{"kind": "status_in_progress", "ts": "2026-10-13T12:00:00Z"}]
+    assert "SECRET_NEVER_SHOWN" not in json.dumps(se_out)

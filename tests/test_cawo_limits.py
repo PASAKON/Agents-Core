@@ -45,6 +45,7 @@ def test_agy_permit_exhaustive_allow_list_for_cawo() -> None:
         "portfolio": {"show", "report", "monitor", "eta-stats"},
         "ask_run": {"ask", "wait", "list", "tail", "cancel"},
         "cgo_experiments": {"list", "due"},
+        "runner_fit": {"list", "status-events"},
     }
     assert agy_permit.CAWO_TOOLS == expected_tools
 
@@ -91,6 +92,7 @@ def test_agy_permit_exhaustive_allow_list_for_cawo() -> None:
     ["-m", "tools.portfolio", "block", "x"],
     ["-m", "tools.portfolio", "decided", "x"],
     ["-m", "tools.runner_fit", "task", "t1"],
+    ["-m", "tools.runner_fit", "manual", "--runner", "agy", "--job", "code", "--result", "pass"],
     ["-m", "tools.session_status", "close", "--role", "cto"],
     ["-m", "tools.mooniex_poster", "submit", "x"],
     ["-m", "tools.client_copy_card", "x"],
