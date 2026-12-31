@@ -241,3 +241,31 @@ def test_missing_private_meta_fails_closed(tmp_path: Path):
             private_meta_path=tmp_path / "does-not-exist.json",
             pdf_renderer=_fake_pdf_renderer,
         )
+
+
+def test_sponsor_query_reaches_postgres_with_two_placeholders(monkeypatch: pytest.MonkeyPatch):
+    """lib.db escapes a literal %s, so the SQL must use '?' (a %s query failed on the hub and read as table_unavailable)."""
+    from contextlib import contextmanager
+
+    from lib import db, db_pg
+
+    seen: list[tuple[str, tuple]] = []
+
+    class _Conn:
+        def execute(self, sql: str, params: tuple = ()):  # same translation as the hub connection
+            seen.append((db_pg._translate(sql, has_params=bool(params)), tuple(params)))
+            return self
+
+        def fetchall(self) -> list:
+            return []
+
+    @contextmanager
+    def _fake_conn(**_: object):
+        yield _Conn()
+
+    monkeypatch.setenv("ORG_DB_URL", "postgresql://unused")
+    monkeypatch.setattr(db, "get_conn", _fake_conn)
+    data, missing = cfo._collect_sponsor_deals(date(2027, 1, 1), date(2027, 1, 31))
+    assert data == {"paid": [], "ar": []} and missing == []
+    for sql, params in seen:
+        assert sql.replace("%%", "").count("%s") == len(params)

@@ -336,7 +336,7 @@ def _collect_sponsor_deals(
                        wht_amount, quoted_currency, paid_at
                 FROM public.sponsor_deals
                 WHERE status = 'PAID_RECOGNIZED'
-                  AND (paid_at AT TIME ZONE 'Asia/Bangkok')::date BETWEEN %s AND %s
+                  AND (paid_at AT TIME ZONE 'Asia/Bangkok')::date BETWEEN ? AND ?
                 ORDER BY paid_at, quote_no
                 """,
                 (start.isoformat(), end.isoformat()),
