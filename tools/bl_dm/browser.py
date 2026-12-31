@@ -897,6 +897,17 @@ class BlDmBrowser:
             except Exception:
                 pass
 
+    @staticmethod
+    def _bound_page_timeouts(page: Any) -> None:
+        """Apply tight Playwright default timeouts on live CDP pages (no-op on minimal test stubs)."""
+        for method, ms in (("set_default_timeout", 15_000), ("set_default_navigation_timeout", 25_000)):
+            fn = getattr(page, method, None)
+            if callable(fn):
+                try:
+                    fn(ms)
+                except Exception:
+                    pass
+
     def _ensure_page(self) -> Any:
         """Connect to the Browser Home and pick the tab: the messages page when it is already open,
         else any tiktok.com tab, else the first. NEVER blind `pages[0]` (a stray tab would be driven)."""
@@ -915,6 +926,7 @@ class BlDmBrowser:
             if self.own_tab:
                 self.page = ctx.new_page()
                 self._own_page = True
+                self._bound_page_timeouts(self.page)
                 self._bring_to_front_safe(self.page)
                 return self.page
             pages = list(getattr(ctx, "pages", None) or [])
@@ -923,6 +935,7 @@ class BlDmBrowser:
                     try:
                         if want in (page.url or ""):
                             self.page = page
+                            self._bound_page_timeouts(self.page)
                             self._bring_to_front_safe(page)
                             return page
                     except Exception:
@@ -933,10 +946,12 @@ class BlDmBrowser:
             ]
             if non_studio:
                 self.page = non_studio[0]
+                self._bound_page_timeouts(self.page)
                 self._bring_to_front_safe(self.page)
                 return self.page
             self.page = ctx.new_page()
             self._own_page = True
+            self._bound_page_timeouts(self.page)
             self._bring_to_front_safe(self.page)
             return self.page
         except Exception:
@@ -1000,7 +1015,14 @@ class BlDmBrowser:
         if _is_login_url(url):
             raise SignedOut(f"Browser Home is on a login page ({urlsplit(url).path})")
         try:
-            body = self.page.inner_text("body")[:4000]
+            body_loc = self.page.locator("body") if callable(getattr(self.page, "locator", None)) else None
+            if body_loc is not None and callable(getattr(body_loc, "inner_text", None)):
+                try:
+                    body = body_loc.inner_text(timeout=4000)[:4000]
+                except TypeError:
+                    body = body_loc.inner_text()[:4000]
+            else:
+                body = self.page.inner_text("body")[:4000]
         except Exception:
             return
         if _VERIFY_RE.search(body):
@@ -1103,7 +1125,10 @@ class BlDmBrowser:
         raise StepFailed("click on the dm_send control did not happen (SVG fallback exhausted)")
 
     def _goto(self, url: str) -> None:
-        self.page.goto(url, wait_until="domcontentloaded")
+        try:
+            self.page.goto(url, wait_until="domcontentloaded", timeout=25_000)
+        except TypeError:
+            self.page.goto(url, wait_until="domcontentloaded")
         self._wait()
         self._guard_page()
         self._chat = {}                     # a new document: the chat frame must be resolved again
@@ -1145,10 +1170,27 @@ class BlDmBrowser:
     def _resolve_chat_root(self) -> Any:
         """The scope holding every dm_* selector: the chat IFRAME, else the page (older layout).
 
-        Both routes the CTO named: ``page.frame_locator(...)`` first (it auto-waits and survives a
-        re-skin), then a scan of ``page.frames`` for a frame whose url is the chat url.
-        """
+        Prefer a real `Frame` from `page.frames` (which exposes `.evaluate()` directly for ~5ms
+        census reads), falling back to `page.frame_locator(...)` before `page.frames` populates."""
         page = self.page
+        top = str(getattr(page, "url", "") or "")
+        for frame in list(getattr(page, "frames", None) or []):
+            try:
+                url = str(getattr(frame, "url", "") or "")
+                if url and url != top and is_chat_frame_url(url) and frame.locator("body").count() > 0:
+                    matched_sel = "page.frames by url"
+                    if callable(getattr(page, "locator", None)):
+                        for selector in SEL["chat_frame"]:
+                            try:
+                                if page.locator(selector).count() > 0:
+                                    matched_sel = selector
+                                    break
+                            except Exception:
+                                continue
+                    self._chat_frame_selector = matched_sel
+                    return frame
+            except Exception:
+                continue
         if getattr(page, "frame_locator", None) is not None:
             for selector in SEL["chat_frame"]:
                 try:
@@ -1158,15 +1200,6 @@ class BlDmBrowser:
                         return frame
                 except Exception:
                     continue
-        top = str(getattr(page, "url", "") or "")
-        for frame in list(getattr(page, "frames", None) or []):
-            try:
-                url = str(getattr(frame, "url", "") or "")
-            except Exception:
-                continue
-            if url and url != top and is_chat_frame_url(url):
-                self._chat_frame_selector = "page.frames by url"
-                return frame
         self._chat_frame_selector = ""
         return page
 
@@ -1174,10 +1207,10 @@ class BlDmBrowser:
         """How many nodes carry each data-e2e value inside `scope`. Attribute values and counts
         ONLY — this is a selector census, so no message text ever enters it.
 
-        Uses a single in-page JS `querySelectorAll('[data-e2e]')` evaluation (~5ms) instead of
-        hundreds of per-node Playwright `nth(i).get_attribute(...)` RPCs (which stall 30s/node when
-        React re-renders while switching to Message requests). Falls back to locator scan only for
-        offline test stubs without `.evaluate`."""
+        Uses a single in-page JS `querySelectorAll('[data-e2e]')` evaluation (~5ms) on `Page`/`Frame`
+        OR on `FrameLocator.locator(':root')` instead of hundreds of per-node Playwright
+        `nth(i).get_attribute(...)` RPCs (which stall 30s/node when React re-renders). Falls back
+        to a bounded fast-timeout locator scan only for offline test stubs without `.evaluate`."""
         eval_fn = getattr(scope, "evaluate", None)
         if callable(eval_fn):
             try:
@@ -1200,17 +1233,34 @@ class BlDmBrowser:
                     return out_fast
             except Exception:
                 pass
+        elif callable(getattr(scope, "locator", None)):
+            try:
+                root_loc = scope.locator(":root")
+                root_eval = getattr(root_loc, "evaluate", None)
+                if callable(root_eval):
+                    vals = root_eval(
+                        "(el, maxN) => [...el.querySelectorAll('[data-e2e]')]"
+                        ".slice(0, Number(maxN || 500))"
+                        ".map(n => n.getAttribute('data-e2e'))"
+                        ".filter(Boolean)",
+                        CENSUS_MAX,
+                    )
+                    if isinstance(vals, list):
+                        out_loc: dict[str, int] = {}
+                        for v in vals:
+                            if isinstance(v, str) and v:
+                                out_loc[v] = out_loc.get(v, 0) + 1
+                        return out_loc
+            except Exception:
+                pass
         try:
             nodes = scope.locator("[data-e2e]")
-            count = min(nodes.count(), CENSUS_MAX)
+            count = min(nodes.count(), 80)
         except Exception:
             return {}
         out: dict[str, int] = {}
         for i in range(count):
-            try:
-                value = nodes.nth(i).get_attribute("data-e2e")
-            except Exception:
-                continue
+            value = _fast_attr(nodes.nth(i), "data-e2e", timeout_ms=400)
             if value:
                 out[value] = out.get(value, 0) + 1
         return out
@@ -1300,8 +1350,8 @@ class BlDmBrowser:
             for i in range(min(nodes.count(), 8)):
                 element = nodes.nth(i)
                 out.append({
-                    "src": str(element.get_attribute("src") or "")[:200],
-                    "title": str(element.get_attribute("title") or "")[:60],
+                    "src": _fast_attr(element, "src", timeout_ms=1500)[:200],
+                    "title": _fast_attr(element, "title", timeout_ms=1500)[:60],
                 })
         except Exception:
             return out

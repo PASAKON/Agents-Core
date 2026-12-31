@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import html
 import json
+import logging
 import random
 import re
 import sys
@@ -801,6 +802,12 @@ def select_or_open_oa_tab(
     return created, True
 
 
+_SILENT_WS_LOGGER = logging.getLogger("mooniex.cdp_probe.silent_ws")
+_SILENT_WS_LOGGER.addHandler(logging.NullHandler())
+_SILENT_WS_LOGGER.propagate = False
+_SILENT_WS_LOGGER.setLevel(logging.CRITICAL)
+
+
 def _probe_cdp_page_responsive(ws_url: str, *, timeout_s: float = 1.5) -> bool:
     """Return False ONLY when a page's CDP WebSocket connects or stalls and fails `Runtime.evaluate('1')`
     within `timeout_s` (detecting frozen background renderers that hang Playwright `connect_over_cdp`)."""
@@ -811,7 +818,11 @@ def _probe_cdp_page_responsive(ws_url: str, *, timeout_s: float = 1.5) -> bool:
     except Exception:
         return True
     try:
-        with ws_connect(ws_url, open_timeout=timeout_s, close_timeout=0.4) as ws:
+        try:
+            ws_cm = ws_connect(ws_url, open_timeout=timeout_s, close_timeout=0.4, logger=_SILENT_WS_LOGGER)
+        except TypeError:
+            ws_cm = ws_connect(ws_url, open_timeout=timeout_s, close_timeout=0.4)
+        with ws_cm as ws:
             ws.send('{"id":1,"method":"Runtime.evaluate","params":{"expression":"1"}}')
             raw = ws.recv(timeout=timeout_s)
             return '"id":1' in str(raw).replace(" ", "")
@@ -829,6 +840,7 @@ def close_chrome_browser_ui_targets(
     *,
     probe_frozen_pages: bool = True,
     probe_timeout_s: float = 1.5,
+    fallback_url: str = "about:blank",
 ) -> int:
     """Close Chrome 158+ `type=='browser_ui'` targets AND recycle any frozen-renderer `type=='page'` tab
     before `connect_over_cdp` so Playwright connects in ~1-3s instead of hanging 180s."""
@@ -877,8 +889,9 @@ def close_chrome_browser_ui_targets(
             if frozen_ids:
                 if len(frozen_ids) >= len(page_targets):
                     try:
+                        safe_fallback = urllib.parse.quote(fallback_url, safe=":/?=&")
                         req_new = urllib.request.Request(
-                            f"{base}/json/new?https://chat.line.biz/",
+                            f"{base}/json/new?{safe_fallback}",
                             method="PUT",
                         )
                         urllib.request.urlopen(req_new, timeout=3.0).read()
