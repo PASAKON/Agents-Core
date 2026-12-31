@@ -1,0 +1,224 @@
+# MoonieX HQ — 4-Tier Workforce Room Lifecycle Config (#186 Part A)
+# Source: SomPong docs/coo/workforce-session-lifecycle-matrix-2026-12-31.md
+# CEO Orders: Q-20261231-1215-27da option 2 (whole system; COS stays always on 24/7)
+#             Q-20261231-1216-4c21 option 1 (CAWO room added in tier 2 on agy-claude)
+#
+# Phase A is plan-only: tools/room_hibernate.py reads this file and never sleeps,
+# wakes, sends, reloads, archives, or kills any room or process.
+schema_version: "room-lifecycle.v1"
+order_ref: "Q-20261231-1215-27da"
+source: "SomPong docs/coo/workforce-session-lifecycle-matrix-2026-12-31.md"
+
+system_notices:
+  # Must be zero-token UI system notices in Phase B — NEVER sent via `paseo agent send`.
+  sleep: "<Name> left the chat"
+  wake: "<Name> joined the chat"
+  zero_token_only: true
+
+# Phase B staged rollout order (only after CTO accepts Part A's 24 h plan log).
+hibernate_order:
+  - CtoTools
+  - CtoDesk
+  - project_head
+  - cfo
+  - cgo
+  - cmo
+  - cto
+
+kill_switch_file: "hibernate-off"
+
+# Tier 1 — Always-on 24/7 (never hibernated).
+tier_1_daemons:
+  - org-lunar-gateway
+  - care_runner
+  - bl-flow-daemon
+  - org-advisor-bridge-poll
+  - spend_guard
+  - token_collect
+  - org-cos-checkpoint
+  - org-cgo-daily
+
+# Per-role defaults. Exact room/project entries under `rooms:` override `roles:`.
+roles:
+  # Tier 1 — COS stays always on 24/7 per Q-20261231-1215-27da option 2.
+  coo:
+    tier: 1
+    always_on: true
+    idle_minutes: null
+    rotation: "none"
+    note: "COS (SomPong) stays on 24/7 per CEO ruling Q-20261231-1215-27da"
+
+  # Tier 2 — Persistent Home Page + auto-hibernate (Resume + Compact).
+  cto:
+    tier: 2
+    always_on: false
+    idle_minutes: 20
+    rotation: "handoff_and_ph_cortex_guard"
+  cmo:
+    tier: 2
+    always_on: false
+    idle_minutes: 20
+    rotation: "handoff_and_ph_cortex_guard"
+  cgo:
+    tier: 2
+    always_on: false
+    idle_minutes: 20
+    rotation: "handoff_and_ph_cortex_guard"
+  cfo:
+    tier: 2
+    always_on: false
+    idle_minutes: 20
+    rotation: "handoff_and_ph_cortex_guard"
+  cawo:
+    tier: 2
+    always_on: false
+    idle_minutes: 20
+    rotation: "handoff_and_ph_cortex_guard"
+    can_spend: false
+    brain: "agy-claude"
+
+  # Tier 3 default for multi-day topic Project Heads.
+  project_head:
+    tier: 3
+    always_on: false
+    idle_minutes: 15
+    rotation: "close_shadow_at_100pct"
+
+  # Tier 4 — Ephemeral (wake -> work -> report -> close-shadow; no resume).
+  project_manager:
+    tier: 4
+    always_on: false
+    idle_minutes: 0
+    rotation: "fresh_per_task_close_shadow"
+  script_writer:
+    tier: 4
+    always_on: false
+    idle_minutes: 0
+    rotation: "fresh_per_task_close_shadow"
+  capture_operator:
+    tier: 4
+    always_on: false
+    idle_minutes: 0
+    rotation: "fresh_per_task_close_shadow"
+  data_analyst:
+    tier: 4
+    always_on: false
+    idle_minutes: 0
+    rotation: "fresh_per_task_close_shadow"
+  developer:
+    tier: 4
+    always_on: false
+    idle_minutes: 0
+    rotation: "fresh_per_task_close_shadow"
+  tester:
+    tier: 4
+    always_on: false
+    idle_minutes: 0
+    rotation: "fresh_per_task_close_shadow"
+  objector:
+    tier: 4
+    always_on: false
+    idle_minutes: 0
+    rotation: "fresh_blind_one_pass"
+  security_engineer:
+    tier: 4
+    always_on: false
+    idle_minutes: 0
+    rotation: "fresh_per_task_close_shadow"
+  browser_operator:
+    tier: 4
+    always_on: false
+    idle_minutes: 0
+    rotation: "fresh_per_task_close_shadow"
+  researcher:
+    tier: 4
+    always_on: false
+    idle_minutes: 0
+    rotation: "fresh_per_task_close_shadow"
+  web_designer:
+    tier: 4
+    always_on: false
+    idle_minutes: 0
+    rotation: "fresh_per_task_close_shadow"
+  prompt_engineer:
+    tier: 4
+    always_on: false
+    idle_minutes: 0
+    rotation: "fresh_per_task_close_shadow"
+  content_strategist:
+    tier: 4
+    always_on: false
+    idle_minutes: 0
+    rotation: "fresh_per_task_close_shadow"
+  runwatch:
+    tier: 4
+    always_on: false
+    idle_minutes: 0
+    rotation: "fresh_per_task_close_shadow"
+  probe:
+    tier: 4
+    always_on: false
+    idle_minutes: 0
+    rotation: "fresh_per_task_close_shadow"
+  ads_manager:
+    tier: 4
+    always_on: false
+    idle_minutes: 0
+    parked: true
+    rotation: "parked"
+
+# Per-project / named room overrides (Tier 2 domain PHs + Tier 3 hybrid rooms).
+rooms:
+  ExpertAdvisor:
+    tier: 2
+    always_on: false
+    idle_minutes: 15
+    max_steps: 2800
+    rotation: "status_md_at_max_steps"
+  CookieRun:
+    tier: 2
+    always_on: false
+    idle_minutes: 15
+    max_steps: 2800
+    rotation: "status_md_at_max_steps"
+  BlackLiquidity:
+    tier: 3
+    always_on: false
+    idle_minutes: 15
+    max_clips: 7
+    max_steps: 2500
+    rotation: "graduation_handover_5_to_7_clips_or_2500_steps"
+    host: mac
+  MyPasakon:
+    tier: 3
+    always_on: false
+    idle_minutes: 15
+    max_clips: 7
+    max_steps: 2500
+    rotation: "graduation_handover_5_to_7_clips_or_2500_steps"
+    host: mac
+  JadeTally:
+    tier: 3
+    always_on: false
+    idle_minutes: 15
+    max_clips: 7
+    max_steps: 2500
+    rotation: "graduation_handover_5_to_7_clips_or_2500_steps"
+    host: mac
+  CtoDesk:
+    tier: 3
+    always_on: false
+    idle_minutes: 10
+    max_steps: 2800
+    rotation: "wave_end_or_2800_steps_ph_fresh_remove_worktree"
+  CtoTools:
+    tier: 3
+    always_on: false
+    idle_minutes: 10
+    max_steps: 2800
+    rotation: "wave_end_or_2800_steps_ph_fresh_remove_worktree"
+  MX-EA-LINE-01:
+    tier: 3
+    always_on: false
+    idle_minutes: 15
+    rotation: "close_shadow_at_100pct"
