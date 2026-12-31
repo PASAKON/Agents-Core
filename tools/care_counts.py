@@ -83,6 +83,23 @@ def account_counts(db: Path, *, now: datetime, days: int) -> dict[str, Any]:
             t = when(newest) if newest else None
             followups = {"customers_tracked": n, "sent_total": total,
                          "last_sent": t.isoformat(timespec="minutes") if t else None}
+        follow_events = None
+        if "care_follow_event_counts" in tables:
+            u_total = 0
+            f_total = 0
+            since_iso = since.isoformat()
+            for ev_date, ev_type, cnt in conn.execute(
+                "SELECT event_date_th, event_type, count(*) FROM care_follow_event_counts "
+                "WHERE event_date_th >= ? GROUP BY event_date_th, event_type",
+                (since_iso,),
+            ):
+                if ev_type == "unfollow":
+                    by_day.setdefault(str(ev_date), Counter())["unfollows"] += int(cnt)
+                    u_total += int(cnt)
+                elif ev_type == "follow":
+                    by_day.setdefault(str(ev_date), Counter())["follows"] += int(cnt)
+                    f_total += int(cnt)
+            follow_events = {"unfollows": u_total, "follows": f_total}
         handoffs = []
         for (round_id,) in conn.execute("SELECT round_id FROM care_escalations WHERE state='pending'"):
             t = when(round_id)                       # a round's id is the time it started
@@ -95,6 +112,7 @@ def account_counts(db: Path, *, now: datetime, days: int) -> dict[str, Any]:
         "last_reply_sent": last["sent"].isoformat(timespec="minutes") if "sent" in last else None,
         "last_message_received": last["received"].isoformat(timespec="minutes") if "received" in last else None,
         "followups": followups,
+        "follow_events": follow_events,
         "open_handoffs": sorted(handoffs, key=lambda h: h["opened"] or ""),
     }
 

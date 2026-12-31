@@ -1617,3 +1617,105 @@ class CentralCrmStore:
             "active_stuck_queue": active_stuck_queue,
             "cross_platform_customer_count": len(multi_plat_custs),
         }
+
+    def record_line_follow_crm_event(
+        self,
+        *,
+        channel_slug: str,
+        line_user_id: str,
+        event_type: str,
+        event_at_iso: str,
+        event_key: str,
+    ) -> dict[str, Any]:
+        """Record `line_unfollow` / `line_follow` on an open `line_oa` case only (no fake case, no user id)."""
+        slug = str(channel_slug or "").strip().lower()[:40]
+        uid = str(line_user_id or "").strip()
+        et = str(event_type or "").strip().lower()
+        if not slug or not uid or et not in ("unfollow", "follow"):
+            return {"recorded": False, "reason": "invalid_input"}
+        self.ensure_schema()
+        crm_et = "line_unfollow" if et == "unfollow" else "line_follow"
+        summary = "LINE unfollow received" if et == "unfollow" else "LINE follow received"
+        meta = {"event_key": str(event_key or "")[:64], "channel_slug": slug}
+        meta_str = json.dumps(meta, ensure_ascii=False)
+        ts = str(event_at_iso or _utc_now_iso()).strip()
+
+        if self._is_pg:
+            with self._connect_pg() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT customer_id FROM crm_identities "
+                        "WHERE platform = 'line_oa' AND channel_slug = %s AND platform_user_id = %s LIMIT 1",
+                        (slug, uid),
+                    )
+                    id_row = cur.fetchone()
+                    if id_row is None:
+                        return {"recorded": False, "reason": "identity_not_found"}
+                    cur.execute(
+                        "SELECT case_id FROM crm_cases "
+                        "WHERE customer_id = %s::uuid AND platform = 'line_oa' AND channel_slug = %s "
+                        "AND outcome_status NOT IN ('spam_or_sales', 'declined', 'ghosted') "
+                        "AND stage NOT IN ('rebate_cycle_complete', 'closed_lost') "
+                        "ORDER BY updated_at DESC LIMIT 1",
+                        (str(id_row[0]), slug),
+                    )
+                    case_row = cur.fetchone()
+                    if case_row is None:
+                        return {"recorded": False, "reason": "no_open_case"}
+                    case_id = int(case_row[0])
+                    if meta["event_key"]:
+                        cur.execute(
+                            "SELECT 1 FROM crm_events WHERE case_id = %s AND event_type = %s "
+                            "AND meta_json->>'event_key' = %s LIMIT 1",
+                            (case_id, crm_et, meta["event_key"]),
+                        )
+                        if cur.fetchone() is not None:
+                            return {"recorded": False, "reason": "already_recorded", "case_id": case_id}
+                    cur.execute(
+                        "INSERT INTO crm_events(case_id, ts, actor, event_type, summary, meta_json) "
+                        "VALUES (%s, %s::timestamptz, 'customer', %s, %s, %s::jsonb)",
+                        (case_id, ts, crm_et, summary, meta_str),
+                    )
+                conn.commit()
+            return {"recorded": True, "case_id": case_id, "event_type": crm_et}
+
+        conn_s = self._connect_sqlite()
+        try:
+            with conn_s:
+                id_row = conn_s.execute(
+                    "SELECT customer_id FROM crm_identities "
+                    "WHERE platform = 'line_oa' AND channel_slug = ? AND platform_user_id = ? LIMIT 1",
+                    (slug, uid),
+                ).fetchone()
+                if id_row is None:
+                    return {"recorded": False, "reason": "identity_not_found"}
+                case_row = conn_s.execute(
+                    "SELECT case_id FROM crm_cases "
+                    "WHERE customer_id = ? AND platform = 'line_oa' AND channel_slug = ? "
+                    "AND outcome_status NOT IN ('spam_or_sales', 'declined', 'ghosted') "
+                    "AND stage NOT IN ('rebate_cycle_complete', 'closed_lost') "
+                    "ORDER BY updated_at DESC LIMIT 1",
+                    (str(id_row["customer_id"]), slug),
+                ).fetchone()
+                if case_row is None:
+                    return {"recorded": False, "reason": "no_open_case"}
+                case_id = int(case_row["case_id"])
+                if meta["event_key"]:
+                    existing = conn_s.execute(
+                        "SELECT meta_json FROM crm_events WHERE case_id = ? AND event_type = ?",
+                        (case_id, crm_et),
+                    ).fetchall()
+                    for ex in existing:
+                        try:
+                            if json.loads(ex["meta_json"] or "{}").get("event_key") == meta["event_key"]:
+                                return {"recorded": False, "reason": "already_recorded", "case_id": case_id}
+                        except ValueError:
+                            continue
+                conn_s.execute(
+                    "INSERT INTO crm_events(case_id, ts, actor, event_type, summary, meta_json) "
+                    "VALUES (?, ?, 'customer', ?, ?, ?)",
+                    (case_id, ts, crm_et, summary, meta_str),
+                )
+            return {"recorded": True, "case_id": case_id, "event_type": crm_et}
+        finally:
+            conn_s.close()

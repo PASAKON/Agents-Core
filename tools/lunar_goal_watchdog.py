@@ -655,7 +655,11 @@ def _default_deliver_message(
             return {"ok": False, "error": "no_line_record", "code": "no_line_record"}
         conn, outbox, _ = care_outbox.open_runtime(db_path, account_slug=channel_slug)
         try:
+            from lib.care import follow_events
+
             care_runner._ensure_auxiliary_tables(conn)
+            if follow_events.is_line_user_blocked(conn, account_slug=channel_slug, line_user_id=platform_user_id):
+                return {"ok": False, "error": follow_events.CANCEL_REASON, "code": follow_events.CANCEL_REASON}
             silence_hold, silence_why, last_out = care_runner._recent_customer_outbound_state(
                 conn,
                 customer_id=platform_user_id,
@@ -685,6 +689,7 @@ def _default_deliver_message(
                     reply_token=None,
                     channel_basic_id=prof.channel_basic_id,
                 )
+                follow_events.mark_followup_outbox(conn, out_id)
             except OutboundFactsBlockedError as exc:
                 notify_enqueue_blocked(
                     "lunar_goal_watchdog",
@@ -739,6 +744,7 @@ def _deliver_with_cross_platform_fallback(
     text: str,
     live_send: bool,
     deliver_fn: Callable[..., dict[str, Any]],
+    care_state_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Send on case's platform; if TikTok 48h window closed, fall back to linked LINE OA identity."""
     plat = str(case.get("platform") or "tiktok_dm")
@@ -773,16 +779,23 @@ def _deliver_with_cross_platform_fallback(
             None,
         )
         if line_ident is not None:
-            fb_res = deliver_fn(
-                platform="line_oa",
+            from lib.care.follow_events import is_line_user_blocked_in_state_dir
+
+            if not is_line_user_blocked_in_state_dir(
                 channel_slug=str(line_ident["channel_slug"]),
-                platform_user_id=str(line_ident["platform_user_id"]),
-                display_name=dname,
-                text=text,
-                live_send=live_send,
-            )
-            if fb_res.get("ok"):
-                return {**fb_res, "used_cross_platform_fallback": True, "fallback_from": "tiktok_dm"}
+                line_user_id=str(line_ident["platform_user_id"]),
+                care_state_dir=care_state_dir,
+            ):
+                fb_res = deliver_fn(
+                    platform="line_oa",
+                    channel_slug=str(line_ident["channel_slug"]),
+                    platform_user_id=str(line_ident["platform_user_id"]),
+                    display_name=dname,
+                    text=text,
+                    live_send=live_send,
+                )
+                if fb_res.get("ok"):
+                    return {**fb_res, "used_cross_platform_fallback": True, "fallback_from": "tiktok_dm"}
 
     return {**primary, "used_cross_platform_fallback": False}
 
@@ -816,6 +829,7 @@ def run_goal_watchdog(
     broker_signal_fn: Callable[..., dict[str, Any]] = default_broker_trade_rebate_signal,
     deliver_fn: Callable[..., dict[str, Any]] = _default_deliver_message,
     notify_coo_fn: Callable[[str], bool] | None = None,
+    care_state_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Process due Goal Engine cases across the Silent Read-Only Broker API lane and Proactive Care lane.
 
@@ -1186,6 +1200,16 @@ def run_goal_watchdog(
                 return
 
             next_round = fu_cnt + 1
+            if plat == "line_oa":
+                from lib.care.follow_events import is_line_user_blocked_in_state_dir
+
+                if is_line_user_blocked_in_state_dir(
+                    channel_slug=c_slug,
+                    line_user_id=puid,
+                    care_state_dir=care_state_dir,
+                ):
+                    stats["items"].append({"case_id": case["case_id"], "event": "suppressed_line_unfollow"})
+                    return
             care_msg = build_problem_aware_message(
                 waiting_for=waiting,
                 next_action_type=act_type,
@@ -1195,7 +1219,12 @@ def run_goal_watchdog(
                 verified_or_signed_up=is_verified_case,
             )
             deliv = _deliver_with_cross_platform_fallback(
-                crm_store, case, text=care_msg, live_send=live_send, deliver_fn=deliver_fn
+                crm_store,
+                case,
+                text=care_msg,
+                live_send=live_send,
+                deliver_fn=deliver_fn,
+                care_state_dir=care_state_dir,
             )
             if deliv.get("ok"):
                 if cust_key:
