@@ -3794,6 +3794,18 @@ def _build_browser(
     channel: ChannelSettings | None = None,
 ) -> BlDmBrowser:
     ch = channel or getattr(args, "_channel", None) or DEFAULT_CHANNEL
+    lock_owner = (getattr(args, "lock_owner", None) or "").strip() or None
+    if (
+        not lock_owner
+        and getattr(args, "command", "") == "probe"
+        and os.environ.get("BL_DM_LIVE") != "1"
+    ):
+        lock_owner = (
+            (os.environ.get("ORG_SESSION_ID") or "").strip()
+            or (os.environ.get("WORKER_TASK_ID") or "").strip()
+            or (os.environ.get("RUN_CARD_ID") or "").strip()
+            or "bl-dm-readonly-probe"
+        )
     return BlDmBrowser(
         channel=ch,
         cdp_url=args.cdp_url or ch.cdp_url,
@@ -3801,7 +3813,7 @@ def _build_browser(
         dry_run=(not args.live) if dry_run is None else dry_run,
         config=config,
         own_tab=own_tab,
-        lock_owner=getattr(args, "lock_owner", None) or None,
+        lock_owner=lock_owner,
         lock_purpose=f"{ch.lock_purpose_prefix}:{getattr(args, 'command', 'run')}",
         lock_wait_s=float(getattr(args, "lock_wait", 0.0) or 0.0),
     )
@@ -3816,7 +3828,7 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--cdp-url", default=None, help="Browser Home CDP endpoint")
     parser.add_argument("--lock-wait", type=float, default=0.0,
                         help="seconds to wait for the channel home lock (default 0)")
-    parser.add_argument("--lock-owner", default=None,
+    parser.add_argument("--lock-owner", "--owner", dest="lock_owner", default=None,
                         help="override owner id passed to tools/home_lock.py")
 
 
