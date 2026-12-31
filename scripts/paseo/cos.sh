@@ -113,9 +113,12 @@ from pathlib import Path
 root, out, pointer, sid = sys.argv[1:]
 sys.path[:0] = [root, f"{root}/scripts/lib"]
 from cxo_hooks_settings import hooks_settings
-from lib.lessons import safe_lessons_prompt
+try:
+    from lib.lessons import safe_lessons_prompt
+    extra_lessons = safe_lessons_prompt("coo", Path(root) / "lessons")
+except Exception:
+    extra_lessons = ""
 hooks = hooks_settings(json.loads(Path(root, ".claude/settings.json").read_text(encoding="utf-8")), root)["hooks"]
-extra_lessons = safe_lessons_prompt("coo", Path(root) / "lessons")
 lessons_suffix = f"\n{extra_lessons}\n" if extra_lessons else "\n"
 Path(pointer).write_text(
     f"You are SomPong, COS #{sid}, the one COS session of this org, inside Paseo. Before anything else, read "

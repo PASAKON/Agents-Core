@@ -126,10 +126,13 @@ def engine(role: str) -> tuple[str | None, str | None]:
 
 
 def first_prompt(role: str, sid: str) -> str:
-    from lib.lessons import safe_lessons_prompt
     base = (f"You are {role.upper()} #{sid}, started inside Paseo. Read roles/{role}.md in full, "
             "run /session-open, then wait for the CEO.")
-    block = safe_lessons_prompt(role)
+    try:
+        from lib.lessons import safe_lessons_prompt
+        block = safe_lessons_prompt(role)
+    except Exception:  # noqa: BLE001 — missing/unreadable lessons must never block startup
+        block = ""
     return f"{base}\n\n{block}" if block else base
 
 
