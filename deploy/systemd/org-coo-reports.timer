@@ -1,0 +1,14 @@
+[Unit]
+Description=Run COS 5-cadence ops report catch-up in Asia/Bangkok time
+
+[Timer]
+OnCalendar=*-*-* 09:00:00 Asia/Bangkok
+OnCalendar=Sat *-*-* 12:30:00 Asia/Bangkok
+OnCalendar=*-*-01 10:00:00 Asia/Bangkok
+OnCalendar=*-01,04,07,10-03 10:00:00 Asia/Bangkok
+OnCalendar=*-01-05 10:00:00 Asia/Bangkok
+Persistent=true
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

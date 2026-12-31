@@ -1,0 +1,10 @@
+[Unit]
+Description=Wake COS for monthly Gmail billing harvest on last day of month at 18:00 Asia/Bangkok
+
+[Timer]
+OnCalendar=*-*~01 18:00:00 Asia/Bangkok
+Persistent=true
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

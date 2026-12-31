@@ -1,0 +1,66 @@
+# Shared missed-report catch-up engine config (tools/report_runner.py).
+# Table: public.report_runs (docs/design/report-runs-ddl.sql).
+# Privacy: NEVER put money figures, totals, bank details, client names, or LINE IDs here.
+schema_version: report-runs.v1
+
+lanes:
+  cfo:
+    enabled: true
+    pdf_cmd:
+      - bash
+      - scripts/hub/org-python.sh
+      - tools/cfo_report_pdf.py
+    drive_folder_id: ""
+    drive_folder_env_key: CFO_REPORTS_DRIVE_FOLDER_ID
+    out_dir: /opt/MoonieXHQ/Work/cfo-reports/staging
+    card_title: CFO Report
+    allow_partial_gross: false
+    line_enabled: true
+    ceo_line_env_key: CEO_LINE_USER_ID
+    backfill_window_days: 15
+    lease_seconds: 900
+    max_attempts: 5
+    pdf_timeout_s: 300
+    first_period:
+      daily: "2027-01-01"
+      weekly: "2027-W01"
+      monthly: "2026-12"
+      quarterly: "2026-Q4"
+      annual: "2026"
+    schedule_bkk:
+      daily: "09:00"
+      weekly_sat: "12:30"
+      monthly_day1: "10:00"
+      quarterly_day3: "10:00"
+      annual_jan5: "10:00"
+
+  coo:
+    # Stays disabled until CEO answers Q-20261231-1321-2c0a and Drive folders exist.
+    enabled: false
+    pdf_cmd:
+      - bash
+      - scripts/hub/org-python.sh
+      - tools/coo_report_pdf.py
+    drive_folder_id: ""
+    drive_folder_env_key: COO_REPORTS_DRIVE_FOLDER_ID
+    out_dir: /opt/MoonieXHQ/Work/coo-reports/staging
+    card_title: COS Ops Report
+    allow_partial_gross: false
+    line_enabled: true
+    ceo_line_env_key: CEO_LINE_USER_ID
+    backfill_window_days: 15
+    lease_seconds: 900
+    max_attempts: 5
+    pdf_timeout_s: 300
+    first_period:
+      daily: "2027-01-01"
+      weekly: "2027-W01"
+      monthly: "2026-12"
+      quarterly: "2026-Q4"
+      annual: "2026"
+    schedule_bkk:
+      daily: "09:00"
+      weekly_sat: "12:30"
+      monthly_day1: "10:00"
+      quarterly_day3: "10:00"
+      annual_jan5: "10:00"

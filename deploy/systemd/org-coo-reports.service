@@ -1,0 +1,23 @@
+# Zero-model COS 5-cadence ops report generator and missed-report catch-up.
+# NOT installed yet — coo lane stays enabled: false in config/report-runs.yaml until CEO answers Q-20261231-1321-2c0a.
+[Unit]
+Description=COS 5-Cadence Ops Report Runner and Catch-Up
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+UMask=0027
+WorkingDirectory=/opt/MoonieXHQ/Agents/Core
+Environment=HOME=/root
+Environment=PYTHONUNBUFFERED=1
+Environment=ORG_HOST=contabo
+Environment=PYTHONPATH=/opt/MoonieXHQ/Agents/Core
+Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/bin/bash /opt/MoonieXHQ/Agents/Core/scripts/hub/with-org-db-env.sh /opt/MoonieXHQ/Agents/Core/.venv/bin/python -m tools.report_runner --lane coo --json
+TimeoutStartSec=30min
+Nice=10
+CPUQuota=50%
+MemoryHigh=384M
+MemoryMax=512M
