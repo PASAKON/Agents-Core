@@ -32,6 +32,24 @@ def _is_on_contabo() -> bool:
     return Path(REMOTE_QUEUE_DIR).is_dir() and Path("/etc/systemd/system/bl-flow-daemon.service").is_file()
 
 
+def _shrink_command(src: Path, out: Path) -> list[str]:
+    """ffmpeg line that brings a master under the queue's size limit.
+
+    Contabo also answers customers' chats: an unlimited encode took a full core
+    for 30+ minutes on 1 Jan 2027 while TikTok pages timed out. There it runs
+    nice and on one thread; elsewhere it runs at full speed.
+    """
+    on_contabo = _is_on_contabo()
+    return [
+        *(["nice", "-n", "15"] if on_contabo else []),
+        "ffmpeg", "-nostdin", "-y", "-i", str(src),
+        "-c:v", "libx264", *(["-threads", "1"] if on_contabo else []),
+        "-crf", "21", "-maxrate", "2400k", "-bufsize", "4800k",
+        "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+        str(out),
+    ]
+
+
 def _stream_file_to_contabo(local_path: Path, remote_path: str) -> None:
     """Stream binary file over SSH (`-o IPQoS=none -o Compression=no`) to avoid macOS OpenSSH DSCP SFTP/SCP stalls."""
     q_remote = shlex.quote(remote_path)
@@ -230,12 +248,7 @@ def cmd_submit(args: argparse.Namespace) -> int:
         staged_v = Path(td) / remote_vid
         if vsrc.stat().st_size > 44_000_000:
             subprocess.run(
-                [
-                    "ffmpeg", "-nostdin", "-y", "-i", str(vsrc),
-                    "-c:v", "libx264", "-crf", "21", "-maxrate", "2400k", "-bufsize", "4800k",
-                    "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
-                    str(staged_v),
-                ],
+                _shrink_command(vsrc, staged_v),
                 check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
         else:
@@ -364,12 +377,7 @@ def cmd_update_media(args: argparse.Namespace) -> int:
         staged_v = Path(td) / remote_vid
         if vsrc.stat().st_size > 44_000_000:
             subprocess.run(
-                [
-                    "ffmpeg", "-nostdin", "-y", "-i", str(vsrc),
-                    "-c:v", "libx264", "-crf", "21", "-maxrate", "2400k", "-bufsize", "4800k",
-                    "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
-                    str(staged_v),
-                ],
+                _shrink_command(vsrc, staged_v),
                 check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
         else:
