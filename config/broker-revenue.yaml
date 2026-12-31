@@ -17,7 +17,7 @@ brokers:
     traders_trades_route: "#/reports/traders-trades"
     traders_trades_custom_period_value: "3"
     traders_trades_max_pages: 60
-    fetch_campaign_breakdown: true
+    fetch_campaign_breakdown: false
     custom_period_value: "6"
     allowed_routes:
       - "#/"

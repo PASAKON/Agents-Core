@@ -588,6 +588,7 @@ def test_exness_api_computes_net_from_clients_tiers_and_raises_on_401():
     assert "reasons" not in res
     assert res["checks"]["tiers_match_total"] is True
     assert res["checks"]["rewards_minus_clients_gross_usd"] == 50.0
+    assert res["gross_without_rebate_group_usd"] == 50.0
     assert res["by_rebate_size"]["30%"]["rebate_paid_usd"] == 45.0
     assert res["by_rebate_size"]["10%"]["rebate_paid_usd"] == 10.0
     assert res["by_group_type"]["AUTO"]["rebate_paid_usd"] == 45.0
@@ -850,6 +851,8 @@ def test_exness_daily_sum_equals_month_and_tiers_sum_to_total():
     assert month_res["checks"]["tiers_match_total"] is True
     assert month_res["checks"]["rewards_count_match"] is True
     assert month_res["checks"]["clients_count_match"] is True
+    assert month_res["gross_without_rebate_group_usd"] == month_res["checks"]["rewards_minus_clients_gross_usd"]
+    assert month_res["gross_without_rebate_group_usd"] == 0.0
     assert round(sum(t["rebate_paid_usd"] for t in month_res["tiers"]), 2) == month_res["rebate_paid_usd"]
     assert round(sum(v["rebate_paid_usd"] for v in month_res["by_rebate_size"].values()), 2) == month_res["rebate_paid_usd"]
     assert set(month_res["by_rebate_size"].keys()) == {"0%", "10%", "20%", "30%", "35%", "50%"}
@@ -898,71 +901,150 @@ def test_exness_fail_closed_on_truncated_mismatch_and_empty_with_gross():
 
 
 def test_xm_lot_rebate_stats_daily_equals_month_and_campaign_reconcile():
-    headers = ["ช่วงเวลา", "Lots", "ค่าคอมรีเบตสำหรับนักเทรด", "คอมมิชชั่นซับแอฟฟิลิเอท", "การปรับค่า", "คอมมิชชั่นรวม"]
+    # Include integer columns (active traders/clients) to prove they stay out of the sum check.
+    headers = [
+        "ช่วงเวลา", "นักเทรดที่ใช้งาน", "ลูกค้าที่ใช้งาน",
+        "Lots", "ค่าคอมรีเบตสำหรับนักเทรด", "คอมมิชชั่นซับแอฟฟิลิเอท", "การปรับค่า", "คอมมิชชั่นรวม",
+    ]
     body = []
     for d in range(1, 32):
-        body.append([f"{d:02d}/12/2026", "1.50", "3.00", "0.50", "0.00", "10.00"])
-    footer = [["รวม", "46.50", "93.00", "15.50", "0.00", "310.00"]]
+        # 5-decimal rows; raw sum matches 2-decimal footer within 0.005 * 31 + 0.005 = 0.16
+        body.append([f"{d:02d}/12/2026", "5", "4", "1.50032", "3.00064", "0.50000", "0.00000", "9.99968"])
+    # Intentional real-world rounding drift: lots diff +0.01, rebate diff +0.02, total diff -0.01
+    footer = [["รวม", "12", "10", "46.50", "93.00", "15.50", "0.00", "310.00"]]
 
     month_stats = br.parse_xm_lot_rebate_stats_table(headers, body, footer, period_from="2026-12-01", period_to="2026-12-31")
+    assert month_stats["gross_commission_usd"] == 310.0
     assert month_stats["rebate_paid_usd"] == 93.0
+    assert month_stats["net_after_rebate_usd"] == 217.0
+    assert month_stats["gross_source"] == "xm_portal_lot_rebate_statistics"
     assert month_stats["portal_lot_stats"]["footer_match"] is True
     assert month_stats["portal_lot_stats"]["daily_count"] == 31
+    assert month_stats["checks"]["tolerance_usd"] == 0.16
     assert month_stats["clock_and_basis"]["broker_clock"] == "EET"
+    # Month figures come from the broker's footer (not rounded sum of rounded rows).
+    assert month_stats["portal_lot_stats"]["lots"] == 46.5
+    assert month_stats["portal_lot_stats"]["rebate_paid_usd"] == 93.0
+    assert month_stats["portal_lot_stats"]["total_commission_usd"] == 310.0
 
+    # Exact 2-decimal daily rows equal month cleanly.
+    exact_body = [[f"{d:02d}/12/2026", "5", "4", "1.50", "3.00", "0.50", "0.00", "10.00"] for d in range(1, 32)]
+    exact_month = br.parse_xm_lot_rebate_stats_table(headers, exact_body, footer, period_from="2026-12-01", period_to="2026-12-31")
     daily_rebate = 0.0
     daily_total = 0.0
     for d in range(1, 32):
         day = f"2026-12-{d:02d}"
-        row = body[d - 1]
-        ds = br.parse_xm_lot_rebate_stats_table(headers, [row], [["รวม", *row[1:]]], period_from=day, period_to=day)
+        row = exact_body[d - 1]
+        ds = br.parse_xm_lot_rebate_stats_table(headers, [row], [["รวม", "5", "4", *row[3:]]], period_from=day, period_to=day)
         daily_rebate += ds["rebate_paid_usd"]
         daily_total += ds["portal_lot_stats"]["total_commission_usd"]
-    assert round(daily_rebate, 2) == month_stats["rebate_paid_usd"]
-    assert round(daily_total, 2) == month_stats["portal_lot_stats"]["total_commission_usd"]
+    assert round(daily_rebate, 2) == exact_month["rebate_paid_usd"]
+    assert round(daily_total, 2) == exact_month["portal_lot_stats"]["total_commission_usd"]
 
-    # Bad footer fails closed
-    bad_footer = br.parse_xm_lot_rebate_stats_table(headers, body, [["รวม", "46.50", "90.00", "15.50", "0.00", "310.00"]], period_from="2026-12-01", period_to="2026-12-31")
+    # Footer off by 1.00 MUST still fail closed (well outside 0.16 tolerance).
+    bad_footer = br.parse_xm_lot_rebate_stats_table(
+        headers, body, [["รวม", "12", "10", "46.50", "92.00", "15.50", "0.00", "310.00"]],
+        period_from="2026-12-01", period_to="2026-12-31",
+    )
     assert bad_footer["rebate_paid_usd"] is None
+    assert bad_footer["gross_commission_usd"] is None
     assert bad_footer["reasons"]["rebate_paid_usd"] == "daily_sum_mismatch_footer"
 
-    # traders-trades campaign breakdown + truncation fail-closed
+    # traders-trades: คอมมิชชั่นรวม = GROSS, ค่าคอมรีเบตสำหรับนักเทรด = REBATE, แอฟฟิลิเอตคอมฯ = NET!
     tt_headers = ["แคมเปญ", "เวลาปิด", "Lots", "แอฟฟิลิเอตคอมฯ", "ค่าคอมรีเบตสำหรับนักเทรด", "คอมมิชชั่นรวม"]
     tt_rows = [
-        ["Camp A", "05/12/2026 10:00", "1.0", "20.00", "6.00", "14.00"],
-        ["Camp B", "06/12/2026 11:00", "2.0", "40.00", "12.00", "28.00"],
+        ["Camp A", "05/12/2026 10:00", "1.0", "14.00", "6.00", "20.00"],
+        ["Camp B", "06/12/2026 11:00", "2.0", "28.00", "12.00", "40.00"],
     ]
     tt_ok = br.parse_xm_traders_trades_rows(
-        tt_headers, tt_rows, [["รวม", "", "3.0", "60.00", "18.00", "42.00"]],
+        tt_headers, tt_rows, [["รวม", "", "3.0", "42.00", "18.00", "60.00"]],
         period_from="2026-12-01", period_to="2026-12-31", complete=True, reported_total_rows=2,
     )
     assert tt_ok["ok"] is True
+    assert tt_ok["gross_commission_usd"] == 60.0
+    assert tt_ok["rebate_paid_usd"] == 18.0
+    assert tt_ok["net_after_rebate_usd"] == 42.0
+    assert tt_ok["identity_check_ok"] is True
     assert tt_ok["tiers_match_total"] is True
+    assert tt_ok["by_campaign"]["Camp A"]["gross_commission_usd"] == 20.0
     assert tt_ok["by_campaign"]["Camp A"]["rebate_paid_usd"] == 6.0
-    assert tt_ok["by_campaign"]["Camp B"]["rebate_paid_usd"] == 12.0
+    assert tt_ok["by_campaign"]["Camp A"]["net_after_rebate_usd"] == 14.0
+    assert tt_ok["by_campaign"]["Camp B"]["net_after_rebate_usd"] == 28.0
 
-    tt_trunc = br.parse_xm_traders_trades_rows(tt_headers, tt_rows, [], period_from="2026-12-01", period_to="2026-12-31", complete=False)
-    assert tt_trunc["ok"] is False and tt_trunc["reason"] == "traders_trades_truncated"
+    # Broken gross - rebate != net fails closed.
+    tt_bad_id = br.parse_xm_traders_trades_rows(
+        tt_headers, [["Camp A", "05/12/2026 10:00", "1.0", "10.00", "6.00", "20.00"]], [],
+        period_from="2026-12-01", period_to="2026-12-31", complete=True, reported_total_rows=1,
+    )
+    assert tt_bad_id["ok"] is False and tt_bad_id["reason"] == "traders_trades_identity_mismatch"
 
-    # End-to-end merge keeps API gross + portal lot_stats rebate + reconciliation + trunc campaign reason
+    disabled_cfg = br.load_config()["brokers"]["xm"]
+    assert disabled_cfg["fetch_campaign_breakdown"] is False
+
+    # End-to-end merge: matching API gross (310.01 vs 310.00 <= 0.16) gives exact net.
     @contextmanager
     def ok_lock(key, purpose):
         yield
 
-    merged = br.collect_broker(
+    tt_disabled = {"ok": False, "reason": "disabled_too_many_pages", "by_campaign": None, "by_date": None}
+    merged_ok = br.collect_broker(
         "xm",
-        br.load_config()["brokers"]["xm"],
+        disabled_cfg,
         "2026-12",
         lock_factory=ok_lock,
-        browser_fetcher=lambda b, c, m: {"kind": "xm_portal_v2", "url": "https://mypartners.xm.com/#/reports/lot-rebate-statistics", "lot_stats": month_stats, "traders_trades": tt_trunc},
+        browser_fetcher=lambda b, c, m: {"kind": "xm_portal_v2", "url": "https://mypartners.xm.com/#/reports/lot-rebate-statistics", "lot_stats": month_stats, "traders_trades": tt_disabled},
+        api_fetcher=lambda b, m: {"gross_commission_usd": 310.01, "rebate_paid_usd": None, "net_after_rebate_usd": None, "data_as_of": "2026-12-31", "period_from": "2026-12-01", "period_to": "2026-12-31", "source": "xm_partner_api"},
+    )
+    assert merged_ok["gross_commission_usd"] == 310.01
+    assert merged_ok["rebate_paid_usd"] == 93.0
+    assert merged_ok["net_after_rebate_usd"] == 217.01
+    assert merged_ok["portal_reconciliation"]["matches_portal_total_vs_gross"] is True
+    assert merged_ok["by_campaign"] is None
+    assert merged_ok["by_campaign_reason"] == "disabled_too_many_pages"
+
+    # API gross differing from portal total beyond tolerance -> net MUST be null!
+    merged_mismatch = br.collect_broker(
+        "xm",
+        disabled_cfg,
+        "2026-12",
+        lock_factory=ok_lock,
+        browser_fetcher=lambda b, c, m: {"kind": "xm_portal_v2", "url": "https://mypartners.xm.com/#/reports/lot-rebate-statistics", "lot_stats": month_stats, "traders_trades": tt_disabled},
         api_fetcher=lambda b, m: {"gross_commission_usd": 403.0, "rebate_paid_usd": None, "net_after_rebate_usd": None, "data_as_of": "2026-12-31", "period_from": "2026-12-01", "period_to": "2026-12-31", "source": "xm_partner_api"},
     )
-    assert merged["gross_commission_usd"] == 403.0
-    assert merged["rebate_paid_usd"] == 93.0
-    assert merged["net_after_rebate_usd"] == 310.0
-    assert merged["portal_reconciliation"]["matches_portal_total_vs_net"] is True
-    assert merged["by_campaign"] is None
-    assert merged["by_campaign_reason"] == "traders_trades_truncated"
+    assert merged_mismatch["net_after_rebate_usd"] is None
+    assert merged_mismatch["portal_reconciliation"]["matches_portal_total_vs_gross"] is False
+    assert merged_mismatch["reasons"]["net_after_rebate_usd"] == "xm_api_gross_mismatch_portal_total"
+
+
+def test_xm_report_snapshot_ignores_period_select_before_table():
+    # Prove _report_snapshot JS only inspects <table> with >=1 tbody row, ignoring a preceding <select>.
+    class _FakeDomPage:
+        def __init__(self, has_table: bool, row_count: int, text: str = ""):
+            self.has_table = has_table
+            self.row_count = row_count
+            self.text = text
+            self.last_js = ""
+
+        def evaluate(self, js: str) -> str:
+            self.last_js = js
+            assert "period-picker-filter__display" not in js
+            assert "report-summary" not in js
+            assert "querySelector('table')" in js
+            assert "tbody tr" in js
+            if not self.has_table or self.row_count == 0:
+                return ""
+            return self.text
+
+    # Before button pressed: select exists before table, no table yet -> ""
+    before_page = _FakeDomPage(has_table=False, row_count=0)
+    assert br._report_snapshot(before_page) == ""
+    # Empty table header only (0 tbody rows) -> still ""
+    empty_tbl_page = _FakeDomPage(has_table=True, row_count=0, text="header")
+    assert br._report_snapshot(empty_tbl_page) == ""
+    # After report renders (tbody tr present) -> table text, triggers _wait_for_report_change True!
+    after_page = _FakeDomPage(has_table=True, row_count=31, text="01/12/2026 1.50 3.00")
+    assert br._report_snapshot(after_page) == "01/12/2026 1.50 3.00"
+    assert br._report_snapshot(after_page) != br._report_snapshot(before_page)
 
 
 def test_xm_period_option_and_cli_from_to_validation(monkeypatch, capsys):

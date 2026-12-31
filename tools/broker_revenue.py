@@ -325,6 +325,7 @@ def _parse_xm_date_cell(raw: str | None) -> str | None:
 
 
 def _parse_number_strict(raw: Any) -> float | None:
+    """Parse USD or decimal string into an unrounded finite float (preserves up to 5+ decimals)."""
     if isinstance(raw, bool) or raw is None:
         return None
     if isinstance(raw, (int, float)):
@@ -332,15 +333,32 @@ def _parse_number_strict(raw: Any) -> float | None:
     text = _norm_text(str(raw))
     if not text or text in ("-", "--", "N/A", "n/a"):
         return None
-    amt = parse_usd_amount(text)
-    if amt is not None:
-        return amt
-    cleaned = text.replace(",", "")
+    if not _AMOUNT_RE.fullmatch(text):
+        cleaned = text.replace(",", "")
+        try:
+            val = float(cleaned)
+        except ValueError:
+            return None
+        return val if math.isfinite(val) else None
+    negative = text.startswith("(") and text.endswith(")")
+    cleaned = text.strip("()")
+    cleaned = re.sub(r"(?i)usd", "", cleaned)
+    cleaned = cleaned.replace("$", "").replace(",", "").replace(" ", "")
+    if cleaned.startswith("-"):
+        negative = True
+        cleaned = cleaned[1:]
     try:
         val = float(cleaned)
     except ValueError:
         return None
-    return val if math.isfinite(val) else None
+    if not math.isfinite(val):
+        return None
+    return -val if negative else val
+
+
+def _xm_rounding_tol(row_count: int) -> float:
+    """XM rows carry up to 5 decimals while footers round to 2: allow 0.005 * rows + 0.005."""
+    return round(0.005 * max(int(row_count), 0) + 0.005, 6)
 
 
 def _find_col_index(headers: Sequence[str], aliases: Sequence[str]) -> int | None:
@@ -399,6 +417,11 @@ def parse_xm_lot_rebate_stats_table(
 
     daily_rows: list[dict[str, Any]] = []
     seen_dates: set[str] = set()
+    sum_rebate_raw = 0.0
+    sum_total_raw = 0.0
+    sum_lots_raw = 0.0
+    sum_sub_raw = 0.0
+    sum_adj_raw = 0.0
     for row in daily_raw:
         if len(row) <= max(idx_date, idx_rebate, idx_total):
             return _empty_portal_reason("lot_stats_row_shape_error", period_from=period_from, period_to=period_to, broker="xm")
@@ -428,13 +451,22 @@ def parse_xm_lot_rebate_stats_table(
         if idx_adj is not None and adj_v is None:
             return _empty_portal_reason("lot_stats_missing_amount", period_from=period_from, period_to=period_to, broker="xm")
 
+        sum_rebate_raw += rebate_v
+        sum_total_raw += total_v
+        if lots_v is not None:
+            sum_lots_raw += lots_v
+        if sub_v is not None:
+            sum_sub_raw += sub_v
+        if adj_v is not None:
+            sum_adj_raw += adj_v
+
         daily_rows.append({
             "date": iso_d,
-            "lots": round(lots_v, 4) if lots_v is not None else None,
-            "rebate_paid_usd": round(rebate_v, 2),
-            "sub_affiliate_commission_usd": round(sub_v, 2) if sub_v is not None else None,
-            "adjustments_usd": round(adj_v, 2) if adj_v is not None else None,
-            "total_commission_usd": round(total_v, 2),
+            "lots": round(lots_v, 5) if lots_v is not None else None,
+            "rebate_paid_usd": round(rebate_v, 5),
+            "sub_affiliate_commission_usd": round(sub_v, 5) if sub_v is not None else None,
+            "adjustments_usd": round(adj_v, 5) if adj_v is not None else None,
+            "total_commission_usd": round(total_v, 5),
         })
 
     daily_rows.sort(key=lambda r: r["date"])
@@ -449,27 +481,34 @@ def parse_xm_lot_rebate_stats_table(
     if f_rebate is None or f_total is None:
         return _empty_portal_reason("lot_stats_footer_missing_amount", period_from=period_from, period_to=period_to, broker="xm")
 
-    sum_rebate = round(sum(r["rebate_paid_usd"] for r in daily_rows), 2)
-    sum_total = round(sum(r["total_commission_usd"] for r in daily_rows), 2)
-    sum_lots = round(sum(r["lots"] for r in daily_rows), 4) if idx_lots is not None else None
-    sum_sub = round(sum(r["sub_affiliate_commission_usd"] for r in daily_rows), 2) if idx_sub is not None else None
-    sum_adj = round(sum(r["adjustments_usd"] for r in daily_rows), 2) if idx_adj is not None else None
+    tol = _xm_rounding_tol(len(daily_rows))
+    footer_rebate = round(f_rebate, 2)
+    footer_total = round(f_total, 2)
+    footer_lots = round(f_lots, 4) if f_lots is not None else None
+    footer_sub = round(f_sub, 2) if f_sub is not None else None
+    footer_adj = round(f_adj, 2) if f_adj is not None else None
 
-    checks = {
+    checks: dict[str, Any] = {
         "daily_rows_count": len(daily_rows),
-        "rebate_daily_sum_usd": sum_rebate,
-        "rebate_footer_usd": round(f_rebate, 2),
-        "rebate_daily_matches_footer": abs(sum_rebate - f_rebate) <= _MONEY_TOL,
-        "total_daily_sum_usd": sum_total,
-        "total_footer_usd": round(f_total, 2),
-        "total_daily_matches_footer": abs(sum_total - f_total) <= _MONEY_TOL,
+        "tolerance_usd": tol,
+        "rebate_daily_sum_usd": round(sum_rebate_raw, 5),
+        "rebate_footer_usd": footer_rebate,
+        "rebate_diff_usd": round(sum_rebate_raw - f_rebate, 5),
+        "rebate_daily_matches_footer": abs(sum_rebate_raw - f_rebate) <= tol,
+        "total_daily_sum_usd": round(sum_total_raw, 5),
+        "total_footer_usd": footer_total,
+        "total_diff_usd": round(sum_total_raw - f_total, 5),
+        "total_daily_matches_footer": abs(sum_total_raw - f_total) <= tol,
     }
-    if sum_lots is not None and f_lots is not None:
-        checks["lots_daily_matches_footer"] = abs(sum_lots - f_lots) <= 0.01
-    if sum_sub is not None and f_sub is not None:
-        checks["sub_affiliate_daily_matches_footer"] = abs(sum_sub - f_sub) <= _MONEY_TOL
-    if sum_adj is not None and f_adj is not None:
-        checks["adjustments_daily_matches_footer"] = abs(sum_adj - f_adj) <= _MONEY_TOL
+    if idx_lots is not None and f_lots is not None:
+        checks["lots_daily_sum"] = round(sum_lots_raw, 5)
+        checks["lots_footer"] = footer_lots
+        checks["lots_diff"] = round(sum_lots_raw - f_lots, 5)
+        checks["lots_daily_matches_footer"] = abs(sum_lots_raw - f_lots) <= tol
+    if idx_sub is not None and f_sub is not None:
+        checks["sub_affiliate_daily_matches_footer"] = abs(sum_sub_raw - f_sub) <= tol
+    if idx_adj is not None and f_adj is not None:
+        checks["adjustments_daily_matches_footer"] = abs(sum_adj_raw - f_adj) <= tol
 
     all_match = (
         checks["rebate_daily_matches_footer"]
@@ -483,32 +522,35 @@ def parse_xm_lot_rebate_stats_table(
         out["checks"] = checks
         return out
 
+    # Basis proven live: คอมมิชชั่นรวม IS gross commission (ratio to API gross = 1.0000).
+    # Take month figures from the broker's footer.
     portal_lot_stats = {
         "source_route": "#/reports/lot-rebate-statistics",
-        "lots": sum_lots,
-        "rebate_paid_usd": sum_rebate,
-        "sub_affiliate_commission_usd": sum_sub,
-        "adjustments_usd": sum_adj,
-        "total_commission_usd": sum_total,
+        "lots": footer_lots if footer_lots is not None else (round(sum_lots_raw, 4) if idx_lots is not None else None),
+        "rebate_paid_usd": footer_rebate,
+        "sub_affiliate_commission_usd": footer_sub if footer_sub is not None else (round(sum_sub_raw, 2) if idx_sub is not None else None),
+        "adjustments_usd": footer_adj if footer_adj is not None else (round(sum_adj_raw, 2) if idx_adj is not None else None),
+        "total_commission_usd": footer_total,
         "daily_rows": daily_rows,
         "daily_count": len(daily_rows),
         "footer_match": True,
+        "tolerance_usd": tol,
     }
     return {
-        "gross_commission_usd": None,
-        "rebate_paid_usd": sum_rebate,
-        "net_after_rebate_usd": None,
+        "gross_commission_usd": footer_total,
+        "rebate_paid_usd": footer_rebate,
+        "net_after_rebate_usd": round(footer_total - footer_rebate, 2),
         "data_as_of": daily_rows[-1]["date"],
         "period_from": period_from,
         "period_to": period_to,
         "source": "xm_portal_lot_rebate_statistics",
+        "gross_source": "xm_portal_lot_rebate_statistics",
         "portal_lot_stats": portal_lot_stats,
         "checks": checks,
-        "clock_and_basis": _clock_and_basis("xm"),
-        "reasons": {
-            "gross_commission_usd": "xm_gross_api_unavailable_verify_lot_stats_total_basis",
-            "net_after_rebate_usd": "missing_component",
-        },
+        "clock_and_basis": _clock_and_basis(
+            "xm",
+            gross_source="xm_portal_lot_rebate_statistics (คอมมิชชั่นรวม footer)",
+        ),
     }
 
 
@@ -522,7 +564,13 @@ def parse_xm_traders_trades_rows(
     complete: bool = True,
     reported_total_rows: int | None = None,
 ) -> dict[str, Any]:
-    """Aggregate XM `#/reports/traders-trades` rows by campaign and EET close date (fail-closed)."""
+    """Aggregate XM `#/reports/traders-trades` rows by campaign and EET close date (fail-closed).
+
+    Live-verified column semantics:
+      - คอมมิชชั่นรวม = GROSS commission
+      - ค่าคอมรีเบตสำหรับนักเทรด = rebate paid to traders
+      - แอฟฟิลิเอตคอมฯ = GROSS minus rebate (already NET)
+    """
     if not complete:
         return {"ok": False, "reason": "traders_trades_truncated", "by_campaign": None, "by_date": None}
     idx_camp = _find_col_index(headers, ("แคมเปญ", "campaign"))
@@ -531,7 +579,7 @@ def parse_xm_traders_trades_rows(
     idx_aff = _find_col_index(headers, ("แอฟฟิลิเอตคอมฯ", "affiliate commission"))
     idx_rebate = _find_col_index(headers, ("ค่าคอมรีเบตสำหรับนักเทรด", "trader rebate commission", "trader rebate"))
     idx_total = _find_col_index(headers, ("คอมมิชชั่นรวม", "total commission"))
-    if idx_camp is None or idx_close is None or idx_aff is None or idx_rebate is None:
+    if idx_camp is None or idx_close is None or idx_aff is None or idx_rebate is None or idx_total is None:
         return {"ok": False, "reason": "traders_trades_headers_missing", "by_campaign": None, "by_date": None}
 
     footer_candidates: list[list[str]] = [[_norm_text(c) for c in r] for r in footer_rows if any(_norm_text(c) for c in r)]
@@ -562,7 +610,7 @@ def parse_xm_traders_trades_rows(
     sum_rebate = 0.0
     sum_total = 0.0
     for row in trade_rows:
-        if len(row) <= max(idx_camp, idx_close, idx_aff, idx_rebate):
+        if len(row) <= max(idx_camp, idx_close, idx_aff, idx_rebate, idx_total):
             return {"ok": False, "reason": "traders_trades_row_shape_error", "by_campaign": None, "by_date": None}
         close_d = _parse_xm_date_cell(row[idx_close])
         if close_d is None:
@@ -571,17 +619,14 @@ def parse_xm_traders_trades_rows(
             return {"ok": False, "reason": "period_mismatch", "by_campaign": None, "by_date": None}
         aff_v = _parse_number_strict(row[idx_aff])
         reb_v = _parse_number_strict(row[idx_rebate])
-        tot_v = _parse_number_strict(row[idx_total]) if idx_total is not None and idx_total < len(row) else None
+        tot_v = _parse_number_strict(row[idx_total])
         lots_v = _parse_number_strict(row[idx_lots]) if idx_lots is not None and idx_lots < len(row) else None
-        if aff_v is None or reb_v is None:
-            return {"ok": False, "reason": "traders_trades_missing_amount", "by_campaign": None, "by_date": None}
-        if idx_total is not None and tot_v is None:
+        if aff_v is None or reb_v is None or tot_v is None:
             return {"ok": False, "reason": "traders_trades_missing_amount", "by_campaign": None, "by_date": None}
         camp = row[idx_camp] or "unknown"
         sum_aff += aff_v
         sum_rebate += reb_v
-        if tot_v is not None:
-            sum_total += tot_v
+        sum_total += tot_v
 
         cb = by_campaign.setdefault(
             camp,
@@ -589,8 +634,9 @@ def parse_xm_traders_trades_rows(
         )
         cb["trades"] += 1
         cb["lots"] += lots_v or 0.0
-        cb["gross_commission_usd"] += aff_v
+        cb["gross_commission_usd"] += tot_v
         cb["rebate_paid_usd"] += reb_v
+        cb["net_after_rebate_usd"] += aff_v
 
         db = by_date.setdefault(
             close_d,
@@ -598,25 +644,35 @@ def parse_xm_traders_trades_rows(
         )
         db["trades"] += 1
         db["lots"] += lots_v or 0.0
-        db["gross_commission_usd"] += aff_v
+        db["gross_commission_usd"] += tot_v
         db["rebate_paid_usd"] += reb_v
+        db["net_after_rebate_usd"] += aff_v
+
+    tol = _xm_rounding_tol(len(trade_rows))
+    if abs((sum_total - sum_rebate) - sum_aff) > tol:
+        return {"ok": False, "reason": "traders_trades_identity_mismatch", "by_campaign": None, "by_date": None}
 
     for bucket in list(by_campaign.values()) + list(by_date.values()):
         bucket["lots"] = round(bucket["lots"], 4)
         bucket["gross_commission_usd"] = round(bucket["gross_commission_usd"], 2)
         bucket["rebate_paid_usd"] = round(bucket["rebate_paid_usd"], 2)
-        bucket["net_after_rebate_usd"] = round(bucket["gross_commission_usd"] - bucket["rebate_paid_usd"], 2)
+        bucket["net_after_rebate_usd"] = round(bucket["net_after_rebate_usd"], 2)
 
     sum_aff_r = round(sum_aff, 2)
     sum_reb_r = round(sum_rebate, 2)
-    sum_tot_r = round(sum_total, 2) if idx_total is not None else None
+    sum_tot_r = round(sum_total, 2)
     footer_match: bool | None = None
     if footer_candidates:
         f = footer_candidates[-1]
         f_aff = _parse_number_strict(f[idx_aff]) if idx_aff < len(f) else None
         f_reb = _parse_number_strict(f[idx_rebate]) if idx_rebate < len(f) else None
-        if f_aff is not None and f_reb is not None:
-            footer_match = abs(sum_aff_r - f_aff) <= _MONEY_TOL and abs(sum_reb_r - f_reb) <= _MONEY_TOL
+        f_tot = _parse_number_strict(f[idx_total]) if idx_total < len(f) else None
+        if f_aff is not None and f_reb is not None and f_tot is not None:
+            footer_match = (
+                abs(sum_aff - f_aff) <= tol
+                and abs(sum_rebate - f_reb) <= tol
+                and abs(sum_total - f_tot) <= tol
+            )
             if not footer_match:
                 return {"ok": False, "reason": "traders_trades_footer_mismatch", "by_campaign": None, "by_date": None}
 
@@ -624,13 +680,16 @@ def parse_xm_traders_trades_rows(
         "ok": True,
         "rows_read": len(trade_rows),
         "reported_count": reported_total_rows,
-        "affiliate_commission_usd": sum_aff_r,
+        "gross_commission_usd": sum_tot_r,
         "rebate_paid_usd": sum_reb_r,
+        "net_after_rebate_usd": sum_aff_r,
+        "affiliate_commission_usd": sum_aff_r,
         "total_commission_usd": sum_tot_r,
         "footer_match": footer_match,
+        "identity_check_ok": True,
         "by_campaign": dict(sorted(by_campaign.items())),
         "by_date": dict(sorted(by_date.items())),
-        "tiers_match_total": abs(round(sum(v["rebate_paid_usd"] for v in by_campaign.values()), 2) - sum_reb_r) <= _MONEY_TOL,
+        "tiers_match_total": abs(sum(v["rebate_paid_usd"] for v in by_campaign.values()) - sum_reb_r) <= tol,
     }
 
 
@@ -1152,11 +1211,12 @@ def _ssh_tunnel(host_alias: str, local_port: int, remote_port: int) -> Iterator[
 
 
 def _report_snapshot(page: Any) -> str:
-    """Read a lightweight snapshot of the rendered report table/summary text (never logged)."""
+    """Read a lightweight snapshot of the rendered report table ONLY when it has a tbody row (never the <select> picker)."""
     try:
         return str(page.evaluate(
-            "()=>{const el=document.querySelector('table, .report-summary, .period-picker-filter__display');"
-            "return el?el.innerText:'';}"
+            "()=>{const t=document.querySelector('table');"
+            "if(!t||t.querySelectorAll('tbody tr').length===0)return '';"
+            "return t.innerText||'';}"
         ) or "")
     except Exception:  # noqa: BLE001
         return ""
@@ -1439,9 +1499,9 @@ def _default_browser_fetcher(
                     period_to=eff_to,
                 )
 
-                # XM secondary (optional, fail-closed): #/reports/traders-trades campaign breakdown.
-                campaign_res: dict[str, Any] | None = None
-                if broker_cfg.get("fetch_campaign_breakdown", True):
+                # XM secondary (disabled by default: December has 226 pages of 50 rows).
+                campaign_res: dict[str, Any]
+                if broker_cfg.get("fetch_campaign_breakdown", False):
                     try:
                         page.goto(trades_url, wait_until="domcontentloaded", timeout=30000)
                         page.wait_for_timeout(4000)
@@ -1466,6 +1526,8 @@ def _default_browser_fetcher(
                         campaign_res = {"ok": False, "reason": str(exc) or "period_not_applied", "by_campaign": None, "by_date": None}
                     except Exception as exc:  # noqa: BLE001
                         campaign_res = {"ok": False, "reason": f"traders_trades_{type(exc).__name__.lower()}", "by_campaign": None, "by_date": None}
+                else:
+                    campaign_res = {"ok": False, "reason": "disabled_too_many_pages", "by_campaign": None, "by_date": None}
 
                 return {
                     "kind": "xm_portal_v2",
@@ -2146,6 +2208,7 @@ def _exness_aggregate_direct(
         "gross_commission_usd": gross,
         "rebate_paid_usd": rebate_paid,
         "net_after_rebate_usd": net,
+        "gross_without_rebate_group_usd": checks["rewards_minus_clients_gross_usd"],
         "data_as_of": max_date or min(date.today().isoformat(), period_to),
         "period_from": period_from,
         "period_to": period_to,
@@ -2591,40 +2654,51 @@ def _merge_xm_api_and_portal(api_res: dict[str, Any], portal_res: dict[str, Any]
         rebate = round(float(portal_res["rebate_paid_usd"]), 2)
         gross = merged.get("gross_commission_usd")
         merged["rebate_paid_usd"] = rebate
-        merged["net_after_rebate_usd"] = round(float(gross) - rebate, 2) if gross is not None else None
         reasons = dict(merged.get("reasons") or {})
         reasons.pop("rebate_paid_usd", None)
-        if merged["net_after_rebate_usd"] is not None:
-            reasons.pop("net_after_rebate_usd", None)
-        else:
-            reasons["net_after_rebate_usd"] = "missing_component"
-        if reasons:
-            merged["reasons"] = reasons
-        else:
-            merged.pop("reasons", None)
+
+        portal_gross_mismatch = False
         if "portal_lot_stats" in portal_res:
             pls = portal_res["portal_lot_stats"]
             merged["portal_lot_stats"] = pls
             portal_total = pls.get("total_commission_usd")
-            net_v = merged["net_after_rebate_usd"]
+            tol = _xm_rounding_tol(int(pls.get("daily_count") or 1))
+            gross_matches = (
+                abs(float(gross) - float(portal_total)) <= tol
+                if (gross is not None and portal_total is not None)
+                else None
+            )
+            gross_diff = (
+                round(float(gross) - float(portal_total), 2)
+                if (gross is not None and portal_total is not None)
+                else None
+            )
             merged["portal_reconciliation"] = {
                 "api_gross_usd": gross,
-                "portal_rebate_paid_usd": rebate,
-                "api_gross_minus_portal_rebate_usd": net_v,
                 "portal_total_commission_usd": portal_total,
+                "gross_diff_usd": gross_diff,
+                "tolerance_usd": tol,
+                "matches_portal_total_vs_gross": gross_matches,
+                "portal_rebate_paid_usd": rebate,
                 "portal_sub_affiliate_usd": pls.get("sub_affiliate_commission_usd"),
                 "portal_adjustments_usd": pls.get("adjustments_usd"),
-                "matches_portal_total_vs_net": (
-                    abs(net_v - portal_total) <= _MONEY_TOL
-                    if (net_v is not None and portal_total is not None)
-                    else None
-                ),
-                "matches_portal_total_vs_gross": (
-                    abs(float(gross) - portal_total) <= _MONEY_TOL
-                    if (gross is not None and portal_total is not None)
-                    else None
-                ),
             }
+            if gross_matches is False:
+                portal_gross_mismatch = True
+
+        if gross is None:
+            merged["net_after_rebate_usd"] = None
+            reasons["net_after_rebate_usd"] = "missing_component"
+        elif portal_gross_mismatch:
+            merged["net_after_rebate_usd"] = None
+            reasons["net_after_rebate_usd"] = "xm_api_gross_mismatch_portal_total"
+        else:
+            merged["net_after_rebate_usd"] = round(float(gross) - rebate, 2)
+            reasons.pop("net_after_rebate_usd", None)
+        if reasons:
+            merged["reasons"] = reasons
+        else:
+            merged.pop("reasons", None)
         if "checks" in portal_res:
             merged["checks"] = portal_res["checks"]
         if "by_campaign" in portal_res:
