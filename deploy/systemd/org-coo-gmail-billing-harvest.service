@@ -1,0 +1,23 @@
+# Monthly Gmail billing harvest wake to COS (last day of month, 18:00 Asia/Bangkok).
+# NOT installed yet — awaits COS order id and go-live card.
+[Unit]
+Description=Wake COS for Monthly Gmail Billing Harvest (18:00 TH last day of month)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+UMask=0027
+WorkingDirectory=/opt/MoonieXHQ/Agents/Core
+Environment=HOME=/root
+Environment=PYTHONUNBUFFERED=1
+Environment=ORG_HOST=contabo
+Environment=PYTHONPATH=/opt/MoonieXHQ/Agents/Core
+Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/bin/bash /opt/MoonieXHQ/Agents/Core/scripts/hub/with-org-db-env.sh /opt/MoonieXHQ/Agents/Core/.venv/bin/python -m tools.report_runner --wake-billing-harvest --json
+TimeoutStartSec=2min
+Nice=10
+CPUQuota=25%
+MemoryHigh=192M
+MemoryMax=256M
