@@ -78,7 +78,9 @@ Google Drive (root) — pass.gob1@gmail.com
 │   │   ├── Broker Info & Data/
 │   │   ├── Proposals/
 │   │   ├── Mooniex Finance/      → Contracts/, Invoices/, Marketing/,
-│   │   │                           Quotations/, Company Docs/, Payslips/
+│   │   │                           Quotations/, Company Docs/, Payslips/,
+│   │   │                           Receipts/, Payment Slips/, Billing &
+│   │   │                           Expenses/, Financial Reports/ (NEW 2026-12-31)
 │   │   ├── Logos/
 │   │   ├── Images/               → 📰 Economic calendar/, 📈 Pivot Points/,
 │   │   │                           📊 iDeaTrade/
@@ -575,6 +577,11 @@ Google Drive (root) — pass.gob1@gmail.com
 | `PROJECT/MOONIEX/LINE Sticker/V2` | `1JZiF40NZjX1zqBimIESBKJG1qpnDvXcG` | V2 set (40), CEO-picked, flat. |
 | `PROJECT/MOONIEX/LINE Sticker/V3` | `1_CqaW38LpnY6ln-z4UE0KLLQepns4je9` | V3 set, flat. |
 | `PROJECT/MOONIEX/LINE Sticker/V4` | `1rzkgB5qT9Xl2DOxOsrSOIbaqZgqEuxwE` | V4 set, flat. |
+| `PROJECT/MOONIEX/Mooniex Finance` | `1zYrN-qNvlZRU5lXQr-Z4JKY47sj7xfah` | Finance root, owner only. Holds the six older folders plus the four below (CEO Q-20261231-1229-4fbc, order O-20261231-1928-35e6, created 2026-12-31 by Drive REST from Contabo, cto-c93d9ff5). No level below these. |
+| `PROJECT/MOONIEX/Mooniex Finance/Receipts (ใบเสร็จรับเงิน)` | `1zLPkH0rBXu7X5GI38yG4nA-3XP2RPYzO` | Receipts issued to sponsors, each paired with one quotation, made only after the payment proof is in: `REC<YYYYMM><NNNN>_QT<…>_<Client>.pdf`. Owner only, never a sharing link. |
+| `PROJECT/MOONIEX/Mooniex Finance/Payment Slips (หลักฐานโอน)` | `1irw7MZGFINUD_C6PbmWkHJa7l8_w1J5z` | Proof of money received: transfer slips, Binance TH, 50 ทวิ: `SLIP_<YYYY-MM-DD>_QT<…>_<Client>.jpg`. Owner only, never a sharing link. |
+| `PROJECT/MOONIEX/Mooniex Finance/Billing & Expenses (บิลรายจ่าย)` | `1ZylJaKS-Xmskm8QbH0R08Halx3XActGH` | Every expense bill, from Gmail or sent in by the CEO: `<YYYY-MM>_<Vendor>_<amount>.pdf`. Owner only, never a sharing link. |
+| `PROJECT/MOONIEX/Mooniex Finance/Financial Reports (รายงานการเงิน)` | `156Iv885P4jcfpquKkoiH7WHgO18hw2h_` | The five report PDFs (daily, weekly, monthly, quarterly, annual), date and type first in the name: `2027-01-01_DAILY_MoonieX_Finance.pdf`. Owner only, never a sharing link. |
 | `PROJECT/MOONIEX/CUSTOMERS` | *(pending first real run)* | APPROVED 2026-12-02 (PM-20261227-039): MoonieX Care customer folders `<display name> · <LINE id last 6>/` with `Media/` and `Payments/`. Private to CEO Drive, no sharing links; written only by `care_send` / `ingest` (`tools/care_drive_file.py`, `--dry-run` default, md5 read back by id, never deletes). Fill real Drive ID on the first live run. |
 | `PROJECT/LUNGNOTE` | `113iaRrHorZ7Z8be2bAGbw59tIPbdoWjB` | Empty, awaiting first files. |
 | `PROJECT/BRAND PROMPT` | `1A306O59m-X20MrqCsT_bZocAJ73RNAWT` | Empty, awaiting first files. |
