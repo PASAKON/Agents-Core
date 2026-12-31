@@ -122,6 +122,35 @@ def test_validate_caption_blocks_internal_tags():
             mp._validate_caption_no_internal_leaks(bad)
 
 
+def test_submit_refuses_internal_note_in_title_before_copying_files(monkeypatch, tmp_path: Path):
+    """BL EP88V2 / HNY2027V2: '(V2 ...)' sat in the title, which Stage 3, YouTube and Facebook publish."""
+    import argparse
+    import pytest
+
+    video, cover = tmp_path / "v.mp4", tmp_path / "c.jpg"
+    video.write_bytes(b"v")
+    cover.write_bytes(b"c")
+
+    def _no_side_effect(*a, **k):
+        raise AssertionError("files were copied before the title check")
+
+    monkeypatch.setattr(mp.subprocess, "run", _no_side_effect)
+    monkeypatch.setattr(mp, "_stream_file_to_contabo", _no_side_effect)
+
+    def submit(title: str):
+        return mp.cmd_submit(argparse.Namespace(
+            account="black_liquidity", ep="EP88V2", video=str(video), cover=str(cover), title=title,
+            description="สถิติทอง 12 ปี #blackliquidity #forex #gold #trading", description_file=None,
+            tiktok_caption=None, date="1 JAN 2027",
+        ))
+
+    for bad in ("ตรุษจีนทองขึ้นทุกปี? (V2 แก้ Hook 4 จังหวะ)", "สวัสดีปีใหม่ 2027 (V2 ลิปซิงค์ 1.9)"):
+        with pytest.raises(ValueError, match="Refused title.*E_CAPTION_INTERNAL_LEAK"):
+            submit(bad)
+    with pytest.raises(AssertionError, match="files were copied"):
+        submit("ตรุษจีนทองขึ้นทุกปี? เปิดสถิติ 12 ปี")
+
+
 def test_shrink_encode_is_light_on_contabo_and_full_speed_elsewhere(monkeypatch, tmp_path: Path):
     from tools import mooniex_poster as mp
 
