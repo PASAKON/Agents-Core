@@ -9,9 +9,16 @@ brokers:
     port: 9286
     local_tunnel_port: 29386
     host: mypartners.xm.com
+    clock: EET
     entry_route: "#/"
-    report_route: "#/reports/traders-trades"
-    custom_period_value: "3"
+    report_route: "#/reports/lot-rebate-statistics"
+    lot_stats_route: "#/reports/lot-rebate-statistics"
+    lot_stats_custom_period_value: "6"
+    traders_trades_route: "#/reports/traders-trades"
+    traders_trades_custom_period_value: "3"
+    traders_trades_max_pages: 60
+    fetch_campaign_breakdown: false
+    custom_period_value: "6"
     allowed_routes:
       - "#/"
       - "#/reports/lot-rebate-statistics"
@@ -41,10 +48,12 @@ brokers:
 
   exness:
     # Exness Browser Home port is not configured yet in config/agy-browse.yaml.
-    # Leave null until the Browser Home is registered; the tool reports null + reason.
+    # Direct Partner API runs via docker exec node inside the ClaudeFlow webhook container.
     home: null
     port: null
     host: my.exnessaffiliates.com
+    clock: UTC
+    docker_container: mooniex-claudeflow-claudeflow-webhook-1
     entry_route: "/"
     report_route: "/reports/rewards"
     allowed_routes:
@@ -56,6 +65,10 @@ brokers:
       - "/reports/rewards"
       - "/reports/rebates"
     forbidden_substrings:
+      - payments/retry
+      - /payments
+      - /retry
+      - approvals/history
       - payout
       - withdraw
       - transfer

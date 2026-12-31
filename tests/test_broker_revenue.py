@@ -198,17 +198,30 @@ def test_xm_missing_generate_or_confirm_button_returns_period_not_applied():
         def fill(self, value: str) -> None:
             pass
 
-        def click(self) -> None:
+        def click(self, force: bool = False) -> None:
             if self._on_click:
                 self._on_click()
 
         def inner_text(self) -> str:
             return ""
 
+        def nth(self, idx: int) -> "_FakeLoc":
+            return self
+
+        def locator(self, sel: str) -> "_FakeLoc":
+            return _FakeLoc(1)
+
+        def filter(self, has_text=None) -> "_FakeLoc":
+            return self
+
+        def select_option(self, label: str = "", value: str = "") -> None:
+            pass
+
     class _FakePage:
-        def __init__(self, *, confirm_count: int = 1, gen_count: int = 1):
+        def __init__(self, *, confirm_count: int = 1, gen_count: int = 1, apply_count: int = 1):
             self._confirm = confirm_count
             self._gen = gen_count
+            self._apply = apply_count
             self._snap = "before"
 
         def select_option(self, sel: str, val: str) -> None:
@@ -221,16 +234,20 @@ def test_xm_missing_generate_or_confirm_button_returns_period_not_applied():
             return self._snap
 
         def locator(self, sel: str) -> _FakeLoc:
+            if "btn-red" in sel:
+                return _FakeLoc(self._apply)
             if "confirm" in sel:
                 return _FakeLoc(self._confirm)
             if "สร้างรายงาน" in sel:
                 return _FakeLoc(self._gen, on_click=lambda: setattr(self, "_snap", "after"))
             return _FakeLoc(1)
 
-    with pytest.raises(br.PeriodNotApplied):
-        br._apply_xm_period(_FakePage(confirm_count=0), {"custom_period_value": "3"}, "2026-12-01", "2026-12-31")
-    with pytest.raises(br.PeriodNotApplied):
-        br._apply_xm_period(_FakePage(gen_count=0), {"custom_period_value": "3"}, "2026-12-01", "2026-12-31")
+    with pytest.raises(br.PeriodNotApplied, match="period_apply_button_missing"):
+        br._apply_xm_period(_FakePage(apply_count=0), {"custom_period_value": "6"}, "2026-12-01", "2026-12-31")
+    with pytest.raises(br.PeriodNotApplied, match="period_confirm_button_missing"):
+        br._apply_xm_period(_FakePage(confirm_count=0), {"custom_period_value": "6"}, "2026-12-01", "2026-12-31")
+    with pytest.raises(br.PeriodNotApplied, match="period_not_applied"):
+        br._apply_xm_period(_FakePage(gen_count=0), {"custom_period_value": "6"}, "2026-12-01", "2026-12-31")
 
     # End-to-end through collect_broker -> null money fields with 'period_not_applied'
     @contextmanager
@@ -322,6 +339,8 @@ def test_route_allowlist_and_forbidden_refusals():
 
     for bad_exness in (
         "https://my.exnessaffiliates.com/payout",
+        "https://my.exnessaffiliates.com/payments/retry",
+        "https://my.exnessaffiliates.com/api/v2/autorebates/approvals/history/",
         "https://my.exnessaffiliates.com/rebates/groups/123/edit",
         "https://my.exnessaffiliates.com/settings",
         "https://my.exnessaffiliates.com/unknown",
@@ -354,13 +373,13 @@ def test_lock_acquired_and_released_on_success_and_login_needed(monkeypatch, cap
     assert out["exness"]["reasons"]["gross_commission_usd"] == "exness_home_not_configured"
 
     events.clear()
-    monkeypatch.setattr(br, "collect_xm_api", lambda month: None)
-    monkeypatch.setattr(br, "collect_exness_api", lambda month: None)
+    monkeypatch.setattr(br, "_collect_xm_api_range", lambda *a, **kw: None)
+    monkeypatch.setattr(br, "_collect_exness_api_range", lambda *a, **kw: None)
     monkeypatch.setattr(br, "_default_lock_ctx", fake_lock)
     monkeypatch.setattr(
         br,
         "_default_browser_fetcher",
-        lambda broker, cfg, month: ("https://mypartners.xm.com/#/login", XM_LOGIN_HTML),
+        lambda broker, cfg, p_from, **kw: ("https://mypartners.xm.com/#/login", XM_LOGIN_HTML),
     )
     rc = br.main(["--month", "2026-12"])
     captured = capsys.readouterr()
@@ -432,11 +451,13 @@ def test_load_partner_env_explicit_and_dotenv_fallback(tmp_path: Path, monkeypat
     assert explicit == {"XM_API_TOKEN": "only-this"}
 
 
-def test_exness_api_pagination_date_filter_no_pii_and_rebate_null():
+def test_exness_api_pagination_date_filter_no_pii_and_fail_closed():
     calls: list[str] = []
 
     def fake_http(method: str, url: str, *, headers=None, json_body=None, timeout_s=25.0):
         calls.append(f"{method} {url}")
+        assert "approvals/history" not in url
+        assert "payments/retry" not in url
         if url.endswith("/api/auth/"):
             assert json_body == {"login": "p@example.invalid", "password": "pw"}
             return 200, {"token": "jwt-test-val"}
@@ -452,7 +473,6 @@ def test_exness_api_pagination_date_filter_no_pii_and_rebate_null():
                         "partner_code": "secret_code",
                     }
                 ] * 500
-                # Out-of-month row must be filtered out defensively
                 page1[0] = {
                     "reward_date": "2026-11-30",
                     "reward_usd": 999.00,
@@ -465,8 +485,43 @@ def test_exness_api_pagination_date_filter_no_pii_and_rebate_null():
                 ],
                 "totals": {"count": 501},
             }
-        if "/api/v2/autorebates/approvals/history/" in url:
-            return 404, {"detail": "not found"}
+        if "/api/v2/autorebates/groups/" in url:
+            return 200, {"data": [{"group_id": 1, "group_title": "Tier A", "group_type": "AUTO", "rebate_period": "DAILY", "rebate_percent": 0}]}
+        if "/api/v2/autorebates/clients/" in url:
+            # MUST filter with date_from/date_to, never reward_date_from/to!
+            assert "date_from=2026-12-01" in url and "date_to=2026-12-31" in url
+            assert "reward_date_from=" not in url
+            if "offset=0" in url:
+                return 200, {
+                    "data": [
+                        {
+                            "group_id": 1,
+                            "group_title": "Tier A",
+                            "rebate_percent": 0,
+                            "rebate_size": {"min": 30, "max": 30},
+                            "client_account_type": "Standard",
+                            "client_account": "99887766",
+                            "reward_usd": 10.0,
+                            "processed_rebate_usd": 3.0,
+                        }
+                    ] * 500,
+                    "totals": {"count": 501},
+                }
+            return 200, {
+                "data": [
+                    {
+                        "group_id": 1,
+                        "group_title": "Tier A",
+                        "rebate_percent": 0,
+                        "rebate_size": {"min": 50, "max": 50},
+                        "client_account_type": "Pro",
+                        "client_account": "55443322",
+                        "reward_usd": 20.0,
+                        "processed_rebate_usd": None,  # missing rebate -> fail closed!
+                    }
+                ],
+                "totals": {"count": 501},
+            }
         raise AssertionError(url)
 
     res = br.collect_exness_api(
@@ -475,34 +530,50 @@ def test_exness_api_pagination_date_filter_no_pii_and_rebate_null():
         http_json=fake_http,
     )
     assert res is not None
-    # 499 * 10.50 + 20.25 = 5239.50 + 20.25 = 5259.75
     assert res["gross_commission_usd"] == 5259.75
     assert res["rebate_paid_usd"] is None
     assert res["net_after_rebate_usd"] is None
     assert res["data_as_of"] == "2026-12-28"
     assert res["source"] == "exness_partner_api"
+    assert res["checks"]["clients_rows_read"] == 501
+    assert res["checks"]["clients_missing_rebate_rows"] == 1
     assert res["reasons"] == {
-        "rebate_paid_usd": "rebate_not_in_exness_api",
+        "rebate_paid_usd": "exness_clients_missing_rebate_amount",
         "net_after_rebate_usd": "missing_component",
     }
+    assert res["clock_and_basis"]["broker_clock"] == "UTC"
     blob = json.dumps(res)
     for leaked in ("99887766", "11112222", "55443322", "deadbeef", "secret_code", "p@example.invalid"):
         assert leaked not in blob
 
 
-def test_exness_api_computes_net_from_dated_approvals_and_raises_on_401():
+def test_exness_api_computes_net_from_clients_tiers_and_raises_on_401():
     def fake_http(method: str, url: str, *, headers=None, json_body=None, timeout_s=25.0):
+        assert "approvals/history" not in url
         if url.endswith("/api/auth/"):
             return 200, {"token": "jwt-ok"}
         if "/api/reports/rewards/" in url:
-            return 200, {"data": [{"reward_date": "2026-12-10", "reward_usd": 300.0}]}
-        if "/api/v2/autorebates/approvals/history/" in url:
             return 200, {
                 "data": [
-                    {"approved_at": "2026-12-12T10:00:00Z", "processed_rebate_usd": 45.5},
-                    {"approved_at": "2026-11-30T23:59:59Z", "processed_rebate_usd": 99.0},
-                    {"approved_at": "2026-12-15T10:00:00Z"},  # no USD field
+                    {"reward_date": "2026-12-10", "reward_usd": 200.0},
+                    {"reward_date": "2026-12-11", "reward_usd": 100.0},
+                ],
+                "totals": {"count": 2, "reward_usd": 300.0},
+            }
+        if "/api/v2/autorebates/groups/" in url:
+            return 200, {
+                "data": [
+                    {"group_id": 10, "group_title": "Auto 30", "group_type": "AUTO", "rebate_period": "DAILY", "rebate_percent": 0},
+                    {"group_id": 20, "group_title": "Manual 10", "group_type": "MANUAL", "rebate_period": "DAILY", "rebate_percent": 0},
                 ]
+            }
+        if "/api/v2/autorebates/clients/" in url:
+            return 200, {
+                "data": [
+                    {"group_id": 10, "group_title": "Auto 30", "rebate_percent": 0, "rebate_size": {"min": 30, "max": 30}, "reward_usd": 150.0, "processed_rebate_usd": 45.0},
+                    {"group_id": 20, "group_title": "Manual 10", "rebate_percent": 0, "rebate_size": {"min": 10, "max": 10}, "reward_usd": 100.0, "processed_rebate_usd": 10.0},
+                ],
+                "totals": {"count": 2},
             }
         raise AssertionError(url)
 
@@ -512,9 +583,16 @@ def test_exness_api_computes_net_from_dated_approvals_and_raises_on_401():
         http_json=fake_http,
     )
     assert res["gross_commission_usd"] == 300.0
-    assert res["rebate_paid_usd"] == 45.5
-    assert res["net_after_rebate_usd"] == 254.5
+    assert res["rebate_paid_usd"] == 55.0
+    assert res["net_after_rebate_usd"] == 245.0
     assert "reasons" not in res
+    assert res["checks"]["tiers_match_total"] is True
+    assert res["checks"]["rewards_minus_clients_gross_usd"] == 50.0
+    assert res["gross_without_rebate_group_usd"] == 50.0
+    assert res["by_rebate_size"]["30%"]["rebate_paid_usd"] == 45.0
+    assert res["by_rebate_size"]["10%"]["rebate_paid_usd"] == 10.0
+    assert res["by_group_type"]["AUTO"]["rebate_paid_usd"] == 45.0
+    assert res["by_group_type"]["MANUAL"]["rebate_paid_usd"] == 10.0
 
     # Auth 401 -> LoginNeeded
     with pytest.raises(br.LoginNeeded):
@@ -532,11 +610,12 @@ def test_exness_api_zero_rows_and_missing_creds():
         env={"EXNESS_PARTNER_EMAIL": "p@example.invalid", "EXNESS_PARTNER_PASSWORD": "pw"},
         http_json=lambda m, u, **kw: (
             (200, {"token": "jwt-0"}) if u.endswith("/api/auth/")
-            else (200, {"data": []})
+            else (200, {"data": [], "totals": {"count": 0}})
         ),
     )
     assert res["gross_commission_usd"] == 0.0
-    assert res["rebate_paid_usd"] is None
+    assert res["rebate_paid_usd"] == 0.0
+    assert res["net_after_rebate_usd"] == 0.0
     assert res["source"] == "exness_partner_api"
 
 
@@ -612,7 +691,29 @@ def test_xm_tier1_preserved_when_tier2_browser_needs_login_and_api_only_flag(mon
     )
     assert merged_fail["gross_commission_usd"] == 200.0
     assert merged_fail["rebate_paid_usd"] is None
-    assert merged_fail["reasons"]["rebate_paid_usd"] == "rebate_not_in_xm_api_and_portal_unavailable"
+    assert merged_fail["portal_reason"] == "login_needed"
+    assert merged_fail["reasons"]["rebate_paid_usd"] == "rebate_not_in_xm_api_and_portal_login_needed"
+
+    # Tier-2 specific failure reason (e.g. lock_held / period_not_applied) is preserved too!
+    class HomeLockHeld(Exception):
+        pass
+
+    @contextmanager
+    def busy_lock(key, purpose):
+        raise HomeLockHeld("busy")
+        yield  # pragma: no cover
+
+    merged_busy = br.collect_broker(
+        "xm",
+        cfg,
+        "2026-12",
+        lock_factory=busy_lock,
+        browser_fetcher=lambda *a: None,
+        api_fetcher=lambda b, m: dict(api_xm),
+        api_only=False,
+    )
+    assert merged_busy["portal_reason"] == "lock_held"
+    assert merged_busy["reasons"]["rebate_paid_usd"] == "rebate_not_in_xm_api_and_portal_lock_held"
 
     # Tier-2 succeeds -> merges rebate_paid_usd and computes net_after_rebate_usd!
     merged_ok = br.collect_broker(
@@ -630,7 +731,7 @@ def test_xm_tier1_preserved_when_tier2_browser_needs_login_and_api_only_flag(mon
     assert "reasons" not in merged_ok
 
     # CLI --api-only never touches browser and returns API result
-    monkeypatch.setattr(br, "collect_exness_api", lambda month: {
+    monkeypatch.setattr(br, "_collect_exness_api_range", lambda *a, **kw: {
         "gross_commission_usd": 88.0,
         "rebate_paid_usd": None,
         "net_after_rebate_usd": None,
@@ -648,12 +749,21 @@ def test_xm_tier1_preserved_when_tier2_browser_needs_login_and_api_only_flag(mon
     assert out["exness"]["source"] == "exness_partner_api"
 
 
-def test_exness_api_tier1a_summary_and_fallback_to_direct():
-    def t1a_http(method: str, url: str, *, headers=None, json_body=None, timeout_s=15.0):
-        assert "/internal/sompong/partner/summary?" in url
-        assert "broker=exness" in url
-        assert headers == {"Authorization": "Bearer test-internal"}
-        return 200, {"broker": "exness", "commission": 321.5}
+def test_exness_api_never_returns_early_on_summary_without_rebate():
+    # Direct API MUST run even when 127.0.0.1:3011 summary is configured!
+    seen_urls: list[str] = []
+
+    def direct_wins_http(method: str, url: str, *, headers=None, json_body=None, timeout_s=25.0):
+        seen_urls.append(url)
+        if url.endswith("/api/auth/"):
+            return 200, {"token": "jwt-ok"}
+        if "/api/reports/rewards/" in url:
+            return 200, {"data": [{"reward_date": "2026-12-10", "reward_usd": 100.0}], "totals": {"count": 1, "reward_usd": 100.0}}
+        if "/api/v2/autorebates/groups/" in url:
+            return 200, {"data": [{"group_id": 1, "group_title": "Auto 30", "group_type": "AUTO", "rebate_period": "DAILY", "rebate_percent": 0}]}
+        if "/api/v2/autorebates/clients/" in url:
+            return 200, {"data": [{"group_id": 1, "group_title": "Auto 30", "rebate_percent": 0, "rebate_size": {"min": 30, "max": 30}, "reward_usd": 100.0, "processed_rebate_usd": 30.0}], "totals": {"count": 1}}
+        raise AssertionError(url)
 
     r1 = br.collect_exness_api(
         "2026-12",
@@ -663,23 +773,19 @@ def test_exness_api_tier1a_summary_and_fallback_to_direct():
             "EXNESS_PARTNER_EMAIL": "p@example.invalid",
             "EXNESS_PARTNER_PASSWORD": "pw",
         },
-        http_json=t1a_http,
+        http_json=direct_wins_http,
     )
-    assert r1["gross_commission_usd"] == 321.5
-    assert r1["rebate_paid_usd"] is None
-    assert r1["source"] == "exness_partner_api"
-    assert r1["reasons"]["rebate_paid_usd"] == "rebate_not_in_exness_api"
+    assert r1["gross_commission_usd"] == 100.0
+    assert r1["rebate_paid_usd"] == 30.0
+    assert r1["net_after_rebate_usd"] == 70.0
+    assert all("127.0.0.1:3011" not in u for u in seen_urls)
 
-    # Unreachable Tier-1a -> falls through to direct /api/auth/
-    def fallback_http(method: str, url: str, *, headers=None, json_body=None, timeout_s=25.0):
-        if "127.0.0.1:3011" in url:
+    # When direct API fails, summary acts as gross-only fallback carrying the direct error reason.
+    def direct_fail_summary_ok(method: str, url: str, *, headers=None, json_body=None, timeout_s=25.0):
+        if "/api/auth/" in url:
             raise OSError("partner_http_error")
-        if url.endswith("/api/auth/"):
-            return 200, {"token": "jwt-ok"}
-        if "/api/reports/rewards/" in url:
-            return 200, {"data": [{"reward_date": "2026-12-10", "reward_usd": 55.25}]}
-        if "/api/v2/autorebates/approvals/history/" in url:
-            return 404, {}
+        if "/internal/sompong/partner/summary?" in url:
+            return 200, {"broker": "exness", "commission": 321.5}
         raise AssertionError(url)
 
     r2 = br.collect_exness_api(
@@ -689,10 +795,283 @@ def test_exness_api_tier1a_summary_and_fallback_to_direct():
             "EXNESS_PARTNER_EMAIL": "p@example.invalid",
             "EXNESS_PARTNER_PASSWORD": "pw",
         },
-        http_json=fallback_http,
+        http_json=direct_fail_summary_ok,
     )
-    assert r2["gross_commission_usd"] == 55.25
-    assert r2["source"] == "exness_partner_api"
+    assert r2["gross_commission_usd"] == 321.5
+    assert r2["rebate_paid_usd"] is None
+    assert r2["direct_api_reason"] == "exness_api_unreachable"
+    assert r2["reasons"]["rebate_paid_usd"] == "rebate_not_in_exness_api_and_exness_api_unreachable"
+
+
+def test_exness_daily_sum_equals_month_and_tiers_sum_to_total():
+    # 100% synthetic data spanning all 6 tiers (0/10/20/30/35/50%) across 31 December days.
+    tier_defs = [
+        (1, "G0", "MANUAL", 0, 10.0, 0.0),
+        (2, "G10", "MANUAL", 10, 20.0, 2.0),
+        (3, "G20", "AUTO", 20, 30.0, 6.0),
+        (4, "G30", "AUTO", 30, 40.0, 12.0),
+        (5, "G35", "AUTO", 35, 20.0, 7.0),
+        (6, "G50", "AUTO", 50, 10.0, 5.0),
+    ]
+    groups = [
+        {"group_id": gid, "group_title": title, "group_type": gtype, "rebate_period": "DAILY", "rebate_percent": 0}
+        for gid, title, gtype, _pct, _g, _r in tier_defs
+    ]
+    by_day_rewards: dict[str, list[dict]] = {}
+    by_day_clients: dict[str, list[dict]] = {}
+    for d in range(1, 32):
+        day = f"2026-12-{d:02d}"
+        by_day_rewards[day] = [{"reward_date": day, "reward_usd": 130.0}]
+        by_day_clients[day] = [
+            {"group_id": gid, "group_title": title, "rebate_percent": 0, "rebate_size": {"min": pct, "max": pct}, "reward_usd": g, "processed_rebate_usd": r}
+            for gid, title, _gtype, pct, g, r in tier_defs
+        ]
+
+    def fake_docker(p_from: str, p_to: str) -> dict:
+        r_rows = [r for day, rows in by_day_rewards.items() if p_from <= day <= p_to for r in rows]
+        c_rows = [c for day, rows in by_day_clients.items() if p_from <= day <= p_to for c in rows]
+        r_sum = round(sum(r["reward_usd"] for r in r_rows), 2)
+        return {
+            "ok": True,
+            "rewards_rows": r_rows,
+            "rewards_totals": {"count": len(r_rows), "reward_usd": r_sum},
+            "rewards_complete": True,
+            "groups_ok": True,
+            "groups_status": 200,
+            "groups_rows": groups,
+            "clients_rows": c_rows,
+            "clients_totals": {"count": len(c_rows)},
+            "clients_complete": True,
+        }
+
+    month_res = br._collect_exness_api_range("2026-12-01", "2026-12-31", docker_fetcher=fake_docker)
+    assert month_res["gross_commission_usd"] == 4030.0  # 31 * 130
+    assert month_res["rebate_paid_usd"] == 992.0  # 31 * 32
+    assert month_res["net_after_rebate_usd"] == 3038.0
+    assert month_res["checks"]["tiers_match_total"] is True
+    assert month_res["checks"]["rewards_count_match"] is True
+    assert month_res["checks"]["clients_count_match"] is True
+    assert month_res["gross_without_rebate_group_usd"] == month_res["checks"]["rewards_minus_clients_gross_usd"]
+    assert month_res["gross_without_rebate_group_usd"] == 0.0
+    assert round(sum(t["rebate_paid_usd"] for t in month_res["tiers"]), 2) == month_res["rebate_paid_usd"]
+    assert round(sum(v["rebate_paid_usd"] for v in month_res["by_rebate_size"].values()), 2) == month_res["rebate_paid_usd"]
+    assert set(month_res["by_rebate_size"].keys()) == {"0%", "10%", "20%", "30%", "35%", "50%"}
+
+    daily_gross = 0.0
+    daily_rebate = 0.0
+    daily_net = 0.0
+    for d in range(1, 32):
+        day = f"2026-12-{d:02d}"
+        dr = br._collect_exness_api_range(day, day, docker_fetcher=fake_docker)
+        daily_gross += dr["gross_commission_usd"]
+        daily_rebate += dr["rebate_paid_usd"]
+        daily_net += dr["net_after_rebate_usd"]
+    assert round(daily_gross, 2) == month_res["gross_commission_usd"]
+    assert round(daily_rebate, 2) == month_res["rebate_paid_usd"]
+    assert round(daily_net, 2) == month_res["net_after_rebate_usd"]
+
+
+def test_exness_fail_closed_on_truncated_mismatch_and_empty_with_gross():
+    trunc = br._exness_aggregate_direct(
+        "2026-12-01", "2026-12-31",
+        [{"reward_date": "2026-12-01", "reward_usd": 100.0}], {"count": 1, "reward_usd": 100.0},
+        [], [{"group_id": 1, "rebate_size": {"min": 30, "max": 30}, "reward_usd": 100.0, "processed_rebate_usd": 30.0}],
+        {"count": 2},
+        clients_complete=True,
+    )
+    assert trunc["rebate_paid_usd"] is None
+    assert trunc["net_after_rebate_usd"] is None
+    assert trunc["reasons"]["rebate_paid_usd"] == "exness_clients_truncated_or_count_mismatch"
+
+    empty_with_gross = br._exness_aggregate_direct(
+        "2026-12-01", "2026-12-31",
+        [{"reward_date": "2026-12-01", "reward_usd": 100.0}], {"count": 1, "reward_usd": 100.0},
+        [], [], {"count": 0},
+    )
+    assert empty_with_gross["rebate_paid_usd"] is None
+    assert empty_with_gross["reasons"]["rebate_paid_usd"] == "exness_clients_empty_with_nonzero_gross"
+
+    reward_mismatch = br._exness_aggregate_direct(
+        "2026-12-01", "2026-12-31",
+        [{"reward_date": "2026-12-01", "reward_usd": 90.0}], {"count": 1, "reward_usd": 100.0},
+        [], [], {"count": 0},
+    )
+    assert reward_mismatch["gross_commission_usd"] is None
+    assert reward_mismatch["reasons"]["gross_commission_usd"] == "exness_rewards_total_mismatch"
+
+
+def test_xm_lot_rebate_stats_daily_equals_month_and_campaign_reconcile():
+    # Include integer columns (active traders/clients) to prove they stay out of the sum check.
+    headers = [
+        "ช่วงเวลา", "นักเทรดที่ใช้งาน", "ลูกค้าที่ใช้งาน",
+        "Lots", "ค่าคอมรีเบตสำหรับนักเทรด", "คอมมิชชั่นซับแอฟฟิลิเอท", "การปรับค่า", "คอมมิชชั่นรวม",
+    ]
+    body = []
+    for d in range(1, 32):
+        # 5-decimal rows; raw sum matches 2-decimal footer within 0.005 * 31 + 0.005 = 0.16
+        body.append([f"{d:02d}/12/2026", "5", "4", "1.50032", "3.00064", "0.50000", "0.00000", "9.99968"])
+    # Intentional real-world rounding drift: lots diff +0.01, rebate diff +0.02, total diff -0.01
+    footer = [["รวม", "12", "10", "46.50", "93.00", "15.50", "0.00", "310.00"]]
+
+    month_stats = br.parse_xm_lot_rebate_stats_table(headers, body, footer, period_from="2026-12-01", period_to="2026-12-31")
+    assert month_stats["gross_commission_usd"] == 310.0
+    assert month_stats["rebate_paid_usd"] == 93.0
+    assert month_stats["net_after_rebate_usd"] == 217.0
+    assert month_stats["gross_source"] == "xm_portal_lot_rebate_statistics"
+    assert month_stats["portal_lot_stats"]["footer_match"] is True
+    assert month_stats["portal_lot_stats"]["daily_count"] == 31
+    assert month_stats["checks"]["tolerance_usd"] == 0.16
+    assert month_stats["clock_and_basis"]["broker_clock"] == "EET"
+    # Month figures come from the broker's footer (not rounded sum of rounded rows).
+    assert month_stats["portal_lot_stats"]["lots"] == 46.5
+    assert month_stats["portal_lot_stats"]["rebate_paid_usd"] == 93.0
+    assert month_stats["portal_lot_stats"]["total_commission_usd"] == 310.0
+
+    # Exact 2-decimal daily rows equal month cleanly.
+    exact_body = [[f"{d:02d}/12/2026", "5", "4", "1.50", "3.00", "0.50", "0.00", "10.00"] for d in range(1, 32)]
+    exact_month = br.parse_xm_lot_rebate_stats_table(headers, exact_body, footer, period_from="2026-12-01", period_to="2026-12-31")
+    daily_rebate = 0.0
+    daily_total = 0.0
+    for d in range(1, 32):
+        day = f"2026-12-{d:02d}"
+        row = exact_body[d - 1]
+        ds = br.parse_xm_lot_rebate_stats_table(headers, [row], [["รวม", "5", "4", *row[3:]]], period_from=day, period_to=day)
+        daily_rebate += ds["rebate_paid_usd"]
+        daily_total += ds["portal_lot_stats"]["total_commission_usd"]
+    assert round(daily_rebate, 2) == exact_month["rebate_paid_usd"]
+    assert round(daily_total, 2) == exact_month["portal_lot_stats"]["total_commission_usd"]
+
+    # Footer off by 1.00 MUST still fail closed (well outside 0.16 tolerance).
+    bad_footer = br.parse_xm_lot_rebate_stats_table(
+        headers, body, [["รวม", "12", "10", "46.50", "92.00", "15.50", "0.00", "310.00"]],
+        period_from="2026-12-01", period_to="2026-12-31",
+    )
+    assert bad_footer["rebate_paid_usd"] is None
+    assert bad_footer["gross_commission_usd"] is None
+    assert bad_footer["reasons"]["rebate_paid_usd"] == "daily_sum_mismatch_footer"
+
+    # traders-trades: คอมมิชชั่นรวม = GROSS, ค่าคอมรีเบตสำหรับนักเทรด = REBATE, แอฟฟิลิเอตคอมฯ = NET!
+    tt_headers = ["แคมเปญ", "เวลาปิด", "Lots", "แอฟฟิลิเอตคอมฯ", "ค่าคอมรีเบตสำหรับนักเทรด", "คอมมิชชั่นรวม"]
+    tt_rows = [
+        ["Camp A", "05/12/2026 10:00", "1.0", "14.00", "6.00", "20.00"],
+        ["Camp B", "06/12/2026 11:00", "2.0", "28.00", "12.00", "40.00"],
+    ]
+    tt_ok = br.parse_xm_traders_trades_rows(
+        tt_headers, tt_rows, [["รวม", "", "3.0", "42.00", "18.00", "60.00"]],
+        period_from="2026-12-01", period_to="2026-12-31", complete=True, reported_total_rows=2,
+    )
+    assert tt_ok["ok"] is True
+    assert tt_ok["gross_commission_usd"] == 60.0
+    assert tt_ok["rebate_paid_usd"] == 18.0
+    assert tt_ok["net_after_rebate_usd"] == 42.0
+    assert tt_ok["identity_check_ok"] is True
+    assert tt_ok["tiers_match_total"] is True
+    assert tt_ok["by_campaign"]["Camp A"]["gross_commission_usd"] == 20.0
+    assert tt_ok["by_campaign"]["Camp A"]["rebate_paid_usd"] == 6.0
+    assert tt_ok["by_campaign"]["Camp A"]["net_after_rebate_usd"] == 14.0
+    assert tt_ok["by_campaign"]["Camp B"]["net_after_rebate_usd"] == 28.0
+
+    # Broken gross - rebate != net fails closed.
+    tt_bad_id = br.parse_xm_traders_trades_rows(
+        tt_headers, [["Camp A", "05/12/2026 10:00", "1.0", "10.00", "6.00", "20.00"]], [],
+        period_from="2026-12-01", period_to="2026-12-31", complete=True, reported_total_rows=1,
+    )
+    assert tt_bad_id["ok"] is False and tt_bad_id["reason"] == "traders_trades_identity_mismatch"
+
+    disabled_cfg = br.load_config()["brokers"]["xm"]
+    assert disabled_cfg["fetch_campaign_breakdown"] is False
+
+    # End-to-end merge: matching API gross (310.01 vs 310.00 <= 0.16) gives exact net.
+    @contextmanager
+    def ok_lock(key, purpose):
+        yield
+
+    tt_disabled = {"ok": False, "reason": "disabled_too_many_pages", "by_campaign": None, "by_date": None}
+    merged_ok = br.collect_broker(
+        "xm",
+        disabled_cfg,
+        "2026-12",
+        lock_factory=ok_lock,
+        browser_fetcher=lambda b, c, m: {"kind": "xm_portal_v2", "url": "https://mypartners.xm.com/#/reports/lot-rebate-statistics", "lot_stats": month_stats, "traders_trades": tt_disabled},
+        api_fetcher=lambda b, m: {"gross_commission_usd": 310.01, "rebate_paid_usd": None, "net_after_rebate_usd": None, "data_as_of": "2026-12-31", "period_from": "2026-12-01", "period_to": "2026-12-31", "source": "xm_partner_api"},
+    )
+    assert merged_ok["gross_commission_usd"] == 310.01
+    assert merged_ok["rebate_paid_usd"] == 93.0
+    assert merged_ok["net_after_rebate_usd"] == 217.01
+    assert merged_ok["portal_reconciliation"]["matches_portal_total_vs_gross"] is True
+    assert merged_ok["by_campaign"] is None
+    assert merged_ok["by_campaign_reason"] == "disabled_too_many_pages"
+
+    # API gross differing from portal total beyond tolerance -> net MUST be null!
+    merged_mismatch = br.collect_broker(
+        "xm",
+        disabled_cfg,
+        "2026-12",
+        lock_factory=ok_lock,
+        browser_fetcher=lambda b, c, m: {"kind": "xm_portal_v2", "url": "https://mypartners.xm.com/#/reports/lot-rebate-statistics", "lot_stats": month_stats, "traders_trades": tt_disabled},
+        api_fetcher=lambda b, m: {"gross_commission_usd": 403.0, "rebate_paid_usd": None, "net_after_rebate_usd": None, "data_as_of": "2026-12-31", "period_from": "2026-12-01", "period_to": "2026-12-31", "source": "xm_partner_api"},
+    )
+    assert merged_mismatch["net_after_rebate_usd"] is None
+    assert merged_mismatch["portal_reconciliation"]["matches_portal_total_vs_gross"] is False
+    assert merged_mismatch["reasons"]["net_after_rebate_usd"] == "xm_api_gross_mismatch_portal_total"
+
+
+def test_xm_report_snapshot_ignores_period_select_before_table():
+    # Prove _report_snapshot JS only inspects <table> with >=1 tbody row, ignoring a preceding <select>.
+    class _FakeDomPage:
+        def __init__(self, has_table: bool, row_count: int, text: str = ""):
+            self.has_table = has_table
+            self.row_count = row_count
+            self.text = text
+            self.last_js = ""
+
+        def evaluate(self, js: str) -> str:
+            self.last_js = js
+            assert "period-picker-filter__display" not in js
+            assert "report-summary" not in js
+            assert "querySelector('table')" in js
+            assert "tbody tr" in js
+            if not self.has_table or self.row_count == 0:
+                return ""
+            return self.text
+
+    # Before button pressed: select exists before table, no table yet -> ""
+    before_page = _FakeDomPage(has_table=False, row_count=0)
+    assert br._report_snapshot(before_page) == ""
+    # Empty table header only (0 tbody rows) -> still ""
+    empty_tbl_page = _FakeDomPage(has_table=True, row_count=0, text="header")
+    assert br._report_snapshot(empty_tbl_page) == ""
+    # After report renders (tbody tr present) -> table text, triggers _wait_for_report_change True!
+    after_page = _FakeDomPage(has_table=True, row_count=31, text="01/12/2026 1.50 3.00")
+    assert br._report_snapshot(after_page) == "01/12/2026 1.50 3.00"
+    assert br._report_snapshot(after_page) != br._report_snapshot(before_page)
+
+
+def test_xm_period_option_and_cli_from_to_validation(monkeypatch, capsys):
+    from datetime import date as _date
+
+    assert br._xm_period_option("2026-12-01", "2026-12-31", custom_val="6", today_eet=_date(2027, 1, 1)) == ("preset", "2")
+    assert br._xm_period_option("2027-01-01", "2027-01-31", custom_val="6", today_eet=_date(2027, 1, 1)) == ("preset", "1")
+    assert br._xm_period_option("2026-12-15", "2026-12-15", custom_val="6", today_eet=_date(2027, 1, 1)) == ("custom", "6")
+
+    assert br.main([]) == 2
+    assert br.main(["--from", "2026-12-01"]) == 2
+    assert br.main(["--month", "2026-12", "--from", "2026-12-01", "--to", "2026-12-02"]) == 2
+    assert br.main(["--from", "2026-12-10", "--to", "2026-12-05"]) == 2
+
+    monkeypatch.setattr(br, "_collect_exness_api_range", lambda pf, pt, **kw: {
+        "gross_commission_usd": 50.0,
+        "rebate_paid_usd": 15.0,
+        "net_after_rebate_usd": 35.0,
+        "data_as_of": pt,
+        "period_from": pf,
+        "period_to": pt,
+        "source": "exness_partner_api",
+    })
+    assert br.main(["--from", "2026-12-05", "--to", "2026-12-05", "--broker", "exness", "--api-only"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["exness"]["period_from"] == "2026-12-05"
+    assert out["exness"]["net_after_rebate_usd"] == 35.0
 
 
 def test_collect_month_api_only_partial_login_needed_and_all_login_needed():
