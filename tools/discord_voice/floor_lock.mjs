@@ -7,8 +7,8 @@ export const MAX_CONSECUTIVE_AGENT_TURNS = 2;
 const SNOWFLAKE_RE = /^\d{15,22}$/;
 
 export const BOT_DEFINITIONS = Object.freeze([
-  Object.freeze({ role: 'cos', displayName: 'SomPong (COS)', tokenEnv: 'DISCORD_COS_BOT_TOKEN', selfDeaf: false, required: true }),
-  Object.freeze({ role: 'cto', displayName: 'Kavin (CTO)', tokenEnv: 'DISCORD_CTO_BOT_TOKEN', selfDeaf: true, required: true }),
+  Object.freeze({ role: 'cos', displayName: 'COS', tokenEnv: 'DISCORD_COS_BOT_TOKEN', selfDeaf: false, required: true }),
+  Object.freeze({ role: 'cto', displayName: 'CTO', tokenEnv: 'DISCORD_CTO_BOT_TOKEN', selfDeaf: true, required: true }),
   Object.freeze({ role: 'cmo', displayName: 'CMO', tokenEnv: 'DISCORD_CMO_BOT_TOKEN', selfDeaf: true, required: false }),
   Object.freeze({ role: 'cgo', displayName: 'CGO', tokenEnv: 'DISCORD_CGO_BOT_TOKEN', selfDeaf: true, required: false }),
   Object.freeze({ role: 'cfo', displayName: 'CFO', tokenEnv: 'DISCORD_CFO_BOT_TOKEN', selfDeaf: true, required: false }),

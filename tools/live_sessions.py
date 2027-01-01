@@ -65,7 +65,15 @@ TH = timezone(timedelta(hours=7))
 # Applies only to an old-style name (one with "#<id>"): from the CEO's
 # 14 Oct ruling SomPong's Remote Control name and session name are both
 # "COO (SomPong)", so the name is the address again.
-ADDRESS_ALIAS = {"coo": "SomPong"}
+ADDRESS_ALIAS_ROLES = frozenset({"coo"})
+
+
+def _address_alias(role: str) -> str:
+    try:
+        from lib import org_identity
+        return org_identity.persona_for(role) or org_identity.role_ui_label(role)
+    except Exception:  # noqa: BLE001 -- system python hook stays fail-open
+        return "COS" if role == "coo" else role.upper()
 
 HOST_ORDER = ("contabo", "mac", "winbox")
 
@@ -293,8 +301,8 @@ def _fresh_role(tmux, session_id):
 def address_for(role: str, name: str) -> str:
     """What SendMessage takes: the name as it is (host emoji included), or the COO's
     alias for an old-style name."""
-    if role in ADDRESS_ALIAS and "#" in name:
-        return ADDRESS_ALIAS[role]
+    if role in ADDRESS_ALIAS_ROLES and "#" in name:
+        return _address_alias(role)
     return name
 
 

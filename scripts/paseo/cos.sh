@@ -118,10 +118,17 @@ try:
     extra_lessons = safe_lessons_prompt("coo", Path(root) / "lessons")
 except Exception:
     extra_lessons = ""
+try:
+    from lib import org_identity as oi
+    cos_label = oi.role_ui_label("coo")
+    cos_name = oi.persona_for("coo")
+except Exception:
+    cos_label, cos_name = "COS", ""
+cos_who = f"{cos_name}, {cos_label}" if cos_name and cos_name.casefold() != cos_label.casefold() else cos_label
 hooks = hooks_settings(json.loads(Path(root, ".claude/settings.json").read_text(encoding="utf-8")), root)["hooks"]
 lessons_suffix = f"\n{extra_lessons}\n" if extra_lessons else "\n"
 Path(pointer).write_text(
-    f"You are SomPong, COS #{sid}, the one COS session of this org, inside Paseo. Before anything else, read "
+    f"You are {cos_who} #{sid}, the one {cos_label} session of this org, inside Paseo. Before anything else, read "
     f"{root}/roles/coo.md in full; it binds you. Two things differ from it: you run in Paseo, not in tmux, and a "
     "person's message reaches you as a normal message that starts with its <channel source=\"sompong\" ...> tag. "
     "repeat=\"1\" in the tag means it was sent before and not answered: look at history first, never do an errand "

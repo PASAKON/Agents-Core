@@ -44,6 +44,14 @@ KEY_DELAY_S="${SOMPONG_KEY_DELAY_S:-1.5}"
 PREFLIGHT="${SOMPONG_PREFLIGHT:-bash $ROOT/scripts/cxo-claude.sh --role coo --dry-run}"
 PREFLIGHT_RETRY_S="${SOMPONG_PREFLIGHT_RETRY_S:-30}"
 
+cos_display_name() {
+  local py name
+  py="${ORG_PYTHON:-$ROOT/.venv/bin/python}"
+  [ -x "$py" ] || py=python3
+  name="$("$py" -c 'import sys; sys.path.insert(0, sys.argv[1]); from lib import org_identity; print(org_identity.persona_for("coo") or org_identity.role_ui_label("coo"))' "$ROOT" 2>/dev/null || true)"
+  printf '%s\n' "${name:-COS}"
+}
+
 STOP=0
 N_TEACH=0; N_TRUST=0; N_DEVCHAN=0; N_MCPJSON=0
 T_TEACH=0;  T_TRUST=0;  T_DEVCHAN=0;  T_MCPJSON=0
@@ -228,7 +236,7 @@ startup_step() {
   if [ "$kind" = login ]; then
     # Not something to type at: a CEO login for the SomPong unix user is needed.
     if [ "$LOGIN_SAID" = 0 ]; then
-      loud "claude is asking for a LOGIN (the SomPong unix user has no Claude credentials) — the CEO must log in once as that user; not touching the pane"
+      loud "claude is asking for a LOGIN (the $(cos_display_name) unix user has no Claude credentials) — the CEO must log in once as that user; not touching the pane"
       LOGIN_SAID=1
     fi
     STEP=wait; return 0
@@ -244,7 +252,7 @@ startup_step() {
   if printf '%s' "$pane" | pane_ready; then
     case "$pane" in
       *"inject directly in this session"*) ;;
-      *) loud "SomPong is up but the channel banner ('inject directly in this session') is not on screen — LINE/Telegram messages will NOT arrive until the dev channel loads" ;;
+      *) loud "$(cos_display_name) is up but the channel banner ('inject directly in this session') is not on screen — LINE/Telegram messages will NOT arrive until the dev channel loads" ;;
     esac
     STEP=ready
   fi

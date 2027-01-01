@@ -37,8 +37,10 @@ def singleton_refusal(role: str) -> str | None:
     """Why `role` cannot be spawned ad hoc, or None when it can."""
     if role not in SINGLETON_ROLES:
         return None
+    from lib import org_identity
+
     return (
-        "SomPong (COS) is ONE always-on session on Contabo and is never spawned "
+        f"{org_identity.role_display(role)} is ONE always-on session on Contabo and is never spawned "
         "per request. If it is down, run /spawn-coo (bash scripts/spawn-coo.sh); "
         "then send the letter with send_to_cxo, without --spawn."
     )
