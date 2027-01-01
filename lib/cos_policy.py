@@ -32,10 +32,10 @@ RESPAWN_WINDOW_S = 10 * 60
 RESPAWN_MAX_PER_WINDOW = 1
 RESPAWN_MAX_PER_THAI_DAY = 3
 # Peer C-level + PM Worker letters from SomPong (#1074, COS request 2026-12-27):
-# cto, cmo, cgo, cfo, and project_manager only (never coo, ceo, or project_head).
-# Built from the full 5-role C-level roster so runtime code never carries a partial roster literal.
+# cto, cmo, cgo, cfo, cawo (#195) and project_manager only (never coo, ceo, or project_head).
+# Built from the full 6-role C-level roster so runtime code never carries a partial roster literal.
 COS_LETTER_ROLES = tuple(
-    r for r in ("cto", "cmo", "cgo", "cfo", "coo") if r != COS_ROLE
+    r for r in ("cto", "cmo", "cgo", "cfo", "coo", "cawo") if r != COS_ROLE
 ) + ("project_manager",)
 COS_LETTER_KINDS = ("question", "blocker", "report", "fyi")
 COS_LETTER_SUBJECT_MAX = 120

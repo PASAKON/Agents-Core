@@ -1,4 +1,4 @@
--- Idempotent patch: allow COS/COO clevel_letter to reach cgo and project_manager.
+-- Idempotent patch: allow COS/COO clevel_letter to reach cgo, cawo and project_manager.
 -- Mirrors org_coo_events_guard() in deploy/coo-gate/org_coo_role.sql exactly.
 -- Safe to re-run as hub owner; does not alter passwords, grants, or triggers.
 
@@ -80,7 +80,7 @@ BEGIN
        OR jsonb_typeof(NEW.payload::jsonb -> 'by_session') IS DISTINCT FROM 'string'
        OR COALESCE(length(NEW.payload::jsonb ->> 'by_session'), 0) NOT BETWEEN 1 AND 64
        OR jsonb_typeof(NEW.payload::jsonb -> 'role') IS DISTINCT FROM 'string'
-       OR ((NEW.payload::jsonb ->> 'role') IN ('cto', 'cmo', 'cgo', 'cfo', 'project_manager')) IS DISTINCT FROM TRUE
+       OR ((NEW.payload::jsonb ->> 'role') IN ('cto', 'cmo', 'cgo', 'cfo', 'cawo', 'project_manager')) IS DISTINCT FROM TRUE
        OR jsonb_typeof(NEW.payload::jsonb -> 'kind') IS DISTINCT FROM 'string'
        OR ((NEW.payload::jsonb ->> 'kind') IN ('question', 'blocker', 'report', 'fyi')) IS DISTINCT FROM TRUE
        OR jsonb_typeof(NEW.payload::jsonb -> 'subject') IS DISTINCT FROM 'string'

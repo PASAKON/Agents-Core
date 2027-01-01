@@ -22,7 +22,7 @@ Tools (mcp__org__<name> inside the session):
   close_task(task_id, result, why)              done; result pass|fail scores the runner
   live_sessions(all)                            who is live on every host (use send_to_clevel,
                                                 not SendMessage, to reach a C-level)
-  send_to_clevel(role, kind, subject, message)  peer letter to cto, cmo, cgo, cfo, or
+  send_to_clevel(role, kind, subject, message)  peer letter to cto, cmo, cgo, cfo, cawo or
                                                 project_manager (or pass request_id to read status)
   portfolio(raw)                                the Project Monitor rows the CEO sees on Console
                                                 /portfolio, read-only: one line per project (name,

@@ -1715,7 +1715,7 @@ def _letter_events(kind="coo_letter_request") -> list[dict]:
 
 
 def test_letter_policy_constants_and_checks():
-    assert coo_policy.COO_LETTER_ROLES == ("cto", "cmo", "cgo", "cfo", "project_manager")
+    assert coo_policy.COO_LETTER_ROLES == ("cto", "cmo", "cgo", "cfo", "cawo", "project_manager")
     assert coo_policy.COO_LETTER_KINDS == ("question", "blocker", "report", "fyi")
     assert coo_policy.COO_LETTER_SUBJECT_MAX == 120
     assert coo_policy.COO_LETTER_MESSAGE_MAX == 2000

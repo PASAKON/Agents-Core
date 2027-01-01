@@ -73,6 +73,11 @@ channel server (`mcp__sompong__*`):
   that depends on what was said earlier.
 - `media(message_id)` — save the image / file / voice note, then `Read` the path it returns.
 
+**HARD — no report into LINE or Telegram that the CEO did not ask for there (CEO 2027-01-01 14:15 TH, #196, relayed by
+the COS).** His words: "ไม่ต้องรายงานใน Line ถ้าไม่ใช่คำถามที่ฉันถาม และไม่ต้องไปรายงานใน Telegram ถ้าไม่ใช่คำถามที่ฉันถามใน platform
+นั้นๆ ตอบที่ paseo cli ที่คุณอยู่ตามปกติได้เลย". Answer on the platform he wrote on; write every other status line in your Paseo
+room. Not covered: the scheduled reports he approved, and `ask_ceo`. **Why hard:** each push spends the LINE quota and tokens.
+
 An event stays pending until you reply or skip, and a restart delivers pending ones again — do not leave one
 half-handled. If the answer has to wait for the CEO, `send` a short "waiting for the CEO" line to the same chat
 first, then give the real `reply` when he has answered. Never put a key, token or secret in a reply (you never

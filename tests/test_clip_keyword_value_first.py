@@ -84,11 +84,16 @@ def test_w1_lists_the_three_leaks_first_and_asks_the_broker_last() -> None:
 def test_every_wave1_keyword_gets_the_value_text(keyword: str) -> None:
     d = _plan(_in(f"สวัสดีครับ {keyword}"), channel="mypasakon")
     assert (d.action, d.stage, d.intent) == ("reply", "clip_keyword_value_first", "value_magnet")
-    assert keyword in d.bubbles[0] and "อีบุ๊ก" in d.bubbles[0]
+    row = next(e for e in CONFIG["unique_clip_keywords"] if e["keyword"] == keyword)
+    teaches = bool(row.get("dm_reply")) and keyword != "อินดี้01"
+    # A clip with its own lesson teaches first and offers the E-Book last (CMO + COS, 1 Jan 2027).
+    offer = d.bubbles[-1] if teaches else d.bubbles[0]
+    assert keyword in offer and "อีบุ๊ก" in offer
+    assert ("อีบุ๊ก" in d.bubbles[0]) != teaches
     # Only the indicator clip promises the indicators (CMO, 1 Jan 2027).
     assert ("MoonRush" in d.reply_text) == (keyword == "อินดี้01")
-    assert ("0.01 ล็อต" in d.reply_text) == (keyword == "อินดี้01")
-    assert len(d.bubbles) == (3 if keyword == "อินดี้01" else 2)
+    assert ("เทรดครบ 0.01 ล็อต" in d.reply_text) == (keyword == "อินดี้01")
+    assert len(d.bubbles) == len(row.get("dm_reply") or CONFIG["route_dm_replies"]["mpk_wave1_stack"])
     assert "@mooniex" in d.bubbles[-1]
     assert "@484hmkqs" not in d.reply_text and ".com" not in d.reply_text
     # The text sends them to LINE, so LINE must know the same word.

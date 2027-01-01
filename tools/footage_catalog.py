@@ -18,6 +18,9 @@ Commands:
      python tools/footage_catalog.py fetch --drive-id <id> --start 7.1 --end 11.8 --out cut.mp4 --frame-viewport
   5. sync (incremental Drive scan by drive_id + md5Checksum; skips 100% of already-indexed files):
      python tools/footage_catalog.py sync
+  6. dot (live search of Dot Raw Staging, videos AND stills, read-only, no index file needed):
+     python tools/footage_catalog.py dot --channel MYPASAKON --q "fomc" --limit 10
+     python tools/footage_catalog.py dot --q "fomc" --json      # rows ready for SHARED_ASSETS.json
 """
 from __future__ import annotations
 
@@ -404,6 +407,65 @@ def cmd_sync(_args: argparse.Namespace) -> int:
     return 0
 
 
+DOT_STAGING_NAME = "Dot Raw Staging"
+ASSETS_ROOT_ID = "1LJreOD8H3jUNzypxTnPwvq-pS7jkQNRd"  # ALL DRAFT/ASSETS, same root as `sync`
+DOT_CHANNELS = {"MYPASAKON": "MYPASAKON", "BL": "BLACK LIQUIDITY", "BLACK LIQUIDITY": "BLACK LIQUIDITY",
+                "SHARED": "SHARED"}
+
+
+def dot_rows(ls, channel: str = "ALL", q: str = "") -> List[Dict[str, Any]]:
+    """Files under Dot Raw Staging that match every word of `q` (file name or folder), sorted by name.
+
+    A channel filter keeps SHARED too: those files are for every channel. The `manifests` folder is skipped.
+    Keys `drive_id` / `md5` / `local_rel_path` are the ones tools/episode_kit.py reads in SHARED_ASSETS.json."""
+    folder = "application/vnd.google-apps.folder"
+    want = channel.strip().upper()
+    if want != "ALL" and want not in DOT_CHANNELS:
+        raise SystemExit(f"unknown channel {channel!r}: MYPASAKON | BL | SHARED | ALL")
+    staging = [f for f in ls(ASSETS_ROOT_ID) if f["name"] == DOT_STAGING_NAME and f.get("mimeType") == folder]
+    if len(staging) != 1:
+        raise SystemExit(f"expected one '{DOT_STAGING_NAME}' folder under ALL DRAFT/ASSETS, found {len(staging)}")
+    words = [w for w in re.split(r"[\s_\-]+", q.lower()) if w]
+    rows: List[Dict[str, Any]] = []
+
+    def scan(fid: str, top: str, path: str) -> None:
+        for it in ls(fid):
+            mime = it.get("mimeType", "")
+            if mime == folder:
+                scan(it["id"], top, f"{path}/{it['name']}")
+                continue
+            kind = mime.split("/", 1)[0]
+            if kind not in ("video", "image"):
+                continue
+            hay = f"{path}/{it['name']}".lower()
+            if all(w in hay for w in words):
+                rows.append({"drive_id": it["id"], "md5": it.get("md5Checksum", ""),
+                             "local_rel_path": f"shared/dot/{it['name']}", "name": it["name"],
+                             "kind": kind, "channel": top, "size": int(it.get("size") or 0), "source": "dot"})
+
+    for top in ls(staging[0]["id"]):
+        if top.get("mimeType") != folder or top["name"] not in DOT_CHANNELS.values():
+            continue
+        if want == "ALL" or top["name"] in (DOT_CHANNELS[want], "SHARED"):
+            scan(top["id"], top["name"], top["name"])
+    return sorted(rows, key=lambda r: r["name"])
+
+
+def cmd_dot(args: argparse.Namespace) -> int:
+    sys.path.insert(0, str(CORE_ROOT / "scripts" / "gdrive-bridge"))
+    import ilag_rest  # type: ignore
+
+    rows = dot_rows(ilag_rest.ls, args.channel, args.q)
+    shown = rows[:args.limit]
+    if args.json:
+        print(json.dumps(shown, ensure_ascii=False, indent=2))
+        return 0
+    print(f"[DOT] matched={len(rows)} shown={len(shown)}")
+    for r in shown:
+        print(f"  {r['kind']:5} | {r['channel']} | {r['name']} | drive_id={r['drive_id']} | md5={r['md5']}")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="MoonieX Cross-Channel Timecode Footage Catalog CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -441,7 +503,15 @@ def main() -> int:
 
     sub.add_parser("sync", help="Check Drive for newly uploaded videos not yet in FOOTAGE_INDEX.jsonl")
 
+    p_d = sub.add_parser("dot", help="Live search of Dot Raw Staging on Drive (videos and stills, read-only)")
+    p_d.add_argument("--channel", default="ALL", help="MYPASAKON | BL | SHARED | ALL (a channel also lists SHARED)")
+    p_d.add_argument("--q", default="", help="Words that must all be in the file name or folder")
+    p_d.add_argument("--limit", type=int, default=20)
+    p_d.add_argument("--json", action="store_true", help="Rows ready for SHARED_ASSETS.json")
+
     args = ap.parse_args()
+    if args.cmd == "dot":
+        return cmd_dot(args)
     if args.cmd == "stats":
         return cmd_stats(args)
     if args.cmd == "search":

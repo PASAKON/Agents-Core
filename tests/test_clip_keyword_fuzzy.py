@@ -68,3 +68,19 @@ def test_an_unknown_long_number_in_a_dm_goes_to_a_person():
              {"side": "peer", "text": "7000000000000000001"}]
     d = plan_lunar_turn(turns, mt5_verifier=lambda *_: True)
     assert (d.action, d.reason, d.reply_text) == ("needs_human", "unknown_long_number", "")
+
+
+@pytest.mark.parametrize("channel,text,keyword", [
+    ("mypasakon", "อินดี้", "อินดี้01"), ("mypasakon", "ขออินดิเคเตอร์ครับ", "อินดี้01"),
+    ("black_liquidity", "สเปรต01", "สเปรด01"), ("mypasakon", "เช็คจุดw1", "เช็กจุดW1"),
+])
+def test_live_aliases_reach_their_own_clip(channel, text, keyword):
+    assert match_clip_dm_reply(text, channel=channel)["keyword"] == keyword
+
+
+@pytest.mark.parametrize("channel,text", [
+    ("black_liquidity", "สเปรดเท่าไหร่"), ("black_liquidity", "ถอนเงินยังไง"), ("black_liquidity", "อินดี้01"),
+    ("mypasakon", "ดี"),
+])
+def test_ordinary_words_and_other_channels_do_not_match(channel, text):
+    assert match_clip_dm_reply(text, channel=channel) is None
