@@ -74,6 +74,8 @@ _EN_MONTH_MAP = {
     "jul": 7, "july": 7, "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
     "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
 }
+# The portal follows the account's language, which can change after a new login (Thai -> English, 2027-01-01).
+_XM_RUN_REPORT_SEL = 'button:has-text("สร้างรายงาน"), button:has-text("Run report")'
 _DMY_MON_RE = re.compile(r"\b(\d{1,2})\s+([^\s\d]+)\s+(\d{4})\b")
 _TOTAL_LABELS = ("total", "summary", "รวม", "ยอดรวม", "ทั้งหมด", "totals")
 _XM_PAGER_RANGE_RE = re.compile(r"(\d+)\s*(?:[-–—]|to|ถึง)\s*(\d+)\s*(?:of|จาก|ของ|/)\s*(\d+)", re.IGNORECASE)
@@ -390,10 +392,10 @@ def parse_xm_lot_rebate_stats_table(
     """Parse XM `#/reports/lot-rebate-statistics` daily rows + footer strictly (fail-closed)."""
     idx_date = _find_col_index(headers, ("ช่วงเวลา", "period", "date", "วันที่"))
     idx_lots = _find_col_index(headers, ("lots", "lot"))
-    idx_rebate = _find_col_index(headers, ("ค่าคอมรีเบตสำหรับนักเทรด", "trader rebate commission", "trader rebate"))
-    idx_sub = _find_col_index(headers, ("คอมมิชชั่นซับแอฟฟิลิเอท", "sub-affiliate commission", "sub affiliate commission"))
+    idx_rebate = _find_col_index(headers, ("ค่าคอมรีเบตสำหรับนักเทรด", "trader rebate commission", "trader rebate", "traders rebate comm."))
+    idx_sub = _find_col_index(headers, ("คอมมิชชั่นซับแอฟฟิลิเอท", "sub-affiliate commission", "sub affiliate commission", "sub aff. comm."))
     idx_adj = _find_col_index(headers, ("การปรับค่า", "การปรับเปลี่ยน", "adjustments", "adjustment"))
-    idx_total = _find_col_index(headers, ("คอมมิชชั่นรวม", "total commission", "รวมค่าคอมมิชชั่น"))
+    idx_total = _find_col_index(headers, ("คอมมิชชั่นรวม", "total commission", "total comm.", "รวมค่าคอมมิชชั่น"))
 
     if idx_date is None or idx_rebate is None or idx_total is None:
         return _empty_portal_reason("lot_stats_headers_missing", period_from=period_from, period_to=period_to, broker="xm")
@@ -576,9 +578,9 @@ def parse_xm_traders_trades_rows(
     idx_camp = _find_col_index(headers, ("แคมเปญ", "campaign"))
     idx_close = _find_col_index(headers, ("เวลาปิด", "close time"))
     idx_lots = _find_col_index(headers, ("lots", "lot"))
-    idx_aff = _find_col_index(headers, ("แอฟฟิลิเอตคอมฯ", "affiliate commission"))
-    idx_rebate = _find_col_index(headers, ("ค่าคอมรีเบตสำหรับนักเทรด", "trader rebate commission", "trader rebate"))
-    idx_total = _find_col_index(headers, ("คอมมิชชั่นรวม", "total commission"))
+    idx_aff = _find_col_index(headers, ("แอฟฟิลิเอตคอมฯ", "affiliate commission", "affiliate comm."))
+    idx_rebate = _find_col_index(headers, ("ค่าคอมรีเบตสำหรับนักเทรด", "trader rebate commission", "trader rebate", "traders rebate comm."))
+    idx_total = _find_col_index(headers, ("คอมมิชชั่นรวม", "total commission", "total comm."))
     if idx_camp is None or idx_close is None or idx_aff is None or idx_rebate is None or idx_total is None:
         return {"ok": False, "reason": "traders_trades_headers_missing", "by_campaign": None, "by_date": None}
 
@@ -1270,6 +1272,27 @@ def _select_calendar_year(container: Any, target_year: int) -> None:
                 pass
 
 
+def _month_number(label: str) -> int | None:
+    """Month number of a Thai or English picker label ('ธ.ค. ', 'Dec', 'December')."""
+    text = str(label or "").strip()
+    return _TH_MONTH_MAP.get(text) or _EN_MONTH_MAP.get(text.rstrip(".").lower())
+
+
+def _select_calendar_month(select: Any, month: int) -> None:
+    """Select a month by the label the picker really shows, in either portal language."""
+    try:
+        labels = list(select.evaluate("e=>[...e.options].map(o=>o.text)") or [])
+    except Exception:  # noqa: BLE001
+        labels = []
+    for text in labels:
+        if _month_number(text) == month:
+            select.select_option(label=text)
+            return
+    if labels:
+        raise PeriodNotApplied("period_month_not_offered")
+    select.select_option(label=_TH_MONTHS[month - 1])
+
+
 def _pick_xm_custom_range(page: Any, custom_val: str, period_from: str, period_to: str) -> None:
     """Select custom date range on XM Aurelia picker by clicking calendar cells, btn-red, and confirm."""
     y1, m1, d1 = (int(x) for x in period_from.split("-"))
@@ -1281,10 +1304,7 @@ def _pick_xm_custom_range(page: Any, custom_val: str, period_from: str, period_t
 
     cont = page.locator(".date-picker__calendar-container")
     _select_calendar_year(cont.nth(0), y1)
-    try:
-        cont.nth(0).locator("select").nth(0).select_option(label=_TH_MONTHS[m1 - 1] + " ")
-    except Exception:  # noqa: BLE001
-        cont.nth(0).locator("select").nth(0).select_option(label=_TH_MONTHS[m1 - 1])
+    _select_calendar_month(cont.nth(0).locator("select").nth(0), m1)
     page.wait_for_timeout(200)
 
     def _day_cell(cal_idx: int, day_num: int) -> Any:
@@ -1305,7 +1325,7 @@ def _pick_xm_custom_range(page: Any, custom_val: str, period_from: str, period_t
             cur_year = ""
             if cont.nth(1).locator("select").count() >= 2:
                 cur_year = str(cont.nth(1).locator("select").nth(1).evaluate("e=>e.selectedOptions[0].text.trim()") or "")
-            if cur_mon == _TH_MONTHS[m2 - 1] and (not cur_year or cur_year == str(y2)):
+            if _month_number(cur_mon) == m2 and (not cur_year or cur_year == str(y2)):
                 break
             cont.nth(1).locator("button.date-picker__arrow-button").last.click(force=True)
             page.wait_for_timeout(200)
@@ -1349,7 +1369,7 @@ def _apply_xm_period(
     else:
         _pick_xm_custom_range(page, option_val, period_from, period_to)
 
-    gen = page.locator('button:has-text("สร้างรายงาน")')
+    gen = page.locator(_XM_RUN_REPORT_SEL)
     if gen.count() == 0:
         raise PeriodNotApplied("period_not_applied")
     gen.first.click()
@@ -1410,6 +1430,7 @@ def _extract_xm_traders_trades_dom(page: Any, *, max_pages: int = 60) -> tuple[l
             break
         next_btn = page.locator(
             'button:has-text("ถัดไป"):not([disabled]), a:has-text("ถัดไป"), '
+            'button:text-is("Next"):not([disabled]), a:text-is("Next"), '
             '.pagination .next:not(.disabled) a, .pagination .next:not(.disabled) button, '
             'button[aria-label*="Next"]:not([disabled]), a[rel="next"]'
         )
