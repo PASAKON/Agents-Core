@@ -64,9 +64,13 @@ def backfill_tiktok_dm_sqlite(
     db_path: Path,
     *,
     skill_version: str = "",
+    viewer_config: Path | None = None,
 ) -> dict[str, Any]:
+    from lib import dm_test_account as dta
+
     if not db_path.is_file():
         return {"ok": True, "source": str(db_path), "skipped": "file_not_found", "upserted": 0}
+    excluded_viewer, _viewer_warn = dta.load_excluded_test_viewer(viewer_config, warn=True)
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     upserted = 0
@@ -78,13 +82,23 @@ def backfill_tiktok_dm_sqlite(
             handle = str(c.get("user_handle") or "").strip()
             if not handle:
                 continue
-            msgs = [
+            raw_msgs = [
                 dict(m)
                 for m in conn.execute(
                     "SELECT direction, text, ts, status FROM messages WHERE conversation_id=? AND status != 'dry_run' ORDER BY id ASC",
                     (c["id"],),
                 ).fetchall()
             ]
+            msgs = [
+                m for m in raw_msgs
+                if not dta.is_excluded_test_account(handle, m.get("ts"), excluded_handle=excluded_viewer)
+            ]
+            if not msgs:
+                if raw_msgs:
+                    continue
+                fallback_ts = c.get("last_user_msg_at") or c.get("created_at") or c.get("updated_at")
+                if dta.is_excluded_test_account(handle, fallback_ts, excluded_handle=excluded_viewer):
+                    continue
             in_texts = [str(m["text"] or "") for m in msgs if m["direction"] == "in" and m.get("text")]
             out_texts = [str(m["text"] or "") for m in msgs if m["direction"] == "out" and m.get("text")]
             all_txt = "\n".join([*in_texts, *out_texts])

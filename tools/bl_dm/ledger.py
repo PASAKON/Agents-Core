@@ -1262,9 +1262,19 @@ class DMLedger:
             "remaining_s": round((until_dt - ref).total_seconds(), 1),
         }
 
-    def build_report(self) -> dict[str, Any]:
+    def build_report(self, *, viewer_config: Path | None = None) -> dict[str, Any]:
         """Build a structured JSON report for AI analysis and drop-off tracking."""
-        conversations = self.list_conversations()
+        from lib import dm_test_account as dta
+
+        excluded_viewer, _viewer_warn = dta.load_excluded_test_viewer(viewer_config, warn=True)
+        conversations = [
+            c for c in self.list_conversations()
+            if not dta.is_excluded_test_account(
+                c.get("user_handle"),
+                c.get("created_at"),
+                excluded_handle=excluded_viewer,
+            )
+        ]
         stage_counts = {stage: 0 for stage in FUNNEL_STAGES}
         for conv in conversations:
             st = conv.get("stage", "commented")
@@ -1279,7 +1289,14 @@ class DMLedger:
             ORDER BY ts ASC, id ASC
             """
         ).fetchall()
-        first_messages = [dict(r) for r in first_rows]
+        first_messages = [
+            dict(r) for r in first_rows
+            if not dta.is_excluded_test_account(
+                r["user_handle"],
+                r["ts"],
+                excluded_handle=excluded_viewer,
+            )
+        ]
 
         open_no_reply = [
             {
