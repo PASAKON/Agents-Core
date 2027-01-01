@@ -794,7 +794,7 @@ def test_what_the_chat_chose_wins(ph_repo, args, left):
 
 def test_a_role_effort_that_cannot_be_read_warns_once_and_starts(ph_repo, tmp_path):
     root = tmp_path / "repo"
-    shutil.copytree(ph_repo, root)
+    shutil.copytree(ph_repo, root, ignore=shutil.ignore_patterns("tasks.db*"))  # its -shm/-wal files can vanish mid-copy
     (root / "policies" / "agents.yaml").write_text("roles: {}\n")
     argv, stderr = ph_claude(root, "--model", "claude-x")
     assert efforts(argv) == [] and argv[:2] == ["--model", "claude-x"]
@@ -964,7 +964,7 @@ def test_shadow_providers_unified_labels_and_order(tmp_path, monkeypatch):
 
 def test_the_agy_brain_flag_does_not_stop_a_switch_to_claude(ph_repo, tmp_path):
     root = tmp_path / "repo"
-    shutil.copytree(ph_repo, root)
+    shutil.copytree(ph_repo, root, ignore=shutil.ignore_patterns("tasks.db*"))  # its -shm/-wal files can vanish mid-copy
     prepare = (ROOT / "scripts" / "lib" / "ph-prepare.sh").read_text(encoding="utf-8")
     prepare = prepare.replace("ORG_FLAGS_DIR=/etc/org-flags", f"ORG_FLAGS_DIR={root}/flags")
     stub = 'cxo_ph_gate() { IS_PH=1; PH_PY="%s"; }\n' % sys.executable
@@ -993,7 +993,7 @@ def windows_venv(root):
 
 def test_on_windows_a_claude_room_finds_the_venv_python(ph_repo, tmp_path):
     root = tmp_path / "repo"
-    shutil.copytree(ph_repo, root)
+    shutil.copytree(ph_repo, root, ignore=shutil.ignore_patterns("tasks.db*"))  # its -shm/-wal files can vanish mid-copy
     shutil.rmtree(root / ".venv")
     stub = windows_venv(root)
     (root / "claude").write_text('#!/bin/sh\npython3 -c "print(\'hook ran\')"\n')
