@@ -1,0 +1,17 @@
+[Unit]
+Description=MoonieX-Advisor-Bridge persistent 10s inbound poll loop
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=5
+Nice=10
+CPUQuota=15%
+MemoryMax=96M
+WorkingDirectory=/opt/MoonieXHQ/Agents/Core
+ExecStart=/bin/bash /opt/MoonieXHQ/Agents/Core/scripts/hub/with-org-db-env.sh /opt/MoonieXHQ/Agents/Core/.venv/bin/python /opt/MoonieXHQ/Agents/Core/tools/advisor_bridge.py poll-loop --interval 10
+
+[Install]
+WantedBy=multi-user.target
