@@ -157,6 +157,16 @@ pipes:
     probe: ["python3", "tools/lead_magnet_bind.py", "--help"]
     known_faults: ""
 
+  - id: cmo-dm-test-pipe
+    name: TikTok DM real-bot test pipe (port 9273, dry-run default)
+    owner_lane: cmo
+    tool: tools/dm_test_pipe.py
+    card: custom
+    args_note: "send | suite --channel black_liquidity|mypasakon [--live] (requires BL_DM_LIVE=1, state/LIVE_APPROVED, 0600 viewer file; 45s gap, 20/hr cap)"
+    status: working
+    probe: ["python3", "tools/dm_test_pipe.py", "--help"]
+    known_faults: "Full 10-pattern live suite with separators exceeds 20/hr cap and pauses at pacing boundary"
+
   - id: cmo-telegram-cover-push
     name: Telegram cover and description push from Contabo
     owner_lane: cmo

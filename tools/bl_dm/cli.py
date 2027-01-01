@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import difflib
 import fcntl
@@ -2149,6 +2150,7 @@ def _handle_opened_defense_thread(
     coo_notifier: Callable[[str], dict[str, Any]] | None = None,
     standby_seconds: int = 1200,
     channel: ChannelSettings | None = None,
+    test_viewer_config: Path | None = None,
 ) -> dict[str, Any]:
     """Evaluate one opened ThreadState for defense and plan or send its reply."""
     ch = channel or getattr(browser, "channel", None) or DEFAULT_CHANNEL
@@ -2158,8 +2160,24 @@ def _handle_opened_defense_thread(
         base["conv_id"] = conv_id
         base["folder"] = state.folder or folder
 
+    if state.exists and state.messages:
+        from tools.dm_test_pipe import slice_after_case_separator
+
+        sliced_msgs, sep_active = slice_after_case_separator(
+            state.messages,
+            sender_handle=state.handle,
+            fallback_handle=fallback_handle,
+            viewer_config=test_viewer_config,
+        )
+        if sep_active:
+            if not sliced_msgs:
+                return {**base, "action": "none", "reason": "test_case_separator"}
+            state = replace(state, messages=sliced_msgs)
+    else:
+        sep_active = False
+
     last_msg_text = state.messages[-1].text.strip() if (state.messages and state.messages[-1].text) else ""
-    effective_preview = (sidebar_preview or last_msg_text).strip()
+    effective_preview = (last_msg_text if sep_active else (sidebar_preview or last_msg_text)).strip()
 
     if state.exists is None:
         ledger.upsert_conversation(handle, external_id=conv_id or None, stage="commented")
@@ -2170,11 +2188,14 @@ def _handle_opened_defense_thread(
     if not state.exists:
         return {**base, "action": "none", "reason": "no_thread"}
 
-    existing_conv_before, recent_msgs_before = ledger.get_conversation_and_recent_messages(
-        external_id=conv_id or None,
-        user_handle=handle or None,
-        limit=30,
-    )
+    if sep_active:
+        existing_conv_before, recent_msgs_before = None, []
+    else:
+        existing_conv_before, recent_msgs_before = ledger.get_conversation_and_recent_messages(
+            external_id=conv_id or None,
+            user_handle=handle or None,
+            limit=30,
+        )
     reconciled_lunar_msgs = _reconcile_dm_messages_with_ledger(state.messages, recent_msgs_before)
 
     # Hard P0 Guard: NEVER double-reply in defense mode when the latest message in the thread is ours
@@ -2182,7 +2203,7 @@ def _handle_opened_defense_thread(
     last_is_our_outbound = bool(
         (state.messages and state.messages[-1].direction == "out")
         or (reconciled_lunar_msgs and reconciled_lunar_msgs[-1]["direction"] == "out")
-        or is_outbound_preview(sidebar_preview)
+        or (not sep_active and is_outbound_preview(sidebar_preview))
     )
     if last_is_our_outbound:
         if (live and not browser.dry_run) or existing_conv_before is not None:

@@ -91,6 +91,22 @@ EXIT_STOPPED_WARNING = 4
 
 _HANDLE_RE = re.compile(r"^[A-Za-z0-9_.]{2,64}$")
 _SAFE_REASON_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,80}$")
+_SAFE_CASE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
+CASE_SEPARATOR_PREFIX = "===DM-TEST-CASE:"
+CASE_SEPARATOR_RE = re.compile(r"^\s*===DM-TEST-CASE:([A-Za-z0-9_.-]{1,40})===\s*$")
+_THAI_DIGIT_TRANS = str.maketrans("0123456789", "๐๑๒๓๔๕๖๗๘๙")
+SUITE_PATTERNS: tuple[str, ...] = (
+    "exact",
+    "spaces",
+    "polite_suffix",
+    "typo",
+    "thai_digits",
+    "mixed_sentence",
+    "greet_then_keyword",
+    "repeat",
+    "two_keywords",
+    "follow_up",
+)
 
 _JS_READ_SIGNED_IN_HANDLE = """
 () => {
@@ -692,11 +708,181 @@ def _wait_for_settled_replies(
         sleep_fn(min(max(0.0, poll_s), max(0.0, wait_timeout_s - (now_m - t_start))))
 
 
+def format_case_separator(case_id: str) -> str:
+    """Format a deterministic case-separator marker honored ONLY for the `0600` test viewer."""
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(case_id or "").strip()).strip("_")[:40] or "case"
+    if not _SAFE_CASE_ID_RE.fullmatch(cleaned):
+        cleaned = "case"
+    return f"{CASE_SEPARATOR_PREFIX}{cleaned}==="
+
+
+def is_case_separator(text: str) -> bool:
+    """Return True if `text` is strictly a DM test case separator line."""
+    return bool(CASE_SEPARATOR_RE.fullmatch(str(text or "")))
+
+
+def slice_after_case_separator(
+    messages: Sequence[Any],
+    *,
+    sender_handle: str,
+    fallback_handle: str = "",
+    viewer_config: Path | None = None,
+) -> tuple[list[Any], bool]:
+    """Return messages strictly after the last case separator ONLY for the `0600` test viewer.
+
+    Any other sender (or any missing/unreadable/invalid viewer file) gets `(list(messages), False)`
+    so a customer sending the marker string is always treated as plain normal text.
+    """
+    all_msgs = list(messages or ())
+    if not all_msgs:
+        return all_msgs, False
+    try:
+        viewer_handle = load_viewer_handle(viewer_config or DEFAULT_VIEWER_CONFIG)
+    except ViewerConfigError:
+        return all_msgs, False
+    viewer_norm = viewer_handle.strip().lstrip("@").casefold()
+    candidates = []
+    for raw in (sender_handle, fallback_handle):
+        s = str(raw or "").strip()
+        if s and not s.startswith("conv:"):
+            candidates.append(s.lstrip("@").casefold())
+    if not any(c == viewer_norm for c in candidates):
+        return all_msgs, False
+    last_sep_idx = -1
+    for i, msg in enumerate(all_msgs):
+        direction = str(getattr(msg, "direction", "") or "")
+        side = str(getattr(msg, "side", "") or "")
+        if direction != "in" and side != "peer":
+            continue
+        if is_case_separator(str(getattr(msg, "text", "") or "")):
+            last_sep_idx = i
+    if last_sep_idx < 0:
+        return all_msgs, False
+    return all_msgs[last_sep_idx + 1 :], True
+
+
+def _make_space_variant(keyword: str) -> str:
+    kw = str(keyword or "").strip()
+    m = re.match(r"^([^\d\s]+)(\d+)$", kw)
+    if m:
+        return f"  {m.group(1)} {m.group(2)}  "
+    if len(kw) >= 4:
+        mid = len(kw) // 2
+        return f"  {kw[:mid]} {kw[mid:]}  "
+    return f"  {kw}  "
+
+
+def _make_typo_variant(keyword: str) -> str:
+    chars = list(str(keyword or "").strip())
+    if len(chars) < 2:
+        return "".join(chars) + "ก"
+    # Swap two adjacent base characters (skip Thai combining marks when possible).
+    combining = set(range(0x0E31, 0x0E3B)) | set(range(0x0E47, 0x0E4F))
+    base_idxs = [i for i, ch in enumerate(chars) if ord(ch) not in combining]
+    if len(base_idxs) >= 2:
+        a, b = base_idxs[-2], base_idxs[-1]
+        if chars[a] != chars[b]:
+            chars[a], chars[b] = chars[b], chars[a]
+            return "".join(chars)
+    chars[-1] = "x" if chars[-1].isascii() else "ท"
+    return "".join(chars)
+
+
+def _make_thai_digit_variant(keyword: str) -> str:
+    kw = str(keyword or "").strip()
+    converted = kw.translate(_THAI_DIGIT_TRANS)
+    if converted != kw:
+        return converted
+    return f"{kw} ๑"
+
+
+def _resolve_suite_keywords(
+    channel: str,
+    *,
+    keyword: str | None = None,
+    secondary_keyword: str | None = None,
+    keywords_yaml: Path | None = None,
+) -> tuple[str, str]:
+    target = validate_target_channel(channel)
+    cfg_path = Path(keywords_yaml) if keywords_yaml is not None else clip_keywords.DEFAULT_KEYWORDS_YAML
+    found: list[str] = []
+    if cfg_path.is_file():
+        import yaml
+
+        cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        if not isinstance(cfg, Mapping):
+            cfg = {}
+        for entry in cfg.get("unique_clip_keywords") or ():
+            if not isinstance(entry, Mapping):
+                continue
+            if str(entry.get("channel") or "").strip().lower() != target.slug:
+                continue
+            if not entry.get("enabled", False):
+                continue
+            kw = str(entry.get("keyword") or "").strip()
+            if kw and kw not in found:
+                found.append(kw)
+    primary = str(keyword or "").strip() or (found[0] if found else ("ตรุษจีน88" if target.slug == "black_liquidity" else "ทองตรุษจีน"))
+    secondary = str(secondary_keyword or "").strip()
+    if not secondary:
+        others = [k for k in found if k != primary]
+        secondary = others[0] if others else ("รีเบต" if target.slug == "black_liquidity" else "ชีททอง1")
+    return primary, secondary
+
+
+def build_v2_suite_cases(
+    channel: str,
+    *,
+    keyword: str | None = None,
+    secondary_keyword: str | None = None,
+    keywords_yaml: Path | None = None,
+    patterns: Sequence[str] | None = None,
+    case_prefix: str = "v2",
+    use_separator: bool = True,
+) -> list[dict[str, Any]]:
+    """Build the 10 agreed V2 DM test pattern cases for `channel`."""
+    validate_target_channel(channel)
+    primary, secondary = _resolve_suite_keywords(
+        channel, keyword=keyword, secondary_keyword=secondary_keyword, keywords_yaml=keywords_yaml
+    )
+    wanted = [p.strip().lower() for p in (patterns or SUITE_PATTERNS) if str(p).strip()]
+    unknown = [p for p in wanted if p not in SUITE_PATTERNS]
+    if unknown:
+        raise PipeRefused(f"unknown suite patterns: {','.join(unknown)}")
+
+    specs: dict[str, dict[str, Any]] = {
+        "exact": {"label_th": "ตรงตัว", "turns": [primary]},
+        "spaces": {"label_th": "เว้นวรรค", "turns": [_make_space_variant(primary)]},
+        "polite_suffix": {"label_th": "ครับ/ค่ะ", "turns": [f"{primary}ครับ"]},
+        "typo": {"label_th": "พิมพ์ผิด", "turns": [_make_typo_variant(primary)]},
+        "thai_digits": {"label_th": "เลขไทย", "turns": [_make_thai_digit_variant(primary)]},
+        "mixed_sentence": {"label_th": "มีประโยคอื่นปน", "turns": [f"สวัสดีครับ ดูคลิปมาเลยสนใจ {primary} ขอรายละเอียดหน่อยครับ"]},
+        "greet_then_keyword": {"label_th": "ทักก่อนแล้วส่งคีย์", "turns": ["สวัสดีครับ", primary]},
+        "repeat": {"label_th": "ส่งซ้ำ", "turns": [primary, primary]},
+        "two_keywords": {"label_th": "สองคีย์", "turns": [f"{primary} {secondary}"]},
+        "follow_up": {"label_th": "ถามต่อ", "turns": [primary, "แล้วต้องทำยังไงต่อครับ มีขั้นตอนไหม"]},
+    }
+    cases: list[dict[str, Any]] = []
+    for pat in wanted:
+        sp = specs[pat]
+        sep = format_case_separator(f"{case_prefix}_{pat}") if use_separator else None
+        cases.append({
+            "case_id": pat,
+            "label_th": sp["label_th"],
+            "separator": sep,
+            "turns": list(sp["turns"]),
+            "primary_keyword": primary,
+            "secondary_keyword": secondary if pat == "two_keywords" else None,
+        })
+    return cases
+
+
 def run_send(
     *,
     channel: str,
     text: str,
     live: bool = False,
+    expect_reply: bool = True,
     cdp_url: str | None = None,
     cdp_port: int | None = None,
     home_lock_key: str | None = None,
@@ -730,7 +916,11 @@ def run_send(
         else DEFAULT_WAIT_TIMEOUT_BY_CHANNEL.get(target.slug, DEFAULT_WAIT_TIMEOUT_S)
     )
 
-    expected_entry = match_expected_dm_reply(msg, channel=target.slug, keywords_yaml=keywords_yaml)
+    expected_entry = (
+        match_expected_dm_reply(msg, channel=target.slug, keywords_yaml=keywords_yaml)
+        if expect_reply
+        else None
+    )
     expected_kw = expected_entry["keyword"] if expected_entry else None
     expected_bubbles = list(expected_entry["dm_reply"]) if expected_entry else None
 
@@ -835,6 +1025,32 @@ def run_send(
                 now_ts=now_fn(),
             )
 
+        if not expect_reply:
+            elapsed_s = round(max(0.0, monotonic_fn() - t0), 2)
+            return EXIT_OK, {
+                "mode": "live",
+                "channel": target.slug,
+                "source_port": src_port,
+                "sent_text": msg,
+                "reply_bubbles": [],
+                "reply_text": "",
+                "first_bubble_s": None,
+                "elapsed_s": elapsed_s,
+                "expected_keyword": None,
+                "expected_dm_reply": None,
+                "comparison": {
+                    "passed": True,
+                    "reason": "separator_sent",
+                    "matched_bubbles": 0,
+                    "expected_count": 0,
+                    "missing_bubbles": [],
+                    "extra_bubbles": [],
+                    "wrong_order": False,
+                    "brand_leaks": [],
+                },
+                "stopped_reason": None,
+            }
+
         replies, first_bubble_s, timed_out = _wait_for_settled_replies(
             browser,
             target_handle=target.self_handle,
@@ -898,6 +1114,166 @@ def run_send(
             close_fn()
 
 
+def run_suite(
+    *,
+    channel: str,
+    keyword: str | None = None,
+    secondary_keyword: str | None = None,
+    patterns: Sequence[str] | None = None,
+    case_prefix: str = "v2",
+    use_separator: bool = True,
+    live: bool = False,
+    cdp_url: str | None = None,
+    cdp_port: int | None = None,
+    home_lock_key: str | None = None,
+    viewer_config: Path = DEFAULT_VIEWER_CONFIG,
+    state_dir: Path = DEFAULT_STATE_DIR,
+    keywords_yaml: Path | None = None,
+    wait_timeout_s: float | None = None,
+    settle_s: float = DEFAULT_SETTLE_S,
+    poll_s: float = DEFAULT_POLL_S,
+    env: Mapping[str, str] | None = None,
+    browser_factory: Callable[..., Any] | None = None,
+    viewer_handle_reader: Callable[[Any], str] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+    now_fn: Callable[[], float] = time.time,
+) -> tuple[int, dict[str, Any]]:
+    """Run the 10-pattern V2 test suite (dry-run by default; honors 45s gap, 20/hr cap, and STOPPED)."""
+    target = validate_target_channel(channel)
+    _src_url, src_port, _src_lock = validate_source_port(
+        cdp_url=cdp_url, cdp_port=cdp_port, home_lock_key=home_lock_key
+    )
+    load_viewer_handle(viewer_config)
+    cases = build_v2_suite_cases(
+        target.slug,
+        keyword=keyword,
+        secondary_keyword=secondary_keyword,
+        keywords_yaml=keywords_yaml,
+        patterns=patterns,
+        case_prefix=case_prefix,
+        use_separator=use_separator,
+    )
+    total_msgs = sum((1 if c["separator"] else 0) + len(c["turns"]) for c in cases)
+
+    if not live:
+        dry_cases: list[dict[str, Any]] = []
+        for c in cases:
+            turn_previews = []
+            for t_txt in c["turns"]:
+                _rc, preview = run_send(
+                    channel=target.slug,
+                    text=t_txt,
+                    live=False,
+                    cdp_url=cdp_url,
+                    cdp_port=cdp_port,
+                    home_lock_key=home_lock_key,
+                    viewer_config=viewer_config,
+                    state_dir=state_dir,
+                    keywords_yaml=keywords_yaml,
+                    wait_timeout_s=wait_timeout_s,
+                    settle_s=settle_s,
+                    poll_s=poll_s,
+                )
+                turn_previews.append(preview)
+            dry_cases.append({**c, "turn_results": turn_previews})
+        return EXIT_OK, {
+            "mode": "dry_run",
+            "channel": target.slug,
+            "source_port": src_port,
+            "case_isolation": "separator_after_marker" if use_separator else "disabled",
+            "pattern_count": len(dry_cases),
+            "total_live_messages": total_msgs,
+            "requires_multi_hour_window": total_msgs > MAX_PER_HOUR,
+            "cases": dry_cases,
+            "stopped_reason": None,
+        }
+
+    eff_state_dir = Path(state_dir)
+    check_stopped(eff_state_dir)
+    results: list[dict[str, Any]] = []
+    any_failed = False
+    stopped_reason: str | None = None
+    final_rc = EXIT_OK
+
+    for c in cases:
+        case_turns: list[dict[str, Any]] = []
+        seq: list[tuple[str, bool]] = []
+        if c["separator"]:
+            seq.append((str(c["separator"]), False))
+        for t_txt in c["turns"]:
+            seq.append((t_txt, True))
+        sep_res: dict[str, Any] | None = None
+        for msg_text, expect_rep in seq:
+            pace_ok, pace_reason, wait_s = check_pacing(eff_state_dir, now_ts=now_fn())
+            if not pace_ok and pace_reason.startswith("min_gap_") and wait_s > 0:
+                sleep_fn(wait_s)
+                pace_ok, pace_reason, wait_s = check_pacing(eff_state_dir, now_ts=now_fn())
+            if not pace_ok:
+                stopped_reason = f"paused_pacing_limit:{pace_reason}"
+                final_rc = EXIT_REFUSED
+                break
+            rc, res = run_send(
+                channel=target.slug,
+                text=msg_text,
+                live=True,
+                expect_reply=expect_rep,
+                cdp_url=cdp_url,
+                cdp_port=cdp_port,
+                home_lock_key=home_lock_key,
+                viewer_config=viewer_config,
+                state_dir=eff_state_dir,
+                keywords_yaml=keywords_yaml,
+                wait_timeout_s=wait_timeout_s,
+                settle_s=settle_s,
+                poll_s=poll_s,
+                env=env,
+                browser_factory=browser_factory,
+                viewer_handle_reader=viewer_handle_reader,
+                sleep_fn=sleep_fn,
+                monotonic_fn=monotonic_fn,
+                now_fn=now_fn,
+            )
+            if rc == EXIT_STOPPED_WARNING:
+                stopped_reason = str(res.get("stopped_reason") or "captcha_or_warning")
+                final_rc = EXIT_STOPPED_WARNING
+                if not expect_rep:
+                    sep_res = res
+                else:
+                    case_turns.append(res)
+                break
+            if not expect_rep:
+                sep_res = res
+            else:
+                case_turns.append(res)
+                if rc != EXIT_OK:
+                    any_failed = True
+        results.append({
+            "case_id": c["case_id"],
+            "label_th": c["label_th"],
+            "separator": c["separator"],
+            "separator_result": sep_res,
+            "turn_results": case_turns,
+        })
+        if stopped_reason is not None:
+            break
+
+    if final_rc == EXIT_OK and any_failed:
+        final_rc = EXIT_FAILED
+    return final_rc, {
+        "mode": "live",
+        "channel": target.slug,
+        "source_port": src_port,
+        "case_isolation": "separator_after_marker" if use_separator else "disabled",
+        "pattern_count": len(cases),
+        "cases_executed": len(results),
+        "total_live_messages": total_msgs,
+        "requires_multi_hour_window": total_msgs > MAX_PER_HOUR,
+        "cases": results,
+        "stopped_reason": stopped_reason,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="command", required=True)
@@ -908,21 +1284,47 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--wait-timeout", type=float, default=None, help="Defaults: black_liquidity=1200s, mypasakon=2700s")
     sp.add_argument("--settle-seconds", type=float, default=DEFAULT_SETTLE_S)
     sp.add_argument("--poll-seconds", type=float, default=DEFAULT_POLL_S)
+    st = sub.add_parser("suite", help="Run the 10-pattern V2 DM test suite (dry-run by default)")
+    st.add_argument("--channel", required=True, help="black_liquidity or mypasakon")
+    st.add_argument("--keyword", default=None, help="Primary clip keyword (defaults to channel enabled YAML keyword)")
+    st.add_argument("--secondary-keyword", default=None, help="Secondary keyword for the two_keywords case")
+    st.add_argument("--patterns", default=None, help="Comma-separated subset of patterns")
+    st.add_argument("--case-prefix", default="v2", help="Prefix for case-separator markers")
+    st.add_argument("--no-separator", action="store_true", help="Do not prepend case-separator markers")
+    st.add_argument("--live", action="store_true", help="Send live (default is dry-run)")
+    st.add_argument("--wait-timeout", type=float, default=None, help="Defaults: black_liquidity=1200s, mypasakon=2700s")
+    st.add_argument("--settle-seconds", type=float, default=DEFAULT_SETTLE_S)
+    st.add_argument("--poll-seconds", type=float, default=DEFAULT_POLL_S)
     return ap
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(list(argv) if argv is not None else None)
-    if args.command == "send":
+    if args.command in ("send", "suite"):
         try:
-            rc, payload = run_send(
-                channel=args.channel,
-                text=args.text,
-                live=bool(args.live),
-                wait_timeout_s=args.wait_timeout,
-                settle_s=args.settle_seconds,
-                poll_s=args.poll_seconds,
-            )
+            if args.command == "send":
+                rc, payload = run_send(
+                    channel=args.channel,
+                    text=args.text,
+                    live=bool(args.live),
+                    wait_timeout_s=args.wait_timeout,
+                    settle_s=args.settle_seconds,
+                    poll_s=args.poll_seconds,
+                )
+            else:
+                pat_list = [p.strip() for p in str(args.patterns).split(",") if p.strip()] if args.patterns else None
+                rc, payload = run_suite(
+                    channel=args.channel,
+                    keyword=args.keyword,
+                    secondary_keyword=args.secondary_keyword,
+                    patterns=pat_list,
+                    case_prefix=args.case_prefix,
+                    use_separator=not bool(args.no_separator),
+                    live=bool(args.live),
+                    wait_timeout_s=args.wait_timeout,
+                    settle_s=args.settle_seconds,
+                    poll_s=args.poll_seconds,
+                )
         except PipeRefused as exc:
             print(json.dumps({"error": str(exc)}, ensure_ascii=False))
             return EXIT_REFUSED
