@@ -5,3 +5,9 @@
 id = "GHSA-rr9w-vmjp-9cg9"
 ignoreUntil = 2027-03-01
 reason = "pillow 13.0.0 in Mac mlx-whisper skill requirements.txt; OSV lists no fixed version. Zero ImageMath usage anywhere in .claude/skills/CMO_Procedure_ReelEditor_TH, tools/, lib/, or scripts/ (CVE-2026-137940 requires ImageMath DIV_I/MOD_I on a crafted mode-I TIFF)."
+
+[[PackageOverrides]]
+ecosystem = "PyPI"
+name = "mlx-metal"
+ignore = true
+reason = "macOS Apple Silicon wheel not resolvable by Linux osv-scanner transitivedependency/requirements (causes exit code 127 after 0 remaining vulns)."
