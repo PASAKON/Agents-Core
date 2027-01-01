@@ -182,7 +182,7 @@ PUMP_SLICE_S = 1.5
 PROFILE_MSG_BTN_MAX_WAIT_S = 75.0
 POST_OPEN_CHAT_WAIT_S = 60.0
 POST_OPEN_FALLBACK_WAIT_S = 4.5
-COMPOSER_WAIT_S = 15.0
+COMPOSER_WAIT_S = 35.0
 ROW_CLICK_TIMEOUT_MS = 2500    # bounded per-rung timeout so no click rung ever hangs for 30s
 ROW_OPEN_POLLS = 3             # short pumped polls after each rung to confirm the chat rendered
 ROW_OPEN_POLL_MS = 500
@@ -203,7 +203,10 @@ _FOLLOW_CONTROL_RE = re.compile(
 )
 _PRIVACY_BLOCK_RE = re.compile(
     r"(?:unable to send|cannot send|can['\u2019]t send|privacy settings|only friends|"
-    r"friends can send|ไม่สามารถส่งข้อความ|ตั้งค่าความเป็นส่วนตัว|ปิดรับข้อความ|เฉพาะเพื่อน)",
+    r"friends can send|follow each other|mutual followers?|due to .* privacy|"
+    r"receiver['\u2019]?s privacy|account['\u2019]?s privacy|who can send|"
+    r"ไม่สามารถส่งข้อความ|ตั้งค่าความเป็นส่วนตัว|ปิดรับข้อความ|เฉพาะเพื่อน|"
+    r"อนุญาตเฉพาะ|ติดตามกันและกัน|ส่งข้อความไม่ได้)",
     re.I,
 )
 _SEND_FAILURE_TEXT_RE = re.compile(
@@ -383,6 +386,7 @@ SEL: dict[str, tuple[str, ...]] = {
         "button[aria-label*='send' i]",
     ),
     "dm_closed_notice": ("[data-e2e='chat-disabled']", "[class*='cannot-send' i]", "[class*='CannotSend' i]"),
+    "dm_chat_bottom": ("[data-e2e='dm-new-chat-bottom']", "[data-e2e='chat-bottom']"),
     "dm_send_failed": (
         "[data-e2e*='send-fail' i]",
         "[data-e2e*='error-icon' i]",
@@ -1809,10 +1813,92 @@ class BlDmBrowser:
         except Exception:
             return False
 
-    def _chat_ui_mounted(self, root: Any) -> bool:
+    def _chat_bottom_text(self, root: Any) -> str:
         chatbox = pick(root, "dm_chatbox")
         scope = chatbox.first if chatbox.count() else root
-        for key in ("dm_composer", "dm_message_list", "dm_bubble", "dm_closed_notice"):
+        for target in (scope, root):
+            try:
+                loc = pick(target, "dm_chat_bottom")
+                if loc.count() > 0:
+                    txt = " ".join(str(loc.first.inner_text() or "").split())
+                    if txt:
+                        return txt[:600]
+            except Exception:
+                continue
+        return ""
+
+    def _has_composer(self, root: Any) -> bool:
+        chatbox = pick(root, "dm_chatbox")
+        scope = chatbox.first if chatbox.count() else root
+        for target in (scope, root):
+            try:
+                if pick(target, "dm_composer").count() > 0:
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _detect_privacy_or_closed_dm(
+        self, root: Any, *, allow_locked_bottom: bool = False
+    ) -> tuple[str, str] | None:
+        """Classify closed or privacy-blocked DM surfaces without hashed css-* classes.
+
+        Returns `(refused_kind, detail)` ONLY when `dm_composer` is absent so bubble text inside
+        an open thread can never cause a false positive.
+        """
+        if self._has_composer(root):
+            return None
+        chatbox = pick(root, "dm_chatbox")
+        scope = chatbox.first if chatbox.count() else root
+        for target in (scope, root):
+            try:
+                if pick(target, "dm_closed_notice").count() > 0:
+                    return ("blocked", "DMs closed in this thread")
+            except Exception:
+                continue
+        bottom_txt = self._chat_bottom_text(root)
+        if bottom_txt and _PRIVACY_BLOCK_RE.search(bottom_txt):
+            return ("dm_privacy_blocked", "privacy_settings_block_dm")
+        for target in (scope, root):
+            try:
+                if hasattr(target, "inner_text"):
+                    txt = " ".join(str(target.inner_text() or "").split())[:1200]
+                    if txt and _PRIVACY_BLOCK_RE.search(txt):
+                        return ("dm_privacy_blocked", "privacy_settings_block_dm")
+            except Exception:
+                continue
+        if allow_locked_bottom and bottom_txt:
+            return ("dm_privacy_blocked", "privacy_settings_block_dm")
+        return None
+
+    def _has_privacy_block(self, root: Any) -> bool:
+        return self._detect_privacy_or_closed_dm(root, allow_locked_bottom=False) is not None
+
+    def _bare_messages_without_thread(self, root: Any, url: str) -> bool:
+        parsed = urlsplit(str(url or ""))
+        if "/messages" not in (parsed.path or ""):
+            return False
+        if "u=" in (parsed.query or ""):
+            return False
+        if self._has_composer(root):
+            return False
+        try:
+            return pick(root, "dm_conv_list").count() > 0
+        except Exception:
+            return False
+
+    def _chat_actionable_mounted(self, root: Any) -> bool:
+        """True only once composer, closed notice, or privacy-block banner is mounted."""
+        if self._has_composer(root):
+            return True
+        return self._has_privacy_block(root)
+
+    def _chat_ui_mounted(self, root: Any) -> bool:
+        if self._chat_actionable_mounted(root):
+            return True
+        chatbox = pick(root, "dm_chatbox")
+        scope = chatbox.first if chatbox.count() else root
+        for key in ("dm_message_list", "dm_bubble"):
             for target in (scope, root):
                 try:
                     if pick(target, key).count() > 0:
@@ -1904,13 +1990,18 @@ class BlDmBrowser:
         if time_left is not None:
             chat_cap_s = min(chat_cap_s, max(0.0, float(time_left())))
 
+        def _is_actionable(cur_r: Any) -> bool:
+            if "_chat_ui_mounted" in self.__dict__:
+                return bool(self._chat_ui_mounted(cur_r))
+            return self._chat_actionable_mounted(cur_r)
+
         def _pump_until(limit_s: float) -> tuple[Any, bool]:
             nonlocal pumped_chat_s
             switched = self._switch_to_new_messages_page(pages_before)
             self._chat = {}
             cur_root = self._resolve_chat_root()
             t_seg = max(monotonic_fn() - t_chat, pumped_chat_s)
-            while not self._chat_ui_mounted(cur_root):
+            while not _is_actionable(cur_root):
                 if switched or ("/messages" in str(getattr(self.page, "url", "") or "")):
                     if limit_s < chat_cap_s:
                         break
@@ -1930,14 +2021,21 @@ class BlDmBrowser:
 
         root, switched_tab = (self._resolve_chat_root(), False) if click_timed_out else _pump_until(POST_OPEN_FALLBACK_WAIT_S)
         cur_url = str(getattr(self.page, "url", "") or "")
-        if click_timed_out or (not switched_tab and "/messages" not in cur_url and not self._chat_ui_mounted(root)):
+        bare_inbox = self._bare_messages_without_thread(root, cur_url)
+        if click_timed_out or bare_inbox or (not switched_tab and "/messages" not in cur_url and not _is_actionable(root)):
             js_clicked = self._js_click_message_control(first)
             if js_clicked:
                 root, switched_tab = _pump_until(POST_OPEN_FALLBACK_WAIT_S)
             cur_url = str(getattr(self.page, "url", "") or "")
-            if not switched_tab and "/messages" not in cur_url and not self._chat_ui_mounted(root):
-                if fallback_href:
-                    self._goto(fallback_href)
+            bare_inbox = self._bare_messages_without_thread(root, cur_url)
+            if (
+                fallback_href
+                and (
+                    (not switched_tab and "/messages" not in cur_url and not _is_actionable(root))
+                    or (bare_inbox and "u=" in urlsplit(fallback_href).query)
+                )
+            ):
+                self._goto(fallback_href)
         root, _switched_final = _pump_until(chat_cap_s)
         if not self._chat_ui_mounted(root):
             self._open_thread_handle = ""
@@ -2380,6 +2478,10 @@ class BlDmBrowser:
             # the driver believe the one-shot message request is still unspent.
             return ThreadState(handle=handle, exists=None, detail="frame_loading")
 
+        blocked = self._detect_privacy_or_closed_dm(root, allow_locked_bottom=True)
+        if blocked is not None:
+            return ThreadState(handle=handle, exists=False, detail=blocked[1], refused_kind=blocked[0])
+
         messages, read_err = _read_bubbles(root, self_handle=self.self_handle)
         if read_err:
             return ThreadState(handle=handle, exists=None, detail=read_err)
@@ -2518,13 +2620,30 @@ class BlDmBrowser:
             except Exception:
                 pass
 
-    def _ensure_parts_transmitted(self, sent_parts: int, total_parts: int = 0) -> None:
+    def _ensure_parts_transmitted(self, sent_parts: int, total_parts: int = 0, root: Any | None = None) -> None:
         """Never claim `status='sent'` when 0 bubbles were actually transmitted."""
         del total_parts  # partial sends (`0 < sent_parts < total_parts`) are reported as `partial_send_blocked`
         if sent_parts > 0:
             return
         if self._last_blocked_bubbles and all(re.search(r"https?://", b, re.I) for b in self._last_blocked_bubbles):
             raise DmRefused("blocked", "0 parts transmitted: TikTok blocked outbound URL bubble(s)")
+        fail_reason = None
+        try:
+            fail_reason = self.detect_send_failure(root)
+        except Exception:
+            fail_reason = None
+        if fail_reason:
+            raise DmRefused("send_blocked_by_tiktok", "send_failure_detected")
+        eff_root = root
+        if eff_root is None:
+            try:
+                eff_root, _ = self._chat_scope(wait=False)
+            except Exception:
+                eff_root = None
+        if eff_root is not None:
+            blocked = self._detect_privacy_or_closed_dm(eff_root, allow_locked_bottom=True)
+            if blocked is not None:
+                raise DmRefused(blocked[0], blocked[1])
         raise StepFailed(
             "dm_send transmitted 0 parts (composer remained non-empty after click, bounding-box click, and Enter)"
         )
@@ -2552,16 +2671,14 @@ class BlDmBrowser:
         box = pick(scope, "dm_composer")
         if not box.count():
             box = pick(root, "dm_composer")
-        closed = pick(scope, "dm_closed_notice")
-        if not closed.count():
-            closed = pick(root, "dm_closed_notice")
-        if not box.count() and not closed.count():
+        blocked = self._detect_privacy_or_closed_dm(root, allow_locked_bottom=False)
+        if not box.count() and blocked is None:
             t_wait = monotonic_fn()
             pumped_s = 0.0
             cap_s = max(0.0, float(max_composer_wait_s))
             if time_left is not None:
                 cap_s = min(cap_s, max(0.0, float(time_left())))
-            while not box.count() and not closed.count():
+            while not box.count() and blocked is None:
                 elapsed = max(monotonic_fn() - t_wait, pumped_s)
                 caller_rem = float(time_left()) if time_left is not None else (cap_s - elapsed)
                 rem = min(cap_s - elapsed, caller_rem)
@@ -2577,12 +2694,11 @@ class BlDmBrowser:
                 box = pick(scope, "dm_composer")
                 if not box.count():
                     box = pick(root, "dm_composer")
-                closed = pick(scope, "dm_closed_notice")
-                if not closed.count():
-                    closed = pick(root, "dm_closed_notice")
-        if closed.count() and not box.count():
-            raise DmRefused("blocked", "DMs closed in this thread")
+                blocked = self._detect_privacy_or_closed_dm(root, allow_locked_bottom=False)
         if not box.count():
+            blocked_final = blocked or self._detect_privacy_or_closed_dm(root, allow_locked_bottom=True)
+            if blocked_final is not None:
+                raise DmRefused(blocked_final[0], blocked_final[1])
             raise StepFailed("page_slow_chat_ui: chat composer did not render")
 
         # Live TikTok DM DraftJS findings (2026-12-18, @ai_home33):
@@ -2674,7 +2790,7 @@ class BlDmBrowser:
         result["total_parts"] = total_parts
         if self._last_blocked_bubbles:
             result["blocked_bubbles"] = list(self._last_blocked_bubbles)
-        self._ensure_parts_transmitted(int(sent_parts), total_parts)
+        self._ensure_parts_transmitted(int(sent_parts), total_parts, root=root)
         self._did_live_send = True
         if sent_parts < total_parts:
             result["status"] = "partial_send_blocked"
