@@ -13,7 +13,10 @@ A bad value inside a good file is never silent: `load_unique_clip_keywords` logs
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import json
 import logging
+import os
 from pathlib import Path
 import re
 import sys
@@ -26,13 +29,17 @@ from lib.thai_fuzzy import keyword_edits, normalize_th
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_KEYWORDS_YAML = ROOT / "config" / "tiktok-keywords.yaml"
+DEFAULT_CLIP_VIDEO_IDS_PATH = ROOT / "state" / "clip-video-ids.json"
 
 _STRIP_PUNCT_RE = re.compile(r"[\s!?.:,;\"'`()\[\]{}<>/\\|@#$%^&*+=~·…—–-]+")
 _ALLOWED_ROUTES = frozenset({"", "rebate", "sheet_gold_1", "value_magnet", "mpk_wave1_stack"})
 _ALLOWED_INTENTS = frozenset({"rebate", "value_magnet"})
+_ALLOWED_EXPECTED_INPUTS = frozenset({"keyword", "question", "account_number"})
 _LINK_RE = re.compile(r"https?://|www\.|\b[a-z0-9-]+\.(?:com|net|co|th|me|io|ly|link)\b", re.IGNORECASE)
 MAX_DM_BUBBLES = 4
 MAX_DM_BUBBLE_CHARS = 220
+MAX_TOPIC_CHARS = 200
+MAX_CTA_CHARS = 300
 
 log = logging.getLogger(__name__)
 
@@ -111,6 +118,37 @@ def config_problems(data: Any) -> list[str]:
             why = _dm_reply_problem(raw["dm_reply"])
             if why:
                 problems.append(f"{name}: dm_reply {why}")
+        if raw.get("topic") is not None:
+            topic = raw["topic"]
+            if not isinstance(topic, str) or "\n" in topic or "\r" in topic:
+                problems.append(f"{name}: topic must be single-line text")
+            elif len(topic.strip()) > MAX_TOPIC_CHARS:
+                problems.append(f"{name}: topic is {len(topic.strip())} characters, the most is {MAX_TOPIC_CHARS}")
+        if raw.get("cta") is not None:
+            cta = raw["cta"]
+            if not isinstance(cta, str) or "\n" in cta or "\r" in cta:
+                problems.append(f"{name}: cta must be single-line text")
+            elif len(cta.strip()) > MAX_CTA_CHARS:
+                problems.append(f"{name}: cta is {len(cta.strip())} characters, the most is {MAX_CTA_CHARS}")
+        if raw.get("expected_inputs") is not None:
+            ei = raw["expected_inputs"]
+            if not isinstance(ei, list):
+                problems.append(f"{name}: expected_inputs must be a list")
+            else:
+                for item in ei:
+                    if not isinstance(item, str) or item.strip().lower() not in _ALLOWED_EXPECTED_INPUTS:
+                        problems.append(
+                            f"{name}: unknown expected_inputs value {item!r}, "
+                            f"use one of {sorted(_ALLOWED_EXPECTED_INPUTS)}"
+                        )
+        if raw.get("generic_words") is not None:
+            gw = raw["generic_words"]
+            if not isinstance(gw, list):
+                problems.append(f"{name}: generic_words must be a list")
+            else:
+                for item in gw:
+                    if not isinstance(item, str) or not item.strip() or "\n" in item or "\r" in item:
+                        problems.append(f"{name}: generic_words entries must be non-empty single-line text")
         key = (_norm_channel(str(raw.get("channel") or "")), normalize_whole_text(keyword))
         if key in seen:
             problems.append(f"{name}: the same keyword is listed twice for {key[0] or 'every channel'}")
@@ -136,6 +174,24 @@ def _normalize_entry(
     route = str(raw.get("route") or "").strip().lower()
     if route not in _ALLOWED_ROUTES:
         route = ""
+    raw_expected = raw.get("expected_inputs") or ()
+    expected_inputs: list[str] = []
+    if isinstance(raw_expected, (list, tuple)):
+        for item in raw_expected:
+            tok = str(item or "").strip().lower()
+            if tok in _ALLOWED_EXPECTED_INPUTS and tok not in expected_inputs:
+                expected_inputs.append(tok)
+    raw_generic = raw.get("generic_words") or ()
+    generic_words: list[str] = []
+    if isinstance(raw_generic, (list, tuple)):
+        for item in raw_generic:
+            tok = str(item or "").strip()
+            if tok and "\n" not in tok and "\r" not in tok and tok not in generic_words:
+                generic_words.append(tok)
+    raw_topic = raw.get("topic")
+    topic = raw_topic.strip() if isinstance(raw_topic, str) and "\n" not in raw_topic and "\r" not in raw_topic else ""
+    raw_cta = raw.get("cta")
+    cta = raw_cta.strip() if isinstance(raw_cta, str) and "\n" not in raw_cta and "\r" not in raw_cta else ""
     return {
         "channel": _norm_channel(str(raw.get("channel") or "")),
         "clip_id": str(raw.get("clip_id") or "").strip(),
@@ -146,6 +202,10 @@ def _normalize_entry(
         "fuzzy_aliases": tuple(aliases),
         "route": route,
         "dm_reply": _entry_dm_reply(raw, route, route_replies or {}),
+        "topic": topic,
+        "cta": cta,
+        "expected_inputs": tuple(expected_inputs),
+        "generic_words": tuple(generic_words),
         "lead_magnet_keyword": str(raw.get("lead_magnet_keyword") or "").strip(),
         "ebook_confirmed": raw.get("ebook_confirmed") is True,
         "enabled": raw.get("enabled", True) is not False,
@@ -288,6 +348,244 @@ def match_clip_dm_reply(
         return bool(normalize_th(alias)) and normalize_th(alias) in norm
 
     return only_best([(0, e) for e in entries if any(says(a) for a in e["fuzzy_aliases"])])
+
+
+def _compact_keyword_text(text: str) -> str:
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(text or "")).casefold())
+
+
+def match_clip_row_by_caption(
+    caption: str,
+    *,
+    channel: str,
+    config_path: Path | None = None,
+    entries: Sequence[Mapping[str, Any]] | None = None,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """Match a clip caption (`item_desc`) strictly within `channel`.
+
+    Returns `(matched_row_or_none, all_matching_rows)`. Two or more matching rows returns
+    `(None, matches)` so callers never guess or persist an ambiguous mapping.
+    """
+    want_ch = _norm_channel(channel)
+    cap_compact = _compact_keyword_text(caption)
+    if not want_ch or not cap_compact:
+        return None, []
+    pool = (
+        list(entries)
+        if entries is not None
+        else load_unique_clip_keywords(config_path, channel=want_ch, enabled_only=True)
+    )
+    matches: list[dict[str, Any]] = []
+    seen_rows: set[tuple[str, str]] = set()
+    for entry in pool:
+        if entry.get("enabled", True) is False:
+            continue
+        # Strict brand isolation: empty or cross-channel rows never match.
+        if _norm_channel(str(entry.get("channel") or "")) != want_ch:
+            continue
+        kw = str(entry.get("keyword") or "").strip()
+        kw_compact = _compact_keyword_text(kw)
+        if not kw_compact:
+            continue
+        if re.search(re.escape(kw_compact) + r"(?!\d)", cap_compact):
+            rk = (str(entry.get("clip_id") or "").strip(), kw_compact)
+            if rk not in seen_rows:
+                seen_rows.add(rk)
+                matches.append(dict(entry))
+    if len(matches) == 1:
+        return matches[0], matches
+    return None, matches
+
+
+def load_clip_video_ids(store_path: Path | None = None) -> dict[str, Any]:
+    """Fail-safe loader for runtime `state/clip-video-ids.json`."""
+    path = Path(store_path) if store_path is not None else DEFAULT_CLIP_VIDEO_IDS_PATH
+    empty: dict[str, Any] = {"version": 1, "by_video_id": {}, "conflicts": []}
+    if not path.is_file():
+        return empty
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return empty
+    if not isinstance(data, Mapping):
+        return empty
+    by_vid = data.get("by_video_id")
+    conflicts = data.get("conflicts")
+    return {
+        "version": 1,
+        "by_video_id": dict(by_vid) if isinstance(by_vid, Mapping) else {},
+        "conflicts": list(conflicts) if isinstance(conflicts, list) else [],
+    }
+
+
+def _write_clip_video_ids_atomic(path: Path, data: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    raw = json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(raw)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def record_clip_video_id(
+    video_id: str,
+    caption: str,
+    *,
+    channel: str,
+    store_path: Path | None = None,
+    config_path: Path | None = None,
+    entries: Sequence[Mapping[str, Any]] | None = None,
+    now_iso: str | None = None,
+) -> dict[str, Any]:
+    """Match `caption` (`item_desc`) to a single keyword row and persist in `state/clip-video-ids.json`.
+
+    Never modifies the tracked YAML. Zero raw caption text is saved. Two or more matches record a
+    conflict entry and store nothing in `by_video_id`.
+    """
+    vid = str(video_id or "").strip()
+    ch = _norm_channel(channel)
+    if not vid or not ch or not str(caption or "").strip():
+        return {"status": "invalid", "video_id": vid, "channel": ch}
+
+    matched, all_matches = match_clip_row_by_caption(
+        caption, channel=ch, config_path=config_path, entries=entries
+    )
+    if not all_matches:
+        return {"status": "no_match", "video_id": vid, "channel": ch}
+
+    path = Path(store_path) if store_path is not None else DEFAULT_CLIP_VIDEO_IDS_PATH
+    store = load_clip_video_ids(path)
+    ts = now_iso or datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+    if len(all_matches) >= 2 or matched is None:
+        clip_ids = [str(m.get("clip_id") or "") for m in all_matches]
+        keywords = [str(m.get("keyword") or "") for m in all_matches]
+        log.warning(
+            "clip-video-ids conflict channel=%s video_id=%s matches=%s",
+            ch,
+            vid,
+            ",".join(keywords),
+        )
+        conflicts = [
+            c
+            for c in store["conflicts"]
+            if not (
+                isinstance(c, Mapping)
+                and _norm_channel(str(c.get("channel") or "")) == ch
+                and str(c.get("video_id") or "") == vid
+            )
+        ]
+        conflicts.append({
+            "channel": ch,
+            "video_id": vid,
+            "clip_ids": clip_ids,
+            "keywords": keywords,
+            "reason": "multiple_matches",
+            "seen_at": ts,
+        })
+        store["conflicts"] = conflicts
+        _write_clip_video_ids_atomic(path, store)
+        return {
+            "status": "conflict",
+            "video_id": vid,
+            "channel": ch,
+            "clip_ids": clip_ids,
+            "keywords": keywords,
+        }
+
+    existing = store["by_video_id"].get(vid)
+    if isinstance(existing, Mapping):
+        ex_ch = _norm_channel(str(existing.get("channel") or ""))
+        if ex_ch and ex_ch != ch:
+            log.warning(
+                "clip-video-ids channel_conflict video_id=%s existing=%s incoming=%s",
+                vid,
+                ex_ch,
+                ch,
+            )
+            return {
+                "status": "channel_conflict",
+                "video_id": vid,
+                "channel": ch,
+                "existing_channel": ex_ch,
+            }
+        if (
+            ex_ch == ch
+            and str(existing.get("clip_id") or "") == matched["clip_id"]
+            and str(existing.get("keyword") or "") == matched["keyword"]
+        ):
+            return {
+                "status": "unchanged",
+                "video_id": vid,
+                "channel": ch,
+                "clip_id": matched["clip_id"],
+                "keyword": matched["keyword"],
+            }
+
+    store["by_video_id"][vid] = {
+        "channel": ch,
+        "clip_id": matched["clip_id"],
+        "keyword": matched["keyword"],
+        "matched_at": ts,
+    }
+    store["conflicts"] = [
+        c
+        for c in store["conflicts"]
+        if not (
+            isinstance(c, Mapping)
+            and _norm_channel(str(c.get("channel") or "")) == ch
+            and str(c.get("video_id") or "") == vid
+        )
+    ]
+    _write_clip_video_ids_atomic(path, store)
+    return {
+        "status": "matched",
+        "video_id": vid,
+        "channel": ch,
+        "clip_id": matched["clip_id"],
+        "keyword": matched["keyword"],
+    }
+
+
+def lookup_clip_row_by_video_id(
+    video_id: str,
+    *,
+    channel: str,
+    store_path: Path | None = None,
+    config_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Resolve `video_id` strictly within `channel` (tracked YAML `video_id`, else `state/clip-video-ids.json`)."""
+    vid = str(video_id or "").strip()
+    want_ch = _norm_channel(channel)
+    if not vid or not want_ch:
+        return None
+    rows = [
+        e
+        for e in load_unique_clip_keywords(config_path, channel=want_ch, enabled_only=True)
+        if _norm_channel(str(e.get("channel") or "")) == want_ch
+    ]
+    for row in rows:
+        if row.get("video_id") == vid:
+            return dict(row)
+    rec = load_clip_video_ids(store_path)["by_video_id"].get(vid)
+    if not isinstance(rec, Mapping):
+        return None
+    if _norm_channel(str(rec.get("channel") or "")) != want_ch:
+        return None
+    want_clip = str(rec.get("clip_id") or "").strip()
+    want_kw = _compact_keyword_text(str(rec.get("keyword") or ""))
+    for row in rows:
+        if str(row.get("clip_id") or "").strip() == want_clip and _compact_keyword_text(row["keyword"]) == want_kw:
+            return dict(row)
+    return None
 
 
 def main(argv: Sequence[str] | None = None) -> int:
