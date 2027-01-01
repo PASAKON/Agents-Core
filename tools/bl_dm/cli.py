@@ -2133,6 +2133,77 @@ def _dm_messages_for_lunar(messages: Sequence[DmMessage]) -> list[dict[str, Any]
     ]
 
 
+_CLIP_VID_ID_RE = re.compile(r"^\d{10,25}$")
+
+
+def _default_comment_ledger_path(channel_slug: str) -> Path | None:
+    slug = str(channel_slug or "").strip().lower()
+    if slug == "black_liquidity":
+        return REPO_ROOT / "state" / "bl-comment-reply" / "ledger.sqlite3"
+    if slug == "mypasakon":
+        return REPO_ROOT / "state" / "mpk-comment-reply" / "ledger.sqlite3"
+    return None
+
+
+def _lookup_comment_context_video_id(
+    source_comment_id: str,
+    *,
+    channel_slug: str,
+    comment_ledger_path: Path | None = None,
+) -> str:
+    """Resolve `source_comment_id` -> `actions.context` video_id strictly within `channel_slug`."""
+    cid = str(source_comment_id or "").strip()
+    ch = str(channel_slug or "").strip().lower()
+    if not cid or not ch:
+        return ""
+    db_path = Path(comment_ledger_path) if comment_ledger_path is not None else _default_comment_ledger_path(ch)
+    if db_path is None or not db_path.is_file():
+        return ""
+    con: sqlite3.Connection | None = None
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+        row = con.execute(
+            "SELECT context FROM actions WHERE subject = ? AND LOWER(account) = ? ORDER BY id DESC LIMIT 1",
+            (cid, ch),
+        ).fetchone()
+    except sqlite3.Error:
+        return ""
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+    ctx = str(row[0] or "").strip() if row else ""
+    return ctx if _CLIP_VID_ID_RE.fullmatch(ctx) else ""
+
+
+def _resolve_dm_clip_video_id(
+    messages: Sequence[DmMessage],
+    *,
+    shared_video_match: Mapping[str, Any] | None,
+    source_comment_id: str,
+    channel_slug: str,
+    comment_ledger_path: Path | None = None,
+) -> str:
+    """Part C resolution order: shared clip id in chat -> source_comment_id -> comment ledger context."""
+    for m in reversed(list(messages or ())):
+        if getattr(m, "direction", "") != "in":
+            continue
+        vid = str(getattr(m, "shared_video_id", "") or "").strip()
+        if _CLIP_VID_ID_RE.fullmatch(vid):
+            return vid
+    if isinstance(shared_video_match, Mapping):
+        mv = str(shared_video_match.get("video_id") or "").strip()
+        if _CLIP_VID_ID_RE.fullmatch(mv):
+            return mv
+    return _lookup_comment_context_video_id(
+        source_comment_id,
+        channel_slug=channel_slug,
+        comment_ledger_path=comment_ledger_path,
+    )
+
+
 def _handle_opened_defense_thread(
     state: ThreadState,
     *,
@@ -2151,6 +2222,9 @@ def _handle_opened_defense_thread(
     standby_seconds: int = 1200,
     channel: ChannelSettings | None = None,
     test_viewer_config: Path | None = None,
+    comment_ledger_path: Path | None = None,
+    clip_video_ids_path: Path | None = None,
+    clip_keywords_path: Path | None = None,
 ) -> dict[str, Any]:
     """Evaluate one opened ThreadState for defense and plan or send its reply."""
     ch = channel or getattr(browser, "channel", None) or DEFAULT_CHANNEL
@@ -2478,6 +2552,15 @@ def _handle_opened_defense_thread(
                 "is_closing": False,
             }
         else:
+            dm_clip_video_id = _resolve_dm_clip_video_id(
+                state.messages,
+                shared_video_match=shared_video_match_dict,
+                source_comment_id=str((existing_conv_before or {}).get("source_comment_id") or ""),
+                channel_slug=ch.slug,
+                comment_ledger_path=comment_ledger_path,
+            )
+            if dm_clip_video_id:
+                base["clip_video_id"] = dm_clip_video_id
             lunar_decision = plan_lunar_turn_or_agno(
                 reconciled_lunar_msgs,
                 customer_id=conv_id or handle,
@@ -2485,6 +2568,9 @@ def _handle_opened_defense_thread(
                 user_handle=handle,
                 vision_summary=vision_summary,
                 shared_video_match=shared_video_match_dict,
+                clip_video_id=dm_clip_video_id,
+                clip_video_ids_path=clip_video_ids_path,
+                clip_keywords_path=clip_keywords_path,
                 private_vars=private_vars,
                 channel_slug=ch.slug,
                 folder=state.folder or folder,

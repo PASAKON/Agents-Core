@@ -600,6 +600,40 @@ def record_clip_video_id(
         }
 
 
+def is_bare_number(text: str) -> bool:
+    """True when `text` contains only digits (excluding Thai laughter like `555`)."""
+    chars = [ch for ch in unicodedata.normalize("NFKC", text or "") if ch.isalnum()]
+    return bool(chars) and all(ch.isdigit() for ch in chars) and not re.fullmatch(r"5{2,}", "".join(chars))
+
+
+def matches_clip_generic_or_similar(text: str, row: Mapping[str, Any]) -> str | None:
+    """Match a clip row's `generic_words`, `fuzzy_aliases`, or close typo of `keyword` (digit-strict)."""
+    norm_text = normalize_th(text)
+    if not norm_text:
+        return None
+    terms: list[str] = []
+    for item in list(row.get("generic_words") or ()) + list(row.get("fuzzy_aliases") or ()):
+        s = str(item or "").strip()
+        if s and s not in terms:
+            terms.append(s)
+    kw = str(row.get("keyword") or "").strip()
+    if kw and kw not in terms:
+        terms.append(kw)
+    for word in terms:
+        nw = normalize_th(word)
+        if not nw:
+            continue
+        if len(nw) < 3:
+            if nw in norm_text:
+                return word
+            continue
+        if keyword_edits(text, word) is not None:
+            return word
+        if not word[-1:].isdigit() and nw in norm_text:
+            return word
+    return None
+
+
 def lookup_clip_row_by_video_id(
     video_id: str,
     *,
