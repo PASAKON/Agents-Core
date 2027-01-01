@@ -1163,6 +1163,17 @@ def _extract_mt5_id(text: str) -> str | None:
 
 
 _EBOOK_WORD_RE = re.compile(r"อี\s*-?\s*บุ[๊๋]?[กค]|e-?\s*book", re.IGNORECASE)
+_GENERIC_CTA_CORE = (
+    r"(?:สนใจ|ขอรายละเอียด|รายละเอียด|อินดี้|ขออินดี้|สเปรด|ขอรับ|รับสิทธิ์|อยากได้|ขอหน่อย|ขอข้อมูล|ข้อมูล)"
+)
+_GENERIC_CTA_POLITE = r"(?:\s*(?:ครับ|คับ|ค้าบ|ค่ะ|คะ|นะครับ|นะค่ะ|ด้วย|หน่อย|ด้วยครับ|ด้วยค่ะ|จ้า|จ๊ะ))*"
+_RULE2_GENERIC_WORD_RE = re.compile(rf"^\s*{_GENERIC_CTA_CORE}{_GENERIC_CTA_POLITE}\s*$", re.IGNORECASE)
+_RULE3_GENERIC_ONLY_RE = _RULE2_GENERIC_WORD_RE
+_ADMIN_ASKED_ACCOUNT_NUMBER_RE = re.compile(
+    r"(?:mt\s?[45]|เลขบัญชี|เลขพอร์ต|ส่งเลข|account\s*(?:id|number))",
+    re.IGNORECASE,
+)
+_RULE3_ASK_TEXT = "สนใจเรื่องจากคลิปไหนครับ พิมพ์ชื่อเรื่องหรือคำท้ายคลิปสั้นๆ มาได้เลย เดี๋ยวส่งให้ตรงเรื่องครับ"
 
 
 def _clip_keyword_decision(
@@ -1171,10 +1182,16 @@ def _clip_keyword_decision(
     turns: Sequence[Turn],
     *,
     facts_summary: dict[str, Any] | None = None,
+    clip_video_id: str = "",
+    clip_video_ids_path: Any = None,
     clip_keywords_path: Any = None,
 ) -> LunarDecision | None:
-    """A clip keyword gets what the clip promised first (#180, CMO texts in config/tiktok-keywords.yaml);
-    any question about the broker comes after it. Sent once per chat, then the E-Book handoff applies."""
+    """Apply #1464 Rules 1-4 in order:
+    1. Full keyword match gets that keyword's dm_reply under any clip (once per chat).
+    2. General/similar/misspelt word under a known same-channel clip gets that clip's dm_reply.
+    3. Bare number with no MT5/account-number prompt gets no reply (skip).
+    4. General word with no known clip gets ONE short question (never a guess, never loops).
+    """
     entry = None
     if typed_peer_text:
         try:
@@ -1206,9 +1223,100 @@ def _clip_keyword_decision(
         and any(t.direction == "out" and "อีบุ๊กอ่านกราฟทอง" in t.text for t in turns)
     ):
         typed_peer_text = "ชีททอง1"
-    return _mpk_sheet_gold1_decision(
+    sg1 = _mpk_sheet_gold1_decision(
         channel_slug, typed_peer_text, facts_summary=facts_summary, clip_keywords_path=clip_keywords_path
     )
+    if sg1 is not None:
+        return sg1
+
+    if not typed_peer_text:
+        return None
+
+    clip_row: dict[str, Any] | None = None
+    vid = str(clip_video_id or "").strip()
+    if vid:
+        try:
+            from lib import clip_keywords
+
+            clip_row = clip_keywords.lookup_clip_row_by_video_id(
+                vid,
+                channel=channel_slug,
+                store_path=clip_video_ids_path,
+                config_path=clip_keywords_path,
+            )
+        except Exception:  # noqa: BLE001 -- fail-safe: missing/corrupt map falls back cleanly
+            clip_row = None
+
+    # Rule 2: known same-channel clip + generic/similar/misspelt word -> send that clip's dm_reply.
+    if clip_row is not None and clip_row.get("dm_reply"):
+        from lib import clip_keywords
+        from lib.brand_isolation import brand_leaks
+
+        generic_hit = clip_keywords.matches_clip_generic_or_similar(typed_peer_text, clip_row)
+        if generic_hit or _RULE2_GENERIC_WORD_RE.fullmatch(typed_peer_text):
+            bubbles = tuple(clip_row["dm_reply"])
+            if not brand_leaks(channel_slug, list(bubbles)):
+                sent_before = any(t.direction == "out" and bubbles[0] in t.text for t in turns)
+                if not sent_before:
+                    return LunarDecision(
+                        action="reply",
+                        stage="clip_context_cta_reply",
+                        reply_text="\n".join(bubbles),
+                        bubbles=bubbles,
+                        reason=f"clip_context_rule2:{clip_row['clip_id']}",
+                        intent=str(clip_row.get("intent") or "rebate"),
+                        facts={
+                            **dict(facts_summary or {}),
+                            "clip_video_id": vid,
+                            "clip_id": str(clip_row.get("clip_id") or ""),
+                            "rule": 2,
+                        },
+                    )
+
+    # Rule 4: bare number with no account-number prompt -> skip (never guess).
+    try:
+        from lib import clip_keywords
+
+        if clip_keywords.is_bare_number(typed_peer_text):
+            expected_inputs = set(clip_row.get("expected_inputs") or ()) if clip_row else set()
+            asked_acct = any(
+                t.direction == "out" and _ADMIN_ASKED_ACCOUNT_NUMBER_RE.search(t.text or "")
+                for t in turns
+            )
+            if (
+                not asked_acct
+                and "account_number" not in expected_inputs
+                and not _extract_mt5_id(typed_peer_text)
+            ):
+                return LunarDecision(
+                    action="skip",
+                    stage="bare_number_skip",
+                    reason="bare_number",
+                    facts={**dict(facts_summary or {}), "rule": 4},
+                )
+    except Exception:  # noqa: BLE001
+        pass
+
+    # Rule 3: generic word with NO known clip row -> ask ONCE (never guess, never loop).
+    if clip_row is None and _RULE3_GENERIC_ONLY_RE.fullmatch(typed_peer_text):
+        already_asked = any(t.direction == "out" and _RULE3_ASK_TEXT in t.text for t in turns)
+        if already_asked:
+            return LunarDecision(
+                action="skip",
+                stage="clip_context_already_asked",
+                reason="rule3_already_asked",
+                facts={**dict(facts_summary or {}), "rule": 3},
+            )
+        return LunarDecision(
+            action="reply",
+            stage="clip_context_ask_once",
+            reply_text=_RULE3_ASK_TEXT,
+            bubbles=(_RULE3_ASK_TEXT,),
+            reason="clip_context_rule3_ask_once",
+            intent="rebate",
+            facts={**dict(facts_summary or {}), "rule": 3},
+        )
+    return None
 
 
 def _mpk_sheet_gold1_decision(
@@ -1996,6 +2104,9 @@ def plan_lunar_turn(
     private_vars: Mapping[str, str] | None = None,
     mt5_verifier: Callable[[str, str], bool | None] | None = None,
     shared_video_match: Mapping[str, Any] | None = None,
+    clip_video_id: str = "",
+    clip_video_ids_path: Any = None,
+    clip_keywords_path: Any = None,
     channel_slug: str = "black_liquidity",
     folder: str = "",
     author: str | None = None,
@@ -2011,6 +2122,9 @@ def plan_lunar_turn(
         private_vars=private_vars,
         mt5_verifier=mt5_verifier,
         shared_video_match=shared_video_match,
+        clip_video_id=clip_video_id,
+        clip_video_ids_path=clip_video_ids_path,
+        clip_keywords_path=clip_keywords_path,
         channel_slug=channel_slug,
         folder=folder,
     )
@@ -2048,6 +2162,9 @@ def _plan_lunar_turn_inner(
     private_vars: Mapping[str, str] | None = None,
     mt5_verifier: Callable[[str, str], bool | None] | None = None,
     shared_video_match: Mapping[str, Any] | None = None,
+    clip_video_id: str = "",
+    clip_video_ids_path: Any = None,
+    clip_keywords_path: Any = None,
     channel_slug: str = "black_liquidity",
     folder: str = "",
 ) -> LunarDecision:
@@ -2093,6 +2210,9 @@ def _plan_lunar_turn_inner(
         typed_latest_peer,
         turns,
         facts_summary={"had_admin_turn": had_admin_turn},
+        clip_video_id=clip_video_id,
+        clip_video_ids_path=clip_video_ids_path,
+        clip_keywords_path=clip_keywords_path,
     )
     if mpk_sg1 is not None:
         return mpk_sg1
@@ -2175,7 +2295,15 @@ def _plan_lunar_turn_inner(
     typed_latest_peer = "\n".join(
         m.text.strip() for m in last_turn.messages if m.text.strip() and not VISION_READ_PREFIX_RE.match(m.text)
     ).strip()
-    mpk_sg1 = _clip_keyword_decision(channel_slug, typed_latest_peer, turns, facts_summary=facts_summary)
+    mpk_sg1 = _clip_keyword_decision(
+        channel_slug,
+        typed_latest_peer,
+        turns,
+        facts_summary=facts_summary,
+        clip_video_id=clip_video_id,
+        clip_video_ids_path=clip_video_ids_path,
+        clip_keywords_path=clip_keywords_path,
+    )
     if mpk_sg1 is not None:
         return mpk_sg1
 
@@ -3191,6 +3319,9 @@ def plan_lunar_turn_or_agno(
     user_handle: str = "",
     vision_summary: str = "",
     shared_video_match: Mapping[str, Any] | None = None,
+    clip_video_id: str = "",
+    clip_video_ids_path: Any = None,
+    clip_keywords_path: Any = None,
     private_vars: Mapping[str, str] | None = None,
     mt5_verifier: Callable[[str, str], bool | None] | None = None,
     agno_url: str | None = None,
@@ -3208,6 +3339,9 @@ def plan_lunar_turn_or_agno(
         user_handle=user_handle,
         vision_summary=vision_summary,
         shared_video_match=shared_video_match,
+        clip_video_id=clip_video_id,
+        clip_video_ids_path=clip_video_ids_path,
+        clip_keywords_path=clip_keywords_path,
         private_vars=private_vars,
         mt5_verifier=mt5_verifier,
         agno_url=agno_url,
@@ -3264,6 +3398,9 @@ def _plan_lunar_turn_or_agno_inner(
     user_handle: str = "",
     vision_summary: str = "",
     shared_video_match: Mapping[str, Any] | None = None,
+    clip_video_id: str = "",
+    clip_video_ids_path: Any = None,
+    clip_keywords_path: Any = None,
     private_vars: Mapping[str, str] | None = None,
     mt5_verifier: Callable[[str, str], bool | None] | None = None,
     agno_url: str | None = None,
@@ -3310,6 +3447,9 @@ def _plan_lunar_turn_or_agno_inner(
         typed_latest_peer,
         turns,
         facts_summary={"had_admin_turn": had_admin_turn},
+        clip_video_id=clip_video_id,
+        clip_video_ids_path=clip_video_ids_path,
+        clip_keywords_path=clip_keywords_path,
     )
     if mpk_sg1 is not None:
         return mpk_sg1
@@ -3365,6 +3505,9 @@ def _plan_lunar_turn_or_agno_inner(
             private_vars=private_vars,
             mt5_verifier=mt5_verifier,
             shared_video_match=shared_video_match,
+            clip_video_id=clip_video_id,
+            clip_video_ids_path=clip_video_ids_path,
+            clip_keywords_path=clip_keywords_path,
             channel_slug=channel_slug,
             folder=folder,
         )
@@ -3425,6 +3568,8 @@ def _plan_lunar_turn_or_agno_inner(
         meta_payload["vision_summary"] = clean_vision
     if shared_video_match is not None:
         meta_payload["shared_video_match"] = dict(shared_video_match)
+    if clip_video_id:
+        meta_payload["clip_video_id"] = str(clip_video_id)
 
     payload: dict[str, Any] = {
         "channel": ch_defaults["agno_channel"],
@@ -3445,7 +3590,11 @@ def _plan_lunar_turn_or_agno_inner(
             private_vars=private_vars,
             mt5_verifier=mt5_verifier,
             shared_video_match=shared_video_match,
+            clip_video_id=clip_video_id,
+            clip_video_ids_path=clip_video_ids_path,
+            clip_keywords_path=clip_keywords_path,
             channel_slug=channel_slug,
+            folder=folder,
         )
 
     if not isinstance(resp, dict) or not resp.get("ok"):
@@ -3454,7 +3603,11 @@ def _plan_lunar_turn_or_agno_inner(
             private_vars=private_vars,
             mt5_verifier=mt5_verifier,
             shared_video_match=shared_video_match,
+            clip_video_id=clip_video_id,
+            clip_video_ids_path=clip_video_ids_path,
+            clip_keywords_path=clip_keywords_path,
             channel_slug=channel_slug,
+            folder=folder,
         )
 
     raw_action = str(resp.get("action") or "escalate").lower()
