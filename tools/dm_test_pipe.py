@@ -91,6 +91,34 @@ EXIT_STOPPED_WARNING = 4
 
 _HANDLE_RE = re.compile(r"^[A-Za-z0-9_.]{2,64}$")
 _SAFE_REASON_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,80}$")
+_SAFE_STAGE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,48}$")
+_DM_REFUSED_STAGE_MAP: tuple[tuple[str, str], ...] = (
+    ("page_slow_msg_btn", "page_slow_msg_btn"),
+    ("page_slow_chat_ui", "page_slow_chat_ui"),
+    ("page_slow", "page_slow"),
+    ("frame_loading", "frame_loading"),
+    ("no message button", "no_msg_btn"),
+    ("no_msg_btn", "no_msg_btn"),
+    ("not the message control", "not_msg_control"),
+    ("follow_forbidden", "follow_forbidden"),
+    ("0 follow", "follow_forbidden"),
+    ("dms closed", "dm_closed"),
+    ("closed_notice", "dm_closed"),
+    ("thread_unreadable", "thread_unreadable"),
+    ("signedout", "signed_out"),
+    ("verificationwall", "verification_wall"),
+)
+
+
+def _map_dm_refused_stage(detail: str) -> str | None:
+    """Map `DmRefused.detail` strictly through a closed allowlist (never echoes DOM/URL/handles)."""
+    low = str(detail or "").strip().lower()
+    if not low:
+        return None
+    for needle, code in _DM_REFUSED_STAGE_MAP:
+        if needle in low and _SAFE_STAGE_RE.fullmatch(code):
+            return code
+    return None
 _SAFE_CASE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
 CASE_SEPARATOR_PREFIX = "===DM-TEST-CASE:"
 CASE_SEPARATOR_RE = re.compile(r"^\s*===DM-TEST-CASE:([A-Za-z0-9_.-]{1,40})===\s*$")
@@ -981,6 +1009,14 @@ def run_send(
         verify_signed_in_viewer(browser, viewer_handle, handle_reader=viewer_handle_reader)
         before_state = browser.read_thread(target.self_handle)
         _check_browser_warning(browser)
+        refused_kind = getattr(before_state, "refused_kind", None)
+        if refused_kind:
+            raise dm_browser.DmRefused(str(refused_kind), str(getattr(before_state, "detail", "") or ""))
+        if getattr(before_state, "exists", None) is None:
+            raise dm_browser.DmRefused(
+                "unreadable",
+                str(getattr(before_state, "detail", "") or "thread_unreadable"),
+            )
         before_peer = [
             _norm_spaces(getattr(m, "text", ""))
             for m in (before_state.messages or ())
@@ -1331,7 +1367,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         except dm_browser.DmRefused as exc:
             kind = str(getattr(exc, "kind", "") or "")
             safe_kind = kind if _SAFE_REASON_RE.fullmatch(kind) else "unknown"
-            print(json.dumps({"error": "DmRefused", "kind": safe_kind}))
+            err_body: dict[str, str] = {"error": "DmRefused", "kind": safe_kind}
+            stage = _map_dm_refused_stage(str(getattr(exc, "detail", "") or ""))
+            if stage:
+                err_body["stage"] = stage
+            print(json.dumps(err_body))
             return EXIT_REFUSED
         except (dm_browser.LiveGateBlocked, HomeLockHeld, HomeLockHubError) as exc:
             print(json.dumps({"error": type(exc).__name__}))
