@@ -8,11 +8,15 @@ Shared fail-safe loader consumed by:
   (and `tools/rebate_leads_export.py` reads the same YAML section directly).
 
 Bad, missing, or empty YAML returns `[]` so bots always fall back to their existing keywords.
+A bad value inside a good file is never silent: `load_unique_clip_keywords` logs it as an error, and
+`python -m lib.clip_keywords` (also run by the tests) lists every problem and exits 1.
 """
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 import re
+import sys
 from typing import Any, Mapping, Sequence
 import unicodedata
 
@@ -22,7 +26,13 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_KEYWORDS_YAML = ROOT / "config" / "tiktok-keywords.yaml"
 
 _STRIP_PUNCT_RE = re.compile(r"[\s!?.:,;\"'`()\[\]{}<>/\\|@#$%^&*+=~·…—–-]+")
-_ALLOWED_ROUTES = frozenset({"", "rebate", "sheet_gold_1", "value_magnet"})
+_ALLOWED_ROUTES = frozenset({"", "rebate", "sheet_gold_1", "value_magnet", "mpk_wave1_stack"})
+_ALLOWED_INTENTS = frozenset({"rebate", "value_magnet"})
+_LINK_RE = re.compile(r"https?://|www\.|\b[a-z0-9-]+\.(?:com|net|co|th|me|io|ly|link)\b", re.IGNORECASE)
+MAX_DM_BUBBLES = 4
+MAX_DM_BUBBLE_CHARS = 220
+
+log = logging.getLogger(__name__)
 
 
 def normalize_whole_text(text: str) -> str:
@@ -35,7 +45,80 @@ def _norm_channel(channel: str | None) -> str:
     return str(channel or "").strip().lstrip("@").lower()
 
 
-def _normalize_entry(raw: Mapping[str, Any]) -> dict[str, Any] | None:
+def _dm_reply_problem(raw: Any) -> str:
+    """Why this `dm_reply` list cannot be sent in a TikTok DM ('' = it can)."""
+    if not isinstance(raw, list) or not raw:
+        return "must be a non-empty list of messages"
+    if len(raw) > MAX_DM_BUBBLES:
+        return f"has {len(raw)} messages, the most is {MAX_DM_BUBBLES}"
+    for i, b in enumerate(raw, 1):
+        if not isinstance(b, str) or not b.strip():
+            return f"message {i} is empty or not text"
+        if "\n" in b or "\r" in b:
+            return f"message {i} has a line break (each line is sent as its own message)"
+        if len(b) > MAX_DM_BUBBLE_CHARS:
+            return f"message {i} is {len(b)} characters, the most is {MAX_DM_BUBBLE_CHARS}"
+        if _LINK_RE.search(b):
+            return f"message {i} has a link or a domain (TikTok blocks it)"
+    return ""
+
+
+def _entry_dm_reply(raw: Mapping[str, Any], route: str, route_replies: Mapping[str, Any]) -> tuple[str, ...]:
+    """The entry's own `dm_reply`, else its route's text from `route_dm_replies`; () when there is none."""
+    texts = raw.get("dm_reply") if raw.get("dm_reply") is not None else route_replies.get(route)
+    if texts is None or _dm_reply_problem(texts):
+        return ()
+    keyword = str(raw.get("keyword") or "").strip()
+    return tuple(t.strip().replace("{keyword}", keyword) for t in texts)
+
+
+def config_problems(data: Any) -> list[str]:
+    """Every bad value in a parsed keyword config, one plain line each. [] = the file is good."""
+    if not isinstance(data, Mapping):
+        return ["the file is not a YAML mapping"]
+    rows = data.get("unique_clip_keywords")
+    if not isinstance(rows, list):
+        return ["unique_clip_keywords is not a list"]
+    problems: list[str] = []
+    replies = data.get("route_dm_replies") or {}
+    if not isinstance(replies, Mapping):
+        problems.append("route_dm_replies is not a mapping")
+        replies = {}
+    for route, texts in replies.items():
+        if str(route) not in _ALLOWED_ROUTES or not route:
+            problems.append(f"route_dm_replies: unknown route {route!r}")
+        why = _dm_reply_problem(texts)
+        if why:
+            problems.append(f"route_dm_replies[{route}] {why}")
+    seen: set[tuple[str, str]] = set()
+    for i, raw in enumerate(rows, 1):
+        if not isinstance(raw, Mapping):
+            problems.append(f"row {i} is not a mapping")
+            continue
+        keyword = str(raw.get("keyword") or "").strip()
+        name = f"row {i} ({keyword or 'no keyword'})"
+        if not keyword or "\n" in keyword or "\r" in keyword:
+            problems.append(f"{name}: keyword is empty or has a line break")
+        route = str(raw.get("route") or "").strip().lower()
+        if route not in _ALLOWED_ROUTES:
+            problems.append(f"{name}: unknown route {route!r}, use one of {sorted(r for r in _ALLOWED_ROUTES if r)}")
+        intent = str(raw.get("intent") or "rebate").strip().lower()
+        if intent not in _ALLOWED_INTENTS:
+            problems.append(f"{name}: unknown intent {intent!r}, use one of {sorted(_ALLOWED_INTENTS)}")
+        if raw.get("dm_reply") is not None:
+            why = _dm_reply_problem(raw["dm_reply"])
+            if why:
+                problems.append(f"{name}: dm_reply {why}")
+        key = (_norm_channel(str(raw.get("channel") or "")), normalize_whole_text(keyword))
+        if key in seen:
+            problems.append(f"{name}: the same keyword is listed twice for {key[0] or 'every channel'}")
+        seen.add(key)
+    return problems
+
+
+def _normalize_entry(
+    raw: Mapping[str, Any], route_replies: Mapping[str, Any] | None = None
+) -> dict[str, Any] | None:
     if not isinstance(raw, Mapping):
         return None
     keyword = str(raw.get("keyword") or "").strip()
@@ -60,6 +143,7 @@ def _normalize_entry(raw: Mapping[str, Any]) -> dict[str, Any] | None:
         "intent": str(raw.get("intent") or "rebate").strip().lower(),
         "fuzzy_aliases": tuple(aliases),
         "route": route,
+        "dm_reply": _entry_dm_reply(raw, route, route_replies or {}),
         "lead_magnet_keyword": str(raw.get("lead_magnet_keyword") or "").strip(),
         "ebook_confirmed": raw.get("ebook_confirmed") is True,
         "enabled": raw.get("enabled", True) is not False,
@@ -85,10 +169,15 @@ def load_unique_clip_keywords(
     raw_list = data.get("unique_clip_keywords")
     if not isinstance(raw_list, list):
         return []
+    for problem in config_problems(data):
+        log.error("tiktok-keywords config %s: %s", path.name, problem)
+    route_replies = data.get("route_dm_replies")
+    if not isinstance(route_replies, Mapping):
+        route_replies = {}
     want_ch = _norm_channel(channel)
     out: list[dict[str, Any]] = []
     for raw in raw_list:
-        entry = _normalize_entry(raw)
+        entry = _normalize_entry(raw, route_replies)
         if entry is None:
             continue
         if enabled_only and not entry["enabled"]:
@@ -153,3 +242,41 @@ def match_unique_clip_keyword(
             if hit:
                 return {**dict(entry), "matched_term": raw_term, "match_kind": pass_kind}
     return None
+
+
+def match_clip_dm_reply(
+    text: str,
+    *,
+    channel: str,
+    config_path: Path | None = None,
+    max_extra_chars: int = 20,
+) -> dict[str, Any] | None:
+    """The clip keyword a short message carries, when that keyword has a ready DM reply.
+
+    The keyword must appear as typed (only spaces are ignored), so "สเปรด 0.1" is not สเปรด01. A longer
+    message is a real question and goes to the normal planner.
+    """
+    typed = re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(text or "")).casefold())
+    for entry in load_unique_clip_keywords(config_path, channel=channel, enabled_only=True):
+        kw = re.sub(r"\s+", "", unicodedata.normalize("NFKC", entry["keyword"]).casefold())
+        if entry["dm_reply"] and re.search(re.escape(kw) + r"(?!\d)", typed) and len(typed) <= len(kw) + max_extra_chars:
+            return entry
+    return None
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    path = Path(args[0]) if args else DEFAULT_KEYWORDS_YAML
+    try:
+        problems = config_problems(yaml.safe_load(path.read_text(encoding="utf-8")))
+    except (OSError, yaml.YAMLError) as exc:
+        problems = [f"cannot read the file: {type(exc).__name__}"]
+    for problem in problems:
+        print(f"ERROR {path.name}: {problem}")
+    if not problems:
+        print(f"OK {path.name}")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
