@@ -5,10 +5,13 @@ Spec: /opt/MoonieXHQ/Projects/MoonieX/SomPong/docs/coo/gemini-web-advisor-bridge
 Brief: state/ph-briefs/ctotools-135-advisor-bridge-2026-12-30.md
 
 Subcommands:
-  verify       Check owner_only privacy on all 5 bridge folders + MOONIE_ORG_BRIEF doc
-  poll         Ingest owner_only files from to_cos/, save locally, archive on Drive, wake coo on WAKE_
-  push-outbox  Upload SomPong/work/advisor-outbox files (O_NOFOLLOW) to to_advisor/ or update org brief
-  sync-brief   Update MOONIE_ORG_BRIEF doc in org_knowledge/ in place from local file
+  verify               Check owner_only privacy on all 5 bridge folders + MOONIE_ORG_BRIEF doc
+  poll                 Ingest owner_only files from to_cos/, save locally, archive on Drive, wake coo on WAKE_
+  poll-loop            Persistent 10s inbound poll daemon with per-tick non-starving flock and 5m folder cache
+  push-outbox          Upload SomPong/work/advisor-outbox files (O_NOFOLLOW) to to_advisor/ or update org brief
+  sync-brief           Update MOONIE_ORG_BRIEF doc in org_knowledge/ in place from local file
+  sync-voice-snapshot  Zero-model 10m updater for COS_VOICE_SNAPSHOT.md with strict PII/secret sanitizer
+  latency-stats        Summarize cold vs warm p50/p95 telemetry from latency.jsonl
 
 Hard guarantees:
 - Reuses Drive OAuth from scripts/gdrive-bridge/ilag_sync.py; never prints/logs/persists tokens.
@@ -20,24 +23,31 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import contextmanager
 from email.message import EmailMessage
+try:
+    import fcntl
+except ImportError:  # pragma: no cover -- non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 import grp
 import importlib.util
 import json
 import os
 import pwd
 import re
+import signal
 import stat
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import yaml
 
@@ -56,6 +66,9 @@ ARCHIVE_FOLDER_ID = os.environ.get("ADVISOR_ARCHIVE_FOLDER_ID", "1r4v-iTk6PFOW_a
 DEFAULT_ORG_BRIEF_DOC_ID = os.environ.get(
     "ADVISOR_ORG_BRIEF_DOC_ID", "17j3LHD-8XPiJ-yVetOsEHPK77cSbzEMXtXsabZW1qPQ"
 )
+DEFAULT_VOICE_SNAPSHOT_DOC_ID = os.environ.get(
+    "ADVISOR_VOICE_SNAPSHOT_DOC_ID", "1ThOVVxqWweT_MhPUw1dvBzlYbxRVodaHpQZrq-dyEI0"
+)
 
 # Local Contabo paths (overridable via env / CLI flags for tests).
 INBOX_DIR = Path(os.environ.get("ADVISOR_INBOX_DIR", "/opt/MoonieXHQ/Projects/MoonieX/SomPong/work/advisor-inbox"))
@@ -66,7 +79,34 @@ OUTBOX_SENT_DIR = Path(
 LOCAL_ORG_BRIEF_PATH = Path(
     os.environ.get("ADVISOR_LOCAL_ORG_BRIEF_PATH", "/opt/MoonieXHQ/Projects/MoonieX/SomPong/docs/coo/MOONIE_ORG_BRIEF.md")
 )
+LOCAL_VOICE_SNAPSHOT_PATH = Path(
+    os.environ.get(
+        "ADVISOR_LOCAL_VOICE_SNAPSHOT_PATH",
+        "/opt/MoonieXHQ/Projects/MoonieX/SomPong/docs/coo/COS_VOICE_SNAPSHOT.md",
+    )
+)
+LOCAL_VOICE_NOTES_PATH = Path(
+    os.environ.get(
+        "ADVISOR_LOCAL_VOICE_NOTES_PATH",
+        "/opt/MoonieXHQ/Projects/MoonieX/SomPong/docs/coo/COS_VOICE_NOTES.md",
+    )
+)
 STATE_PATH = Path(os.environ.get("ADVISOR_STATE_PATH", str(ROOT / "state" / "advisor-bridge" / "state.json")))
+LATENCY_LOG_PATH = Path(
+    os.environ.get("ADVISOR_LATENCY_LOG_PATH", str(ROOT / "state" / "advisor-bridge" / "latency.jsonl"))
+)
+BRIDGE_LOCK_PATH = Path(os.environ.get("ADVISOR_BRIDGE_LOCK_PATH", "/run/org-advisor-bridge.lock"))
+BRIDGE_LOOP_LOCK_PATH = Path(os.environ.get("ADVISOR_BRIDGE_LOOP_LOCK_PATH", "/run/org-advisor-bridge-loop.lock"))
+
+DEFAULT_POLL_INTERVAL_S = 10.0
+DEFAULT_POLL_MAX_BACKOFF_S = 60.0
+DEFAULT_FOLDER_CHECK_TTL_S = 300.0
+VOICE_SNAPSHOT_MAX_CHARS = 3800
+VOICE_SNAPSHOT_TTL_MINUTES = 15
+VOICE_SNAPSHOT_REFRESH_MINUTES = 10
+CLEVEL_ROLES = ("coo", "cto", "cmo", "cgo", "cfo", "cawo")
+_BKK_TZ = timezone(timedelta(hours=7))
+_WARM_TICK_DONE = False
 
 GDOC_MIME = "application/vnd.google-apps.document"
 GFOLDER_MIME = "application/vnd.google-apps.folder"
@@ -89,6 +129,27 @@ _GMAIL_TOKEN_URL = "https://oauth2.googleapis.com/token"
 _GMAIL_INSERT_URL = "https://gmail.googleapis.com/gmail/v1/users/me/messages"
 _ADVISOR_MAIL_FROM = "MoonieX COS Bridge <run@terminal.mooniex.com>"
 _ADVISOR_MAIL_TO = "pass.gob1@gmail.com"
+_SAFE_ORG_ID_RE = re.compile(r"\b(?:(?:Q|RUN)-\d{8}-\d{4}-[A-Za-z0-9]{4}|PM-\d{8}-\d{3,4})\b")
+_ISO_DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+_PEM_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    re.DOTALL | re.IGNORECASE,
+)
+_PRIVATE_KEY_TEXT_RE = re.compile(r"PRIVATE\s+KEY", re.IGNORECASE)
+_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
+_TOKEN_PREFIX_RE = re.compile(
+    r"\b(?:sk-|ghp_|gho_|ghs_|AIza|eyJ)[A-Za-z0-9._-]{4,}"
+)
+_KV_SECRET_RE = re.compile(
+    r"\b(api[_-]?key|secret|token|password|passwd|auth|private[_-]?key|client[_-]?secret|access[_-]?key)"
+    r"\s*([:=])\s*(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)",
+    re.IGNORECASE,
+)
+_URL_QUERY_RE = re.compile(r"https?://[^\s<>\"')]*\?[^\s<>\"')]*", re.IGNORECASE)
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_HANDLE_RE = re.compile(r"(?<![A-Za-z0-9._%+-])@[A-Za-z0-9_.-]{2,}")
+_THAI_PHONE_RE = re.compile(r"(?<!\d)0\d{2}-\d{3}-\d{4}(?!\d)")
+_LONG_DIGITS_RE = re.compile(r"(?<!\d)\d{7,}(?!\d)")
 
 
 class BridgeError(RuntimeError):
@@ -535,6 +596,232 @@ def cmd_verify(
     return bool(report["ok"]), report
 
 
+class FolderPrivacyCache:
+    """In-memory TTL cache for static bridge folder owner_only checks (never files)."""
+
+    def __init__(self, ttl_s: float = DEFAULT_FOLDER_CHECK_TTL_S) -> None:
+        self.ttl_s = max(0.0, float(ttl_s))
+        self._entries: dict[str, tuple[float, bool, str]] = {}
+
+    def get(self, folder_id: str, now_mono: float) -> tuple[bool, str] | None:
+        if self.ttl_s <= 0.0:
+            return None
+        entry = self._entries.get(folder_id)
+        if entry is None:
+            return None
+        ts, ok, reason = entry
+        if not ok or (now_mono - ts) >= self.ttl_s:
+            self._entries.pop(folder_id, None)
+            return None
+        return ok, reason
+
+    def set(self, folder_id: str, ok: bool, reason: str, now_mono: float) -> None:
+        if ok and self.ttl_s > 0.0:
+            self._entries[folder_id] = (now_mono, True, reason)
+        else:
+            self._entries.pop(folder_id, None)
+
+    def invalidate(self) -> None:
+        self._entries.clear()
+
+
+@contextmanager
+def _try_flock(lock_path: Path | None, *, timeout_s: float = 0.0):
+    """Acquire an exclusive flock on lock_path without following symlinks."""
+    if lock_path is None or fcntl is None:
+        yield True
+        return
+    _assert_not_symlink(lock_path.parent, "lock_dir")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    _assert_not_symlink(lock_path, "lock_file")
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(lock_path), flags, 0o600)
+    except OSError as exc:
+        raise BridgeError(f"refused unsafe lock open on {lock_path.name}: {type(exc).__name__}") from exc
+    locked = False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise BridgeError(f"lock path is not a regular file: {lock_path.name}")
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.05)
+        yield locked
+    finally:
+        if locked:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+def _iso_utc_ts(ts: float) -> str:
+    return datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _parse_iso_utc(raw: str) -> datetime | None:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _resolve_latency_log_path(state_path: Path, latency_log_path: Path | None) -> Path:
+    if latency_log_path is not None:
+        return latency_log_path
+    env_override = os.environ.get("ADVISOR_LATENCY_LOG_PATH", "").strip()
+    if env_override:
+        return Path(env_override)
+    if state_path != STATE_PATH:
+        return state_path.parent / "latency.jsonl"
+    return LATENCY_LOG_PATH
+
+
+def _append_latency_record(log_path: Path, record: dict[str, Any]) -> None:
+    """Append one 0600 O_NOFOLLOW JSONL telemetry row (zero PII / doc text)."""
+    _assert_not_symlink(log_path.parent, "latency_dir")
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    _assert_not_symlink(log_path, "latency_log")
+    flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(log_path), flags, 0o600)
+    except OSError as exc:
+        raise BridgeError(f"refused unsafe open on {log_path.name}: {type(exc).__name__}") from exc
+    line = (json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise BridgeError(f"latency log is not a regular file: {log_path.name}")
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        os.write(fd, line)
+    finally:
+        os.close(fd)
+
+
+def _safe_append_latency(log_path: Path, record: dict[str, Any]) -> None:
+    try:
+        _append_latency_record(log_path, record)
+    except Exception as exc:  # noqa: BLE001 -- never break bridge delivery on telemetry write failure
+        print(f"advisor_bridge: latency log skipped: {type(exc).__name__}", file=sys.stderr)
+
+
+def _percentile(values: list[float], pct: float, *, digits: int = 3) -> float | None:
+    if not values:
+        return None
+    s = sorted(float(v) for v in values)
+    pos = (len(s) - 1) * (float(pct) / 100.0)
+    lo = int(pos)
+    hi = min(lo + 1, len(s) - 1)
+    val = s[lo] + (s[hi] - s[lo]) * (pos - lo)
+    return round(val, digits)
+
+
+def _read_latency_rows(log_path: Path, last: int = 50) -> list[dict[str, Any]]:
+    if not log_path.exists():
+        return []
+    _assert_not_symlink(log_path, "latency_log")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(log_path), flags)
+    except OSError as exc:
+        raise BridgeError(f"refused unsafe read on {log_path.name}: {type(exc).__name__}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise BridgeError(f"latency log is not a regular file: {log_path.name}")
+        # Read at most tail 1 MiB so stats stay fast and bounded.
+        tail_cap = 1024 * 1024
+        if st.st_size > tail_cap:
+            os.lseek(fd, st.st_size - tail_cap, os.SEEK_SET)
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            blob = fh.read()
+    finally:
+        os.close(fd)
+    lines = blob.decode("utf-8", errors="replace").splitlines()
+    if last > 0:
+        lines = lines[-int(last):]
+    rows: list[dict[str, Any]] = []
+    for raw in lines:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            rows.append(obj)
+    return rows
+
+
+def _bucket_stats(rows: list[dict[str, Any]], fields: tuple[tuple[str, int], ...]) -> dict[str, Any]:
+    out: dict[str, Any] = {"count": len(rows)}
+    for key, digits in fields:
+        vals = [
+            float(r[key])
+            for r in rows
+            if isinstance(r.get(key), (int, float)) and not isinstance(r.get(key), bool)
+        ]
+        out[key] = {
+            "count": len(vals),
+            "p50": _percentile(vals, 50.0, digits=digits),
+            "p95": _percentile(vals, 95.0, digits=digits),
+        }
+    return out
+
+
+def cmd_latency_stats(
+    *,
+    latency_log_path: Path | None = None,
+    last: int = 50,
+) -> tuple[bool, dict[str, Any]]:
+    path = latency_log_path if latency_log_path is not None else LATENCY_LOG_PATH
+    try:
+        rows = _read_latency_rows(path, last=last)
+    except BridgeError as exc:
+        return False, {"ok": False, "error": str(exc), "path": str(path)}
+    in_cold = [r for r in rows if r.get("direction") == "inbound" and r.get("cold_start") is True]
+    in_warm = [r for r in rows if r.get("direction") == "inbound" and r.get("cold_start") is False]
+    out_cold = [r for r in rows if r.get("direction") == "outbound" and r.get("cold_start") is True]
+    out_warm = [r for r in rows if r.get("direction") == "outbound" and r.get("cold_start") is False]
+    in_fields = (("poll_lag_s", 3), ("ingest_ms", 1), ("wake_ms", 1))
+    out_fields = (("outbox_lag_s", 3), ("upload_ms", 1))
+    return True, {
+        "ok": True,
+        "path": str(path),
+        "window_last": int(last),
+        "total_samples": len(rows),
+        "inbound": {
+            "cold": _bucket_stats(in_cold, in_fields),
+            "warm": _bucket_stats(in_warm, in_fields),
+        },
+        "outbound": {
+            "cold": _bucket_stats(out_cold, out_fields),
+            "warm": _bucket_stats(out_warm, out_fields),
+        },
+    }
+
+
 def cmd_poll(
     *,
     drive: DriveTransport | None = None,
@@ -543,21 +830,47 @@ def cmd_poll(
     archive_id: str = ARCHIVE_FOLDER_ID,
     inbox_dir: Path = INBOX_DIR,
     state_path: Path = STATE_PATH,
+    latency_log_path: Path | None = None,
+    folder_privacy_cache: FolderPrivacyCache | None = None,
+    monotonic_fn: Callable[[], float] | None = None,
+    cold_start: bool | None = None,
     sender=None,
     waker=None,
     now_ts: float | None = None,
     dry_run: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
+    global _WARM_TICK_DONE
     drv = drive or DriveTransport()
+    mono = monotonic_fn or time.monotonic
     ts_now = time.time() if now_ts is None else float(now_ts)
+    is_cold = (not _WARM_TICK_DONE) if cold_start is None else bool(cold_start)
+    log_path = _resolve_latency_log_path(state_path, latency_log_path)
     _assert_not_symlink(inbox_dir, "INBOX_DIR")
     _assert_not_symlink(inbox_dir / "wake", "INBOX_DIR/wake")
     _assert_not_symlink(inbox_dir / "silent", "INBOX_DIR/silent")
 
-    summary: dict[str, Any] = {"ok": True, "ingested": [], "archived_dedup": [], "skipped": [], "errors": []}
+    summary: dict[str, Any] = {
+        "ok": True,
+        "ingested": [],
+        "archived_dedup": [],
+        "skipped": [],
+        "errors": [],
+        "cold_start": is_cold,
+        "folder_checks_api": 0,
+    }
+    now_mono = mono()
     for label, fid in (("root", root_id), ("to_cos", to_cos_id), ("archive", archive_id)):
-        ok, reason, _ = _check_owner_only(drv, fid, require_owner_me=False)
+        cached = folder_privacy_cache.get(fid, now_mono) if folder_privacy_cache is not None else None
+        if cached is not None:
+            ok, reason = cached
+        else:
+            summary["folder_checks_api"] += 1
+            ok, reason, _ = _check_owner_only(drv, fid, require_owner_me=False)
+            if folder_privacy_cache is not None:
+                folder_privacy_cache.set(fid, ok, reason, now_mono)
         if not ok:
+            if folder_privacy_cache is not None:
+                folder_privacy_cache.invalidate()
             summary["ok"] = False
             summary["errors"].append({"id": fid, "stage": f"folder_privacy:{label}", "reason": reason})
             return False, summary
@@ -584,16 +897,26 @@ def cmd_poll(
         _ensure_dir_safe(inbox_dir / "wake", "INBOX_DIR/wake")
         _ensure_dir_safe(inbox_dir / "silent", "INBOX_DIR/silent")
 
-    pending_wakes: list[tuple[str, str, Path, str]] = []
-    for item in _list_folder(drv, to_cos_id):
+    try:
+        items = _list_folder(drv, to_cos_id)
+    except Exception:
+        if folder_privacy_cache is not None:
+            folder_privacy_cache.invalidate()
+        raise
+
+    pending_wakes: list[tuple[str, str, Path, str, dict[str, Any]]] = []
+    for item in items:
         if item.get("mimeType") == GFOLDER_MIME:
             continue
         fid = str(item.get("id") or "")
         name = str(item.get("name") or "")
         if not fid:
             continue
+        t1_start = time.time()
         ok_f, reason_f, meta = _check_owner_only(drv, fid, require_owner_me=True)
         if not ok_f:
+            if reason_f.startswith("unreadable:") and folder_privacy_cache is not None:
+                folder_privacy_cache.invalidate()
             summary["ok"] = False
             summary["skipped"].append({"id": fid, "reason": reason_f})
             print(f"advisor_bridge: refused {fid}: {reason_f}", file=sys.stderr)
@@ -629,6 +952,8 @@ def cmd_poll(
                 continue
             text = _strip_bom_utf8(raw)
         except Exception as exc:  # noqa: BLE001 -- fail closed per file
+            if folder_privacy_cache is not None:
+                folder_privacy_cache.invalidate()
             summary["ok"] = False
             summary["errors"].append({"id": fid, "stage": "export", "reason": type(exc).__name__})
             continue
@@ -663,8 +988,27 @@ def cmd_poll(
                 params={"addParents": archive_id, "removeParents": to_cos_id},
                 timeout=30,
             )
+            t1_archived = time.time()
+            t0_dt = _parse_iso_utc(modified)
+            lat_rec: dict[str, Any] = {
+                "direction": "inbound",
+                "doc_id_prefix": fid[:8],
+                "mode": mode,
+                "cold_start": is_cold,
+                "t0_drive_modified_utc": modified,
+                "t1_ingest_start_utc": _iso_utc_ts(t1_start),
+                "t1_archived_utc": _iso_utc_ts(t1_archived),
+                "t2_wake_done_utc": None,
+                "poll_lag_s": round(max(0.0, t1_start - t0_dt.timestamp()), 3) if t0_dt is not None else None,
+                "ingest_ms": round(max(0.0, (t1_archived - t1_start) * 1000.0), 1),
+                "wake_ms": None,
+                "_t1_archived_ts": t1_archived,
+            }
             if mode == "WAKE":
-                pending_wakes.append((fid, name, local_path, text))
+                pending_wakes.append((fid, name, local_path, text, lat_rec))
+            else:
+                lat_rec.pop("_t1_archived_ts", None)
+                _safe_append_latency(log_path, lat_rec)
 
         rec: dict[str, Any] = {"id": fid, "name": name, "mode": mode, "local_path": str(local_path)}
         if topic_key is not None:
@@ -676,7 +1020,7 @@ def cmd_poll(
         summary["ingested"].append(rec)
 
     if not dry_run and pending_wakes:
-        for fid, name, local_path, text in pending_wakes:
+        for fid, name, local_path, text, _lat_rec in pending_wakes:
             clean_title = re.sub(r"[\r\n]+", " ", name).strip()
             body = build_wake_body(fid, name, local_path, text)
             if sender is not None:
@@ -688,8 +1032,144 @@ def cmd_poll(
                 waker()
         else:
             (waker or default_coo_waker)()
+        t2_done = time.time()
+        for _fid, _name, _local_path, _text, lat_rec in pending_wakes:
+            t1_arch = float(lat_rec.pop("_t1_archived_ts"))
+            lat_rec["t2_wake_done_utc"] = _iso_utc_ts(t2_done)
+            lat_rec["wake_ms"] = round(max(0.0, (t2_done - t1_arch) * 1000.0), 1)
+            _safe_append_latency(log_path, lat_rec)
+
+    if not dry_run and cold_start is None:
+        _WARM_TICK_DONE = True
 
     return bool(summary["ok"]), summary
+
+
+def cmd_poll_loop(
+    *,
+    drive: DriveTransport | None = None,
+    interval_s: float = DEFAULT_POLL_INTERVAL_S,
+    folder_check_ttl_s: float = DEFAULT_FOLDER_CHECK_TTL_S,
+    max_backoff_s: float = DEFAULT_POLL_MAX_BACKOFF_S,
+    max_iterations: int = 0,
+    root_id: str = BRIDGE_ROOT_ID,
+    to_cos_id: str = TO_COS_FOLDER_ID,
+    archive_id: str = ARCHIVE_FOLDER_ID,
+    inbox_dir: Path = INBOX_DIR,
+    state_path: Path = STATE_PATH,
+    latency_log_path: Path | None = None,
+    tick_lock_path: Path | None = BRIDGE_LOCK_PATH,
+    loop_lock_path: Path | None = BRIDGE_LOOP_LOCK_PATH,
+    tick_lock_timeout_s: float = 0.5,
+    sleep_fn: Callable[[float], None] | None = None,
+    monotonic_fn: Callable[[], float] | None = None,
+    sender=None,
+    waker=None,
+    install_signals: bool = True,
+) -> tuple[bool, dict[str, Any]]:
+    """Run persistent inbound polling without holding the shared bridge flock while sleeping."""
+    global _WARM_TICK_DONE
+    interval = max(0.01, float(interval_s))
+    max_backoff = max(interval, float(max_backoff_s))
+    mono = monotonic_fn or time.monotonic
+    stop_event = threading.Event()
+    stopped_by_signal = False
+    prev_handlers: dict[int, Any] = {}
+
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        nonlocal stopped_by_signal
+        stopped_by_signal = True
+        stop_event.set()
+
+    def _sleep(dur: float) -> None:
+        if sleep_fn is not None:
+            sleep_fn(dur)
+        else:
+            stop_event.wait(dur)
+
+    with _try_flock(loop_lock_path, timeout_s=0.0) as loop_acquired:
+        if not loop_acquired:
+            return False, {"ok": False, "error": "poll_loop_already_running"}
+
+        if install_signals and threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _on_signal)
+
+        drv = drive or DriveTransport()
+        cache = FolderPrivacyCache(ttl_s=folder_check_ttl_s)
+        iterations = 0
+        ingested_total = 0
+        errors_total = 0
+        skipped_lock_busy = 0
+        backoff_s = interval
+
+        try:
+            while not stop_event.is_set():
+                if max_iterations > 0 and iterations >= max_iterations:
+                    break
+                iterations += 1
+                is_cold = not _WARM_TICK_DONE
+                had_transient_error = False
+                try:
+                    with _try_flock(tick_lock_path, timeout_s=tick_lock_timeout_s) as tick_locked:
+                        if not tick_locked:
+                            skipped_lock_busy += 1
+                        else:
+                            ok_tick, summary = cmd_poll(
+                                drive=drv,
+                                root_id=root_id,
+                                to_cos_id=to_cos_id,
+                                archive_id=archive_id,
+                                inbox_dir=inbox_dir,
+                                state_path=state_path,
+                                latency_log_path=latency_log_path,
+                                folder_privacy_cache=cache,
+                                monotonic_fn=mono,
+                                cold_start=is_cold,
+                                sender=sender,
+                                waker=waker,
+                                dry_run=False,
+                            )
+                            _WARM_TICK_DONE = True
+                            ingested_total += len(summary.get("ingested") or [])
+                            if summary.get("errors"):
+                                had_transient_error = True
+                                errors_total += len(summary["errors"])
+                                cache.invalidate()
+                            elif not ok_tick:
+                                # Permanent per-file privacy refusal: do not spin backoff globally.
+                                backoff_s = interval
+                except Exception as exc:  # noqa: BLE001 -- keep daemon alive on transient Drive faults
+                    had_transient_error = True
+                    errors_total += 1
+                    cache.invalidate()
+                    print(f"advisor_bridge: poll-loop tick error: {type(exc).__name__}", file=sys.stderr)
+
+                if had_transient_error:
+                    sleep_dur = backoff_s
+                    backoff_s = min(max_backoff, backoff_s * 2.0)
+                else:
+                    backoff_s = interval
+                    sleep_dur = interval
+
+                if max_iterations > 0 and iterations >= max_iterations:
+                    break
+                if stop_event.is_set():
+                    break
+                _sleep(sleep_dur)
+        finally:
+            for sig, handler in prev_handlers.items():
+                signal.signal(sig, handler)
+
+    return True, {
+        "ok": True,
+        "iterations": iterations,
+        "ingested_total": ingested_total,
+        "errors_total": errors_total,
+        "skipped_lock_busy": skipped_lock_busy,
+        "stopped_by_signal": stopped_by_signal,
+    }
 
 
 def _sync_org_brief_file(
@@ -721,11 +1201,16 @@ def cmd_push_outbox(
     outbox_dir: Path = OUTBOX_DIR,
     outbox_sent_dir: Path = OUTBOX_SENT_DIR,
     state_path: Path = STATE_PATH,
+    latency_log_path: Path | None = None,
+    cold_start: bool | None = None,
     advisor_mailer=None,
     dry_run: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
+    global _WARM_TICK_DONE
     drv = drive or DriveTransport()
     mailer = advisor_mailer or _default_advisor_gmail_insert
+    is_cold = (not _WARM_TICK_DONE) if cold_start is None else bool(cold_start)
+    log_path = _resolve_latency_log_path(state_path, latency_log_path)
     summary: dict[str, Any] = {"ok": True, "uploaded": [], "brief_updated": [], "errors": []}
     for label, fid in (("root", root_id), ("to_advisor", to_advisor_id), ("org_knowledge", org_knowledge_id)):
         ok, reason, _ = _check_owner_only(drv, fid, require_owner_me=False)
@@ -759,12 +1244,27 @@ def cmd_push_outbox(
                 res = _sync_org_brief_file(drv, entry, brief_doc_id, dry_run=dry_run)
                 summary["brief_updated"].append({"name": entry.name, **res})
             else:
+                t3_mtime = float(entry.lstat().st_mtime)
                 raw = _read_regular_file_nofollow(entry)
                 if not dry_run:
+                    t_upload_start = time.time()
                     created = drv.upload_gdoc_multipart(entry.name, to_advisor_id, raw)
+                    t3b_uploaded = time.time()
                     aud = drive_privacy.audience(created)
                     if aud != drive_privacy.OWNER:
                         raise BridgeError(f"uploaded doc {created.get('id')} is not owner_only (audience={aud})")
+                    _safe_append_latency(
+                        log_path,
+                        {
+                            "direction": "outbound",
+                            "doc_id_prefix": str(created.get("id") or "")[:8],
+                            "cold_start": is_cold,
+                            "t3_outbox_mtime_utc": _iso_utc_ts(t3_mtime),
+                            "t3b_uploaded_utc": _iso_utc_ts(t3b_uploaded),
+                            "outbox_lag_s": round(max(0.0, t3b_uploaded - t3_mtime), 3),
+                            "upload_ms": round(max(0.0, (t3b_uploaded - t_upload_start) * 1000.0), 1),
+                        },
+                    )
                     uploaded_rec: dict[str, Any] = {
                         "name": entry.name,
                         "id": created.get("id"),
@@ -796,7 +1296,332 @@ def cmd_push_outbox(
             summary["errors"].append({"name": entry.name, "stage": "push", "reason": str(exc)})
             print(f"advisor_bridge: push failed for {entry.name}: {exc}", file=sys.stderr)
 
+    if not dry_run and cold_start is None:
+        _WARM_TICK_DONE = True
+
     return bool(summary["ok"]), summary
+
+
+def sanitize_voice_snapshot_text(text: str) -> str:
+    """Strictly redact secrets, emails, query URLs, @handles, and 7+ digit IDs.
+
+    Preserves YYYY-MM-DD dates and Q-/RUN-/PM- org card IDs.
+    """
+    if not text:
+        return ""
+    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", str(text))
+    saved: list[str] = []
+
+    def _stash(match: re.Match[str]) -> str:
+        idx = len(saved)
+        saved.append(match.group(0))
+        token = "".join(chr(ord("A") + int(d)) for d in str(idx))
+        return f"__SAFEID_{token}__"
+
+    cleaned = _SAFE_ORG_ID_RE.sub(_stash, cleaned)
+    cleaned = _ISO_DATE_RE.sub(_stash, cleaned)
+    cleaned = _PEM_BLOCK_RE.sub("[REDACTED_KEY]", cleaned)
+    cleaned = _PRIVATE_KEY_TEXT_RE.sub("[REDACTED_KEY]", cleaned)
+    cleaned = _BEARER_RE.sub("Bearer [REDACTED]", cleaned)
+    cleaned = _TOKEN_PREFIX_RE.sub("[REDACTED_SECRET]", cleaned)
+    cleaned = _KV_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", cleaned)
+    cleaned = _URL_QUERY_RE.sub("[REDACTED_URL]", cleaned)
+    cleaned = _EMAIL_RE.sub("[REDACTED_EMAIL]", cleaned)
+    cleaned = _HANDLE_RE.sub("[REDACTED_HANDLE]", cleaned)
+    cleaned = _THAI_PHONE_RE.sub("[REDACTED_ID]", cleaned)
+    cleaned = _LONG_DIGITS_RE.sub("[REDACTED_ID]", cleaned)
+    cleaned = escape_advisor_text(cleaned)
+
+    for idx, original in enumerate(saved):
+        token = "".join(chr(ord("A") + int(d)) for d in str(idx))
+        cleaned = cleaned.replace(f"__SAFEID_{token}__", original)
+    return cleaned
+
+
+def _format_host_section(
+    *,
+    host_collector: Callable[[], list[dict[str, Any]]] | None,
+    active_session_fn: Callable[[str], str | None] | None,
+) -> list[str]:
+    lines = ["source: tools.host_fill + state/locks"]
+    try:
+        if host_collector is not None:
+            rows = host_collector()
+        else:
+            from tools import host_fill  # noqa: PLC0415
+            rows = host_fill.collect()
+        for row in (rows or [])[:3]:
+            name = str(row.get("name") or "unknown")
+            state_lbl = "online" if row.get("online") else "offline"
+            pct = row.get("fill_pct")
+            fill_txt = "n/a" if pct is None else f"{float(pct):.1f}%"
+            highest = str(row.get("highest") or "-")
+            ram = row.get("ram_free_gb")
+            ram_txt = "n/a" if ram is None else f"{float(ram):.1f}G"
+            lines.append(f"- {name}: {state_lbl}, fill {fill_txt} ({highest}), ram_free {ram_txt}")
+    except Exception:
+        lines.append("- hosts: source unavailable")
+
+    try:
+        if active_session_fn is not None:
+            fn = active_session_fn
+        else:
+            from tools import agent_transport  # noqa: PLC0415
+            fn = agent_transport._active_session_id
+        pairs = [f"{r}={'live' if fn(r) else 'off'}" for r in CLEVEL_ROLES]
+        lines.append("- c_level: " + ", ".join(pairs))
+    except Exception:
+        lines.append("- c_level: source unavailable")
+    return lines[:5]
+
+
+def _format_portfolio_section(
+    *,
+    portfolio_loader: Callable[[], dict[str, Any]] | None,
+    now_dt: datetime,
+) -> list[str]:
+    lines = ["source: lib.portfolio.monitor_payload(v2)"]
+    try:
+        if portfolio_loader is not None:
+            payload = portfolio_loader()
+        else:
+            from lib import portfolio  # noqa: PLC0415
+            payload = portfolio.monitor_payload(now=now_dt, version=2)
+        projects = payload.get("projects") or []
+        orders = payload.get("orders") or []
+        counts = payload.get("counts") or {}
+        active_n = sum(1 for p in projects if not p.get("parked") and p.get("stage") != "review")
+        review_n = sum(1 for p in projects if not p.get("parked") and p.get("stage") == "review")
+        blocked_n = sum(
+            1 for p in projects
+            if not p.get("parked") and (p.get("blocker") or p.get("state") in ("blocked", "waiting_ceo"))
+        )
+        lines.append(
+            f"- counts: active={active_n}, review={review_n}, blocked={blocked_n}, "
+            f"late={int(counts.get('late') or 0)}, waiting_ceo={int(counts.get('waiting_ceo') or 0)}"
+        )
+
+        due_items: list[tuple[str, str]] = []
+        for p in projects:
+            if p.get("parked") or not p.get("due_at"):
+                continue
+            due_dt = _parse_iso_utc(str(p.get("due_at") or ""))
+            if due_dt is None:
+                continue
+            if (due_dt - now_dt).total_seconds() <= 48 * 3600:
+                due_date = due_dt.astimezone(_BKK_TZ).strftime("%Y-%m-%d")
+                lane = str(p.get("lane") or "org")
+                title = str(p.get("name") or p.get("id") or "project")[:56]
+                due_items.append((due_dt.isoformat(), f"- due {due_date} [{lane}]: {title}"))
+        for o in orders:
+            if o.get("closed_at") or not o.get("due_at"):
+                continue
+            due_dt = _parse_iso_utc(str(o.get("due_at") or ""))
+            if due_dt is None:
+                continue
+            if (due_dt - now_dt).total_seconds() <= 48 * 3600:
+                due_date = due_dt.astimezone(_BKK_TZ).strftime("%Y-%m-%d")
+                title = str(o.get("words") or o.get("id") or "order")[:56]
+                due_items.append((due_dt.isoformat(), f"- order {due_date} [cos]: {title}"))
+        due_items.sort(key=lambda pair: pair[0])
+        if due_items:
+            for _, row_line in due_items[:3]:
+                lines.append(row_line)
+        else:
+            lines.append("- deadlines_48h: none due within 48h")
+    except Exception:
+        lines.append("- counts: source unavailable")
+        lines.append("- deadlines_48h: source unavailable")
+    return lines[:5]
+
+
+def _fmt_p50_p95(bucket: dict[str, Any], key: str, unit: str) -> str:
+    node = bucket.get(key) or {}
+    p50 = node.get("p50")
+    p95 = node.get("p95")
+    if p50 is None and p95 is None:
+        return "no samples yet"
+    return f"p50={p50}{unit} p95={p95}{unit} (n={int(node.get('count') or 0)})"
+
+
+def _format_bridge_section(
+    *,
+    latency_log_path: Path,
+    outbox_dir: Path,
+    latency_stats_fn: Callable[[], dict[str, Any]] | None,
+) -> list[str]:
+    lines = ["source: state/advisor-bridge/latency.jsonl"]
+    try:
+        if latency_stats_fn is not None:
+            stats = latency_stats_fn()
+        else:
+            ok, stats = cmd_latency_stats(latency_log_path=latency_log_path, last=50)
+            if not ok:
+                stats = {}
+        in_warm = (stats.get("inbound") or {}).get("warm") or {}
+        in_cold = (stats.get("inbound") or {}).get("cold") or {}
+        out_warm = (stats.get("outbound") or {}).get("warm") or {}
+        out_cold = (stats.get("outbound") or {}).get("cold") or {}
+        if int(in_warm.get("count") or 0) > 0:
+            lines.append(f"- inbound_lag(warm): {_fmt_p50_p95(in_warm, 'poll_lag_s', 's')}")
+        elif int(in_cold.get("count") or 0) > 0:
+            lines.append(f"- inbound_lag(cold): {_fmt_p50_p95(in_cold, 'poll_lag_s', 's')}")
+        else:
+            lines.append("- inbound_lag: no samples yet")
+        if int(out_warm.get("count") or 0) > 0:
+            lines.append(f"- outbound_lag(warm): {_fmt_p50_p95(out_warm, 'outbox_lag_s', 's')}")
+        elif int(out_cold.get("count") or 0) > 0:
+            lines.append(f"- outbound_lag(cold): {_fmt_p50_p95(out_cold, 'outbox_lag_s', 's')}")
+        else:
+            lines.append("- outbound_lag: no samples yet")
+    except Exception:
+        lines.append("- latency: source unavailable")
+
+    try:
+        if outbox_dir.exists() and not outbox_dir.is_symlink():
+            pending = sum(
+                1 for p in outbox_dir.iterdir()
+                if not p.name.startswith(".") and not p.is_symlink() and p.is_file()
+                and p.name.lower().endswith((".md", ".txt"))
+            )
+            lines.append(f"- outbox_queue: {pending} pending file(s)")
+        else:
+            lines.append("- outbox_queue: 0 pending file(s)")
+    except Exception:
+        lines.append("- outbox_queue: unavailable")
+    return lines[:5]
+
+
+def _format_notes_section(notes_path: Path) -> list[str]:
+    lines = ["source: docs/coo/COS_VOICE_NOTES.md"]
+    if not notes_path.exists() and not notes_path.is_symlink():
+        lines.append("- none")
+        lines.append("- updated: no pinned notes file")
+        return lines
+    raw = _read_regular_file_nofollow(notes_path, max_bytes=64 * 1024)
+    note_lines = [
+        ln.strip()
+        for ln in _strip_bom_utf8(raw).splitlines()
+        if ln.strip()
+    ][:4]
+    if not note_lines:
+        lines.append("- none")
+        lines.append("- updated: empty pinned notes file")
+        return lines
+    for ln in note_lines:
+        san = sanitize_voice_snapshot_text(ln)
+        if not san.startswith("- "):
+            san = f"- {san}"
+        lines.append(san[:180])
+    return lines[:5]
+
+
+def build_voice_snapshot(
+    *,
+    now_dt: datetime | None = None,
+    notes_path: Path = LOCAL_VOICE_NOTES_PATH,
+    latency_log_path: Path = LATENCY_LOG_PATH,
+    outbox_dir: Path = OUTBOX_DIR,
+    host_collector: Callable[[], list[dict[str, Any]]] | None = None,
+    portfolio_loader: Callable[[], dict[str, Any]] | None = None,
+    active_session_fn: Callable[[str], str | None] | None = None,
+    latency_stats_fn: Callable[[], dict[str, Any]] | None = None,
+) -> str:
+    now_utc = (now_dt or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    updated_utc = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    updated_th = now_utc.astimezone(_BKK_TZ).strftime("%Y-%m-%d %H:%M ICT")
+
+    frontmatter = "\n".join([
+        "---",
+        'snapshot_version: "1.1"',
+        'owner: "COS"',
+        f'updated_at_th: "{updated_th}"',
+        f'updated_at_utc: "{updated_utc}"',
+        f"ttl_fresh_minutes: {VOICE_SNAPSHOT_TTL_MINUTES}",
+        f"refresh_every_minutes: {VOICE_SNAPSHOT_REFRESH_MINUTES}",
+        "privacy_checked: true",
+        "zero_pii_zero_secrets: true",
+        "---",
+    ])
+    header = "\n".join([
+        "# COS Voice Snapshot",
+        "",
+        f"State `updated_at_th` (`{updated_th}`) explicitly. "
+        f"If older than `ttl_fresh_minutes` ({VOICE_SNAPSHOT_TTL_MINUTES}m), label as stale and refuse to guess. "
+        "Route live orders or customer checks to `to_cos/` (`WAKE_`).",
+    ])
+    sec1 = "\n".join(["## 1. Host & C-Level Health", *_format_host_section(
+        host_collector=host_collector, active_session_fn=active_session_fn
+    )])
+    sec2 = "\n".join(["## 2. Active Portfolio & 48h Deadlines", *_format_portfolio_section(
+        portfolio_loader=portfolio_loader, now_dt=now_utc
+    )])
+    sec3 = "\n".join(["## 3. Bridge & Queue Telemetry", *_format_bridge_section(
+        latency_log_path=latency_log_path, outbox_dir=outbox_dir, latency_stats_fn=latency_stats_fn
+    )])
+    sec4 = "\n".join(["## 4. COS Pinned Notes", *_format_notes_section(notes_path)])
+
+    body = "\n\n".join([header, sec1, sec2, sec3, sec4])
+    sanitized_body = sanitize_voice_snapshot_text(body)
+    doc = f"{frontmatter}\n\n{sanitized_body}\n"
+    if len(doc) > VOICE_SNAPSHOT_MAX_CHARS:
+        kept_lines: list[str] = []
+        total = 0
+        for line in doc.splitlines(keepends=True):
+            if total + len(line) > VOICE_SNAPSHOT_MAX_CHARS - 20:
+                break
+            kept_lines.append(line)
+            total += len(line)
+        doc = "".join(kept_lines).rstrip() + "\n[truncated]\n"
+    return doc
+
+
+def cmd_sync_voice_snapshot(
+    *,
+    drive: DriveTransport | None = None,
+    doc_id: str = DEFAULT_VOICE_SNAPSHOT_DOC_ID,
+    out_path: Path = LOCAL_VOICE_SNAPSHOT_PATH,
+    notes_path: Path = LOCAL_VOICE_NOTES_PATH,
+    latency_log_path: Path = LATENCY_LOG_PATH,
+    outbox_dir: Path = OUTBOX_DIR,
+    host_collector: Callable[[], list[dict[str, Any]]] | None = None,
+    portfolio_loader: Callable[[], dict[str, Any]] | None = None,
+    active_session_fn: Callable[[str], str | None] | None = None,
+    latency_stats_fn: Callable[[], dict[str, Any]] | None = None,
+    now_dt: datetime | None = None,
+    dry_run: bool = False,
+) -> tuple[bool, dict[str, Any]]:
+    drv = drive or DriveTransport()
+    try:
+        snapshot = build_voice_snapshot(
+            now_dt=now_dt,
+            notes_path=notes_path,
+            latency_log_path=latency_log_path,
+            outbox_dir=outbox_dir,
+            host_collector=host_collector,
+            portfolio_loader=portfolio_loader,
+            active_session_fn=active_session_fn,
+            latency_stats_fn=latency_stats_fn,
+        )
+        raw = snapshot.encode("utf-8")
+        if dry_run:
+            ok_pre, reason_pre, _ = _check_owner_only(drv, doc_id, require_owner_me=True)
+            if not ok_pre:
+                raise BridgeError(f"org_brief pre-check failed ({doc_id}): {reason_pre}")
+            return True, {
+                "ok": True,
+                "doc_id": doc_id,
+                "bytes": len(raw),
+                "chars": len(snapshot),
+                "dry_run": True,
+                "out_path": str(out_path),
+                "markdown": snapshot,
+            }
+        _atomic_write_bytes(out_path, raw, mode=0o640, sompong_owned=True)
+        res = _sync_org_brief_file(drv, out_path, doc_id, dry_run=False)
+        return True, {"ok": True, "chars": len(snapshot), "out_path": str(out_path), **res}
+    except Exception as exc:  # noqa: BLE001 -- fail closed
+        return False, {"ok": False, "error": str(exc)}
 
 
 def cmd_sync_brief(
@@ -828,6 +1653,12 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--dry-run", action="store_true")
     pp.add_argument("--json", action="store_true")
 
+    pl = sub.add_parser("poll-loop", help="run persistent inbound poll loop with per-tick non-starving flock")
+    pl.add_argument("--interval", type=float, default=DEFAULT_POLL_INTERVAL_S)
+    pl.add_argument("--folder-check-ttl", type=float, default=DEFAULT_FOLDER_CHECK_TTL_S)
+    pl.add_argument("--max-iterations", type=int, default=0)
+    pl.add_argument("--json", action="store_true")
+
     po = sub.add_parser("push-outbox", help="upload outbox files to to_advisor/ or update org brief in place")
     po.add_argument("--dry-run", action="store_true")
     po.add_argument("--json", action="store_true")
@@ -836,6 +1667,18 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--path", default=str(LOCAL_ORG_BRIEF_PATH))
     ps.add_argument("--dry-run", action="store_true")
     ps.add_argument("--json", action="store_true")
+
+    pvsnap = sub.add_parser("sync-voice-snapshot", help="update COS_VOICE_SNAPSHOT.md in place (zero-model)")
+    pvsnap.add_argument("--doc-id", default=DEFAULT_VOICE_SNAPSHOT_DOC_ID)
+    pvsnap.add_argument("--out-path", default=str(LOCAL_VOICE_SNAPSHOT_PATH))
+    pvsnap.add_argument("--notes-path", default=str(LOCAL_VOICE_NOTES_PATH))
+    pvsnap.add_argument("--dry-run", action="store_true")
+    pvsnap.add_argument("--json", action="store_true")
+
+    pls = sub.add_parser("latency-stats", help="summarize cold vs warm p50/p95 bridge latencies")
+    pls.add_argument("--last", type=int, default=50)
+    pls.add_argument("--path", default=None)
+    pls.add_argument("--json", action="store_true")
     return p
 
 
@@ -845,10 +1688,28 @@ def main(argv: list[str] | None = None) -> int:
         ok, res = cmd_verify()
     elif args.cmd == "poll":
         ok, res = cmd_poll(dry_run=args.dry_run)
+    elif args.cmd == "poll-loop":
+        ok, res = cmd_poll_loop(
+            interval_s=args.interval,
+            folder_check_ttl_s=args.folder_check_ttl,
+            max_iterations=args.max_iterations,
+        )
     elif args.cmd == "push-outbox":
         ok, res = cmd_push_outbox(dry_run=args.dry_run)
     elif args.cmd == "sync-brief":
         ok, res = cmd_sync_brief(src_path=Path(args.path), dry_run=args.dry_run)
+    elif args.cmd == "sync-voice-snapshot":
+        ok, res = cmd_sync_voice_snapshot(
+            doc_id=args.doc_id,
+            out_path=Path(args.out_path),
+            notes_path=Path(args.notes_path),
+            dry_run=args.dry_run,
+        )
+    elif args.cmd == "latency-stats":
+        ok, res = cmd_latency_stats(
+            latency_log_path=Path(args.path) if args.path else None,
+            last=args.last,
+        )
     else:
         return 1
     print(json.dumps(res, ensure_ascii=False, indent=2))

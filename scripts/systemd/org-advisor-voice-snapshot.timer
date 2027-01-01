@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh COS_VOICE_SNAPSHOT.md on Google Drive every 10m
+
+[Timer]
+OnCalendar=*:0/10:25
+RandomizedDelaySec=5s
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
