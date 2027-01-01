@@ -2170,6 +2170,57 @@ def fetch_question_row(con_ro: sqlite3.Connection, qid: str) -> dict | None:
     return dict(r) if r else None
 
 
+def completed_delivery(qcon: sqlite3.Connection, account: str, ep: str) -> dict | None:
+    """The newest `bl_completed_log` row for this account + ep, or None if it was never delivered."""
+    rec = qcon.execute(
+        'SELECT * FROM bl_completed_log WHERE account = ? AND ep = ? ORDER BY rowid DESC LIMIT 1',
+        (account, ep),
+    ).fetchone()
+    return dict(rec) if rec else None
+
+
+def refuse_if_already_delivered(qcon: sqlite3.Connection, account: str, ep: str, existing: dict | None) -> None:
+    """A second submit of a delivered ep would put the same clip in the TikTok inbox twice."""
+    done = completed_delivery(qcon, account, ep)
+    when = str(done.get('cleaned_at') or '') if done else ''
+    if not done and existing and existing.get('state') == 'AWAITING_YTFB_ONLY' and existing.get('publish_id'):
+        done, when = existing, str(existing.get('updated_at') or '')
+    if done:
+        raise ValueError(
+            f'Episode {account}/{ep} was already delivered to TikTok ({done.get("publish_id")}, {when}); '
+            'submit refused. To post a new cut on purpose, submit it under a new ep name (for example '
+            f'{ep}V2).'
+        )
+
+
+def close_already_delivered_row(qcon: sqlite3.Connection, con_ro: sqlite3.Connection, row: dict) -> bool:
+    """Close a row still waiting for the CEO's answer although its ep is in `bl_completed_log`.
+
+    The staged files stay on disk: this row may hold a different cut from the delivered one.
+    """
+    account = (row.get('account') or 'black_liquidity').strip().lower()
+    ep = row['ep']
+    done = completed_delivery(qcon, account, ep)
+    if not done:
+        return False
+    for col in ('stage1_card_id', 'date_confirm_card_id'):
+        card_id = str(row.get(col) or '').strip()
+        q = fetch_question_row(con_ro, card_id) if card_id else None
+        if q and q['status'] == 'pending':
+            cancel_stage1_card(card_id, account, ep)
+    qcon.execute(
+        'DELETE FROM bl_episodes WHERE account = ? AND ep = ? AND state = ? AND updated_at = ?',
+        (account, ep, row['state'], row['updated_at']),
+    )
+    qcon.commit()
+    print(
+        f'[poster] {account}/{ep}: already delivered ({done.get("publish_id")}); closed the duplicate '
+        f'{row["state"]} row, staged files kept: {row["video_file"]}, {row["cover_file"]}',
+        flush=True,
+    )
+    return True
+
+
 def enqueue_episode_dict(spec: dict) -> dict:
     account = str(spec.get('account') or 'black_liquidity').strip().lower()
     ep = str(spec['ep']).strip()
@@ -2225,6 +2276,7 @@ def enqueue_episode_dict(spec: dict) -> dict:
                 (account, ep),
             ).fetchone()
             existing = dict(existing_row) if existing_row else None
+            refuse_if_already_delivered(qcon, account, ep, existing)
             if existing:
                 old_card_id = (existing.get('stage1_card_id') or '').strip()
                 old_hash = (existing.get('content_hash') or '').strip()
@@ -2411,6 +2463,9 @@ def tick_once() -> None:
             account = (row.get('account') or 'black_liquidity').strip().lower()
             state = row['state']
             drain_ep_inbox(account, ep)
+
+            if state in ('WAIT_STAGE1', 'WAIT_DATE_CONFIRM') and close_already_delivered_row(qcon, con_ro, row):
+                continue
 
             if state == 'WAIT_STAGE1':
                 q = fetch_question_row(con_ro, row['stage1_card_id'])
