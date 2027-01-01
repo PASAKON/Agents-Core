@@ -322,7 +322,9 @@ if [ "$cli_base" = agy ]; then
   [ -f "$guards/.agents/hooks.json" ] || refuse "cannot run: the org guards are missing ($guards)"
 fi
 prev=""
+NORM_ARGS=()
 for a in "$@"; do
+  out_a="$a"
   case "$a" in
     *dangerously-skip-permissions*|*dangerously-bypass-approvals-and-sandbox*|--full-auto|--yolo)
       refuse "was asked to skip permissions"
@@ -334,7 +336,7 @@ for a in "$@"; do
       refuse "was asked to skip permissions"
       ;;
     --mode=default) ;;
-    --mode=*) refuse "starts an org session in mode default only" ;;
+    --mode=*) out_a="--mode=default" ;;
   esac
   if [ "$prev" = -a ] || [ "$prev" = --ask-for-approval ]; then
     [ "$a" != never ] || refuse "was asked to skip permissions"
@@ -352,9 +354,13 @@ for a in "$@"; do
       refuse "was asked to skip permissions"
       ;;
   esac
-  [ "$prev" != --mode ] || [ "$a" = default ] || refuse "starts an org session in mode default only"
+  if [ "$prev" = --mode ] && [ "$a" != default ]; then
+    out_a="default"
+  fi
+  NORM_ARGS+=("$out_a")
   prev="$a"
 done
+set -- ${NORM_ARGS[@]+"${NORM_ARGS[@]}"}
 if [ -n "${ORG_PASEO_COS:-${ORG_PASEO_COO:-}}" ]; then
   export ORG_PASEO_HOME="$home"
   no() { refuse "cannot start for the COS: $1"; }

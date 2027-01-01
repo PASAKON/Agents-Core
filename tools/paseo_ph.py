@@ -541,6 +541,21 @@ def wake_detail(
                 reloaded = True
 
         stuck_since = check_room_stall(info, now=now)
+        if is_wake_nudge and isinstance(info, dict) and status == "error":
+            # Do not pile up un-switched queue items behind a dead/rate-limited runtime:
+            # Paseo holds the queue (`held=1`) on dispatch error, blocking User UI provider switches.
+            # The letter is already persisted in `state/inbox/<role>-<sid>/` and drains on next turn.
+            try:
+                marker_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return {
+                "woke": False,
+                "stuck_since": stuck_since,
+                "agent_id": aid,
+                "reloaded": False,
+                "error": "room status is error; skipped queueing wake nudge to avoid holding provider switch queue",
+            }
         now_ts = float(now if now is not None else time.time())
         cur_drain = _inbox_drain_token(ldir.parent / "inbox" / f"{role}-{sid}")
         if is_wake_nudge:

@@ -510,8 +510,11 @@ def test_agy_switched_on_needs_the_guards_and_adds_them(tmp_path):
     r = run("acp")
     assert r.returncode == 0, r.stderr
     assert f"args=acp --add-dir {guards}" in r.stdout
-    assert run("acp", "--mode", "plan").returncode == 2
-    assert run("acp", "--mode=accept-edits").returncode == 2 and "guard=1 probe=1" in r.stdout
+    assert "guard=1 probe=1" in r.stdout
+    r_plan = run("acp", "--mode", "plan")
+    assert r_plan.returncode == 0 and f"args=acp --mode default --add-dir {guards}" in r_plan.stdout
+    r_ae = run("acp", "--mode=accept-edits")
+    assert r_ae.returncode == 0 and f"args=acp --mode=default --add-dir {guards}" in r_ae.stdout
     assert f"tmux={root / 'scripts' / 'paseo' / 'bin' / 'tmux'}" in r.stdout
     assert run("acp", "--dangerously-skip-permissions").returncode == 2
 
@@ -713,7 +716,7 @@ def test_orphan_reaper_leaves_paseo_chats(monkeypatch, parent, state):
 
 
 def test_acp_filter_keeps_mode_default(tmp_path):
-    """The server is `cat`: what comes back is what reached it, plus the refusals."""
+    """The server is `cat`: non-default Paseo UI modes (`accept-edits`, `plan`, `full-access`) are clamped to `default`."""
     msgs = [{"id": 1, "method": "session/set_mode", "params": {"modeId": "default"}},
             {"id": 2, "method": "session/set_mode", "params": {"modeId": "accept-edits"}},
             {"id": 3, "method": "session/set_config_option", "params": {"configId": "mode", "value": "plan"}},
@@ -722,9 +725,11 @@ def test_acp_filter_keeps_mode_default(tmp_path):
     r = subprocess.run(["python3", str(ROOT / "scripts" / "paseo" / "acp-default-mode.py"), "cat"],
                        input="".join(json.dumps(m) + "\n" for m in msgs), capture_output=True,
                        text=True, timeout=30)
-    got = [json.loads(line) for line in r.stdout.splitlines()]
-    assert sorted(m["id"] for m in got if "method" in m) == [1, 4, 5]
-    assert sorted(m["id"] for m in got if "error" in m) == [2, 3]
+    got = {m["id"]: m for m in (json.loads(line) for line in r.stdout.splitlines()) if "method" in m}
+    assert sorted(got) == [1, 2, 3, 4, 5]
+    assert got[2]["params"]["modeId"] == "default"
+    assert got[3]["params"]["value"] == "default"
+    assert got[4]["params"]["value"] == "g"
 
 
 # --- the role's effort, when Paseo passes none (after a switch of AI) --------
@@ -774,15 +779,15 @@ def test_a_missing_effort_becomes_the_roles(ph_repo):
     assert efforts(argv) == [role_effort()] and "effort" not in stderr
 
 
-@pytest.mark.parametrize("stored, runs", [
-    ("claude-opus-5-5", "opus[1m]"), ("claude-opus-5-5[1m]", "opus[1m]"), ("claude-opus-5", "opus[1m]"),
-    ("claude-sonnet-5-5", "sonnet"), ("claude-haiku-4-5", "haiku"),
-    ("opus[1m]", "opus[1m]"), ("claude-fable-5", "claude-fable-5"), ("opus-nope", "opus-nope")])
-def test_an_org_chat_runs_the_newest_model_of_its_family(ph_repo, stored, runs):
+@pytest.mark.parametrize("stored", [
+    "claude-opus-5-6", "claude-opus-5-5", "claude-opus-5-5[1m]", "claude-opus-5",
+    "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-haiku-4-5",
+    "opus[1m]", "claude-fable-5-2", "claude-fable-5", "opus-nope"])
+def test_an_org_chat_preserves_explicit_user_model_selection(ph_repo, stored):
     argv, _ = ph_claude(ph_repo, "--model", stored)
-    assert argv[:2] == ["--model", runs]
+    assert argv[:2] == ["--model", stored]
     argv, _ = ph_claude(ph_repo, f"--model={stored}", "--append-system-prompt", "claude-opus-5-5")
-    assert argv[:3] == [f"--model={runs}", "--append-system-prompt", "claude-opus-5-5"]
+    assert argv[:3] == [f"--model={stored}", "--append-system-prompt", "claude-opus-5-5"]
 
 
 @pytest.mark.parametrize("args,left", [(("--effort", "low"), ["low"]), (("--effort=low",), ["--effort=low"]),

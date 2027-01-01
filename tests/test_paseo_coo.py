@@ -256,6 +256,7 @@ def test_agy_for_the_coo_needs_the_flag_a_login_the_role_and_the_guards(box):
     refused(why="still learns", phase=f"learning {SID}")
     refused(why="not allowed for the COS", CXO_ROLE="cto")
     refused("--dangerously-skip-permissions", why="skip permissions")
-    refused("--mode=auto", why="mode default only")
+    r_auto = box("agy", "acp", "--mode=auto", script="org-other.sh")
+    assert r_auto.returncode == 0 and "ARG --mode=default" in r_auto.stdout
     (box.root / "scripts/hook-agy-guard-bridge.py").write_text("raise SystemExit(1)")
     refused(why="guards do not work")
