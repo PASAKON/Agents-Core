@@ -13,6 +13,7 @@ A bad value inside a good file is never silent: `load_unique_clip_keywords` logs
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 import logging
@@ -20,7 +21,8 @@ import os
 from pathlib import Path
 import re
 import sys
-from typing import Any, Mapping, Sequence
+import tempfile
+from typing import Any, Iterator, Mapping, Sequence
 import unicodedata
 
 import yaml
@@ -418,20 +420,61 @@ def load_clip_video_ids(store_path: Path | None = None) -> dict[str, Any]:
     }
 
 
+@contextmanager
+def _clip_video_ids_lock(path: Path) -> Iterator[None]:
+    """Exclusive cross-process lock around read-modify-write of `state/clip-video-ids.json`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_suffix(path.suffix + ".lock")
+    fh = open(lock_path, "a+b")
+    try:
+        if fh.tell() == 0:
+            fh.write(b"0")
+            fh.flush()
+        if sys.platform == "win32":
+            import msvcrt
+
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        if sys.platform == "win32":
+            try:
+                import msvcrt
+
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+        fh.close()
+
+
 def _write_clip_video_ids_atomic(path: Path, data: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
     raw = json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    tmp_path: Path | None = None
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f"{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
             fh.write(raw)
-        os.replace(tmp, path)
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, path)
     except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise
 
 
@@ -462,19 +505,83 @@ def record_clip_video_id(
         return {"status": "no_match", "video_id": vid, "channel": ch}
 
     path = Path(store_path) if store_path is not None else DEFAULT_CLIP_VIDEO_IDS_PATH
-    store = load_clip_video_ids(path)
     ts = now_iso or datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
-    if len(all_matches) >= 2 or matched is None:
-        clip_ids = [str(m.get("clip_id") or "") for m in all_matches]
-        keywords = [str(m.get("keyword") or "") for m in all_matches]
-        log.warning(
-            "clip-video-ids conflict channel=%s video_id=%s matches=%s",
-            ch,
-            vid,
-            ",".join(keywords),
-        )
-        conflicts = [
+    with _clip_video_ids_lock(path):
+        store = load_clip_video_ids(path)
+
+        if len(all_matches) >= 2 or matched is None:
+            clip_ids = [str(m.get("clip_id") or "") for m in all_matches]
+            keywords = [str(m.get("keyword") or "") for m in all_matches]
+            log.warning(
+                "clip-video-ids conflict channel=%s video_id=%s matches=%s",
+                ch,
+                vid,
+                ",".join(keywords),
+            )
+            conflicts = [
+                c
+                for c in store["conflicts"]
+                if not (
+                    isinstance(c, Mapping)
+                    and _norm_channel(str(c.get("channel") or "")) == ch
+                    and str(c.get("video_id") or "") == vid
+                )
+            ]
+            conflicts.append({
+                "channel": ch,
+                "video_id": vid,
+                "clip_ids": clip_ids,
+                "keywords": keywords,
+                "reason": "multiple_matches",
+                "seen_at": ts,
+            })
+            store["conflicts"] = conflicts
+            _write_clip_video_ids_atomic(path, store)
+            return {
+                "status": "conflict",
+                "video_id": vid,
+                "channel": ch,
+                "clip_ids": clip_ids,
+                "keywords": keywords,
+            }
+
+        existing = store["by_video_id"].get(vid)
+        if isinstance(existing, Mapping):
+            ex_ch = _norm_channel(str(existing.get("channel") or ""))
+            if ex_ch and ex_ch != ch:
+                log.warning(
+                    "clip-video-ids channel_conflict video_id=%s existing=%s incoming=%s",
+                    vid,
+                    ex_ch,
+                    ch,
+                )
+                return {
+                    "status": "channel_conflict",
+                    "video_id": vid,
+                    "channel": ch,
+                    "existing_channel": ex_ch,
+                }
+            if (
+                ex_ch == ch
+                and str(existing.get("clip_id") or "") == matched["clip_id"]
+                and str(existing.get("keyword") or "") == matched["keyword"]
+            ):
+                return {
+                    "status": "unchanged",
+                    "video_id": vid,
+                    "channel": ch,
+                    "clip_id": matched["clip_id"],
+                    "keyword": matched["keyword"],
+                }
+
+        store["by_video_id"][vid] = {
+            "channel": ch,
+            "clip_id": matched["clip_id"],
+            "keyword": matched["keyword"],
+            "matched_at": ts,
+        }
+        store["conflicts"] = [
             c
             for c in store["conflicts"]
             if not (
@@ -483,76 +590,14 @@ def record_clip_video_id(
                 and str(c.get("video_id") or "") == vid
             )
         ]
-        conflicts.append({
-            "channel": ch,
-            "video_id": vid,
-            "clip_ids": clip_ids,
-            "keywords": keywords,
-            "reason": "multiple_matches",
-            "seen_at": ts,
-        })
-        store["conflicts"] = conflicts
         _write_clip_video_ids_atomic(path, store)
         return {
-            "status": "conflict",
+            "status": "matched",
             "video_id": vid,
             "channel": ch,
-            "clip_ids": clip_ids,
-            "keywords": keywords,
+            "clip_id": matched["clip_id"],
+            "keyword": matched["keyword"],
         }
-
-    existing = store["by_video_id"].get(vid)
-    if isinstance(existing, Mapping):
-        ex_ch = _norm_channel(str(existing.get("channel") or ""))
-        if ex_ch and ex_ch != ch:
-            log.warning(
-                "clip-video-ids channel_conflict video_id=%s existing=%s incoming=%s",
-                vid,
-                ex_ch,
-                ch,
-            )
-            return {
-                "status": "channel_conflict",
-                "video_id": vid,
-                "channel": ch,
-                "existing_channel": ex_ch,
-            }
-        if (
-            ex_ch == ch
-            and str(existing.get("clip_id") or "") == matched["clip_id"]
-            and str(existing.get("keyword") or "") == matched["keyword"]
-        ):
-            return {
-                "status": "unchanged",
-                "video_id": vid,
-                "channel": ch,
-                "clip_id": matched["clip_id"],
-                "keyword": matched["keyword"],
-            }
-
-    store["by_video_id"][vid] = {
-        "channel": ch,
-        "clip_id": matched["clip_id"],
-        "keyword": matched["keyword"],
-        "matched_at": ts,
-    }
-    store["conflicts"] = [
-        c
-        for c in store["conflicts"]
-        if not (
-            isinstance(c, Mapping)
-            and _norm_channel(str(c.get("channel") or "")) == ch
-            and str(c.get("video_id") or "") == vid
-        )
-    ]
-    _write_clip_video_ids_atomic(path, store)
-    return {
-        "status": "matched",
-        "video_id": vid,
-        "channel": ch,
-        "clip_id": matched["clip_id"],
-        "keyword": matched["keyword"],
-    }
 
 
 def lookup_clip_row_by_video_id(

@@ -592,6 +592,9 @@ class Decision:
     unsure: bool = False          # skipped because a human should look: goes on the daily card
     would_dm: bool = False        # a first DM would be sent to this user (keyword or clear interest)
     dm_reason: str = ""           # why: keyword:<term> | interest:<phrase> | no_dm_argumentative:<phrase>
+    clip_id: str = ""             # resolved clip_id from c.item_id (#1464 Part B)
+    clip_topic: str = ""          # one-line clip topic for writer prompt (#1464 Part B)
+    clip_cta: str = ""            # one-line clip CTA for writer prompt (#1464 Part B)
 
 
 def match_keywords(text: str, intents: list[Intent]) -> tuple[Intent, str, int] | None:
@@ -740,6 +743,51 @@ def is_bare_number(text: str) -> bool:
     return bool(chars) and all(ch.isdigit() for ch in chars) and not re.fullmatch(r"5{2,}", "".join(chars))
 
 
+def lookup_clip_context(
+    item_id: str,
+    *,
+    account: str,
+    store_path: Path | None = None,
+    config_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Resolve the clip keyword row for `item_id` strictly within `account` (`#1464` Part B)."""
+    vid = str(item_id or "").strip()
+    if not vid:
+        return None
+    try:
+        from lib import clip_keywords as _ck
+
+        return _ck.lookup_clip_row_by_video_id(
+            vid, channel=account, store_path=store_path, config_path=config_path
+        )
+    except Exception:  # noqa: BLE001 -- fail-safe: missing/corrupt map falls back to existing flow
+        return None
+
+
+def _matches_clip_generic_or_similar(text: str, row: dict[str, Any]) -> str | None:
+    """Match a clip row's `generic_words` or `fuzzy_aliases` (typo-tolerant, digit-strict)."""
+    norm_text = normalize_th(text)
+    if not norm_text:
+        return None
+    terms = list(row.get("generic_words") or ()) + list(row.get("fuzzy_aliases") or ())
+    for raw in terms:
+        word = str(raw or "").strip()
+        if not word:
+            continue
+        nw = normalize_th(word)
+        if not nw:
+            continue
+        if len(nw) < 3:
+            if nw in norm_text:
+                return word
+            continue
+        if keyword_edits(text, word) is not None:
+            return word
+        if not word[-1:].isdigit() and nw in norm_text:
+            return word
+    return None
+
+
 def classify(
     c: Comment,
     *,
@@ -752,6 +800,9 @@ def classify(
     live: bool = False,
     keyword_only: bool = False,
     keyword_allowlist: frozenset[str] = frozenset(),
+    clip_row: dict[str, Any] | None = None,
+    clip_video_ids_path: Path | None = None,
+    keywords_yaml: Path | None = None,
 ) -> Decision:
     def skip(reason: str, unsure: bool = False) -> Decision:
         return Decision(c, "skipped", reason, unsure=unsure)
@@ -780,6 +831,17 @@ def classify(
         return skip("spam_or_link")
     if ABUSE_RE.search(c.text):
         return skip("abuse")
+    resolved_row = clip_row
+    if resolved_row is None and c.item_id:
+        resolved_row = lookup_clip_context(
+            c.item_id,
+            account=account,
+            store_path=clip_video_ids_path,
+            config_path=keywords_yaml,
+        )
+    row_clip_id = str((resolved_row or {}).get("clip_id") or "")
+    row_topic = str((resolved_row or {}).get("topic") or "")
+    row_cta = str((resolved_row or {}).get("cta") or "")
     hit = match_keywords(c.text, intents_in_scope(reg, clip, approved, live=False))
     if not hit and is_bare_number(c.text):
         return skip("bare_number")
@@ -808,17 +870,42 @@ def classify(
                 return skip(f"keyword_fuzzy_blocked:{term}")
             return Decision(c, "keyword", f"matched {term!r} (edits=0; allowlisted)",
                             intent=it.name, term=term, edits=0, would_dm=False,
-                            dm_reason="keyword_only_no_dm")
+                            dm_reason="keyword_only_no_dm",
+                            clip_id=row_clip_id, clip_topic=row_topic, clip_cta=row_cta)
         argues = is_argumentative(c.text)
         return Decision(c, "keyword", f"matched {term!r} (edits={edits})" + (f"; argues:{argues}" if argues else ""),
                         intent=it.name, term=term, edits=edits, would_dm=not argues,
-                        dm_reason=f"no_dm_argumentative:{argues}" if argues else f"keyword:{term}")
+                        dm_reason=f"no_dm_argumentative:{argues}" if argues else f"keyword:{term}",
+                        clip_id=row_clip_id, clip_topic=row_topic, clip_cta=row_cta)
     if keyword_only:
         return skip("keyword_only")
+    # Rule 2 (#1464 Part B): general/similar/misspelt word under a known clip uses that clip's CTA row.
+    if resolved_row is not None:
+        clip_word = _matches_clip_generic_or_similar(c.text, resolved_row) or shows_interest(c.text)
+        if clip_word:
+            argues = is_argumentative(c.text)
+            return Decision(
+                c,
+                "general",
+                f"clip_cta:{row_clip_id}:{clip_word}",
+                intent=str(resolved_row.get("intent") or ""),
+                term=str(resolved_row.get("keyword") or ""),
+                would_dm=not argues,
+                dm_reason=(
+                    f"no_dm_argumentative:{argues}"
+                    if argues
+                    else f"clip_cta:{row_clip_id}:{clip_word}"
+                ),
+                clip_id=row_clip_id,
+                clip_topic=row_topic,
+                clip_cta=row_cta,
+            )
     phrase = shows_interest(c.text)
     if phrase:
-        return Decision(c, "general", "no keyword; clear interest", would_dm=True, dm_reason=f"interest:{phrase}")
-    return Decision(c, "general", "no keyword")
+        return Decision(c, "general", "no keyword; clear interest", would_dm=True, dm_reason=f"interest:{phrase}",
+                        clip_id=row_clip_id, clip_topic=row_topic, clip_cta=row_cta)
+    return Decision(c, "general", "no keyword",
+                    clip_id=row_clip_id, clip_topic=row_topic, clip_cta=row_cta)
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════
@@ -1304,6 +1391,7 @@ SYSTEM_PROMPT = (
     "ห้ามพูดเรื่องเงิน การโอน หรือผลตอบแทน ใช้อีโมจิได้ไม่เกิน 1 ตัว ความยาวไม่เกิน 120 ตัวอักษร\n"
     "ถ้า kind=keyword: ชวนให้ทัก inbox (เขียนคำว่า inbox) และบอกขั้นต่อไปของ intent นั้นแบบสั้นๆ ห้ามใส่เนื้อหาที่อยู่ในกล่อง inbox\n"
     "ถ้า kind=general: ตอบสั้นๆ เป็นกลาง มีเหตุผล เห็นอกเห็นใจถ้าเขาขาดทุน ไม่ขายของ ไม่ชวนทัก inbox\n"
+    "ถ้ามี clip_topic หรือ clip_cta ให้ยึดหัวข้อและคำชวนของคลิปนั้นเป็นหลัก ห้ามสัญญาสิ่งอื่นที่ไม่อยู่ใน clip_cta\n"
     "ถ้าคอมเมนต์เป็นการด่า ข่าวการเมือง/ตัวบุคคล ข้อกล่าวหา หรือคุณไม่แน่ใจ ให้ action=unsure\n"
     "ห้ามเดา: คำถามข้อเท็จจริงเรื่องโบรกเกอร์ พาร์ทเนอร์ เงินคืน บัญชี ค่าธรรมเนียม หรือเงื่อนไข ที่ไม่มีคำตอบในคำสั่งนี้ "
     "ให้ action=unsure ห้ามตอบจากความรู้ทั่วไป\n"
@@ -1353,13 +1441,17 @@ class ModelWriter:
                 float(u.get("completion_tokens") or 0) * EST_USD_PER_M_OUT) / 1_000_000 or EST_CALL_USD
 
     def write(self, kind: str, c: Comment, *, intent: str = "", clip_title: str = "", avoid: list[str] | None = None,
-              feedback: str = "", **_: Any) -> Written:
+              feedback: str = "", clip_topic: str = "", clip_cta: str = "", **_: Any) -> Written:
         if self.spent + EST_CALL_USD > self.max_usd:
             raise BudgetExhausted(f"model budget ${self.max_usd:.4f} reached (spent ${self.spent:.5f})")
         if self.failures >= 3:
             raise BudgetExhausted("model failed 3 calls in a row; templates take over")
-        user = {"kind": kind, "intent": intent, "clip_title": clip_title, "comment": c.text[:300],
-                "avoid": (avoid or [])[-8:]}
+        user: dict[str, Any] = {"kind": kind, "intent": intent, "clip_title": clip_title, "comment": c.text[:300],
+                                "avoid": (avoid or [])[-8:]}
+        if clip_topic:
+            user["clip_topic"] = clip_topic[:200]
+        if clip_cta:
+            user["clip_cta"] = clip_cta[:300]
         if feedback:
             user["fix_these_problems"] = feedback
         body = {"model": self.model, "temperature": 0.9, "max_tokens": 700, "usage": {"include": True},
@@ -1412,6 +1504,7 @@ GOB_G_COMMENT_SYSTEM_PROMPT = (
     "9) ห้ามเดาเด็ดขาด: คำถามข้อเท็จจริงเรื่องโบรกเกอร์ พาร์ทเนอร์ เงินคืน บัญชี ค่าธรรมเนียม หรือเงื่อนไข ที่ไม่มีคำตอบในความรู้ที่ถูกสอนไว้ในคำสั่งนี้ "
     "ให้ action=unsure เพื่อส่งต่อให้คนตอบ ห้ามตอบจากความรู้ทั่วไป (ยกเว้น kind=keyword ที่ชวนทัก inbox โดยไม่ตอบข้อเท็จจริง)\n"
     "8) ห้ามเขียนข้อความซ้ำหรือคล้ายกับรายการ avoid และหากมี fix_these_problems ให้แก้จุดที่ถูกแจ้งเตือนทันที\n"
+    "10) ถ้ามี clip_topic หรือ clip_cta ให้ยึดหัวข้อและคำชวนของคลิปนั้นเป็นหลัก ห้ามสัญญาสิ่งที่ไม่อยู่ใน clip_cta และต้องผ่านกฎข้อ 6\n"
     'ตอบเป็น JSON ออบเจกต์เดียวเท่านั้น: {"analysis":"วิเคราะห์สั้นๆ","action":"reply|skip|unsure","reply":"ข้อความตอบคอมเมนต์"}'
 )
 
@@ -1481,7 +1574,7 @@ class GeminiWriter:
         return est or 0.0005
 
     def write(self, kind: str, c: Comment, *, intent: str = "", clip_title: str = "", avoid: list[str] | None = None,
-              feedback: str = "", **_: Any) -> Written:
+              feedback: str = "", clip_topic: str = "", clip_cta: str = "", **_: Any) -> Written:
         if self.spent + 0.0005 > self.max_usd:
             raise BudgetExhausted(f"gemini budget ${self.max_usd:.4f} reached (spent ${self.spent:.5f})")
         if self.failures >= 3:
@@ -1494,6 +1587,10 @@ class GeminiWriter:
             "comment": c.text[:300],
             "avoid": (avoid or [])[-10:],
         }
+        if clip_topic:
+            user["clip_topic"] = clip_topic[:200]
+        if clip_cta:
+            user["clip_cta"] = clip_cta[:300]
         if feedback:
             user["fix_these_problems"] = feedback
         gen_cfg: dict[str, Any] = {
@@ -1586,10 +1683,24 @@ class LunarAgnoCommentWriter:
         clip_title: str = "",
         avoid: list[str] | None = None,
         feedback: str = "",
+        clip_topic: str = "",
+        clip_cta: str = "",
         **kw: Any,
     ) -> Written:
         if self.spent + 0.0005 > self.max_usd:
             raise BudgetExhausted(f"lunar_agno budget ${self.max_usd:.4f} reached")
+        meta: dict[str, Any] = {
+            "kind": kind,
+            "intent": intent,
+            "clip_title": (clip_title or c.item_desc or "")[:240],
+            "avoid": (avoid or [])[-10:],
+            "needs_inbox": kind == "keyword",
+            "feedback": feedback,
+        }
+        if clip_topic:
+            meta["clip_topic"] = clip_topic[:200]
+        if clip_cta:
+            meta["clip_cta"] = clip_cta[:300]
         payload = {
             "channel": "bl_tiktok_comment",
             "customer_id": str(getattr(c, "comment_id", "") or c.author or "commenter")[:120],
@@ -1597,14 +1708,7 @@ class LunarAgnoCommentWriter:
             "message": (c.text or "").strip()[:400] or "-",
             "deliver_via_winbox": False,
             "dry_run_escalation": True,
-            "metadata": {
-                "kind": kind,
-                "intent": intent,
-                "clip_title": (clip_title or c.item_desc or "")[:240],
-                "avoid": (avoid or [])[-10:],
-                "needs_inbox": kind == "keyword",
-                "feedback": feedback,
-            },
+            "metadata": meta,
         }
         try:
             resp = self._transport(
@@ -1622,6 +1726,8 @@ class LunarAgnoCommentWriter:
                     clip_title=clip_title,
                     avoid=avoid,
                     feedback=feedback,
+                    clip_topic=clip_topic,
+                    clip_cta=clip_cta,
                     **kw,
                 )
             raise
@@ -1685,11 +1791,12 @@ class HybridGobGWriter:
         return self.gemini_writer.spent
 
     def write(self, kind: str, c: Comment, *, intent: str = "", clip_title: str = "", avoid: list[str] | None = None,
-              feedback: str = "", **kw: Any) -> Written:
+              feedback: str = "", clip_topic: str = "", clip_cta: str = "", **kw: Any) -> Written:
         if kind == "keyword" and not is_argumentative(c.text):
             return self.keyword_writer.write(kind, c, intent=intent, avoid=avoid, **kw)
         return self.gemini_writer.write(
-            kind, c, intent=intent, clip_title=clip_title, avoid=avoid, feedback=feedback, **kw
+            kind, c, intent=intent, clip_title=clip_title, avoid=avoid, feedback=feedback,
+            clip_topic=clip_topic, clip_cta=clip_cta, **kw
         )
 
 
@@ -1787,7 +1894,11 @@ def make_reply(
     w = Written("", "unsure", "no_attempt")
     for attempt in range(eff_attempts + (0 if no_general_fallback else 3)):
         try:
-            w = use.write(kind, d.comment, intent=d.intent, clip_title=clip_title, avoid=avoid, feedback=feedback)
+            if d.clip_topic or d.clip_cta:
+                w = use.write(kind, d.comment, intent=d.intent, clip_title=clip_title, avoid=avoid,
+                              feedback=feedback, clip_topic=d.clip_topic, clip_cta=d.clip_cta)
+            else:
+                w = use.write(kind, d.comment, intent=d.intent, clip_title=clip_title, avoid=avoid, feedback=feedback)
         except (BudgetExhausted, RuntimeError) as exc:
             if no_general_fallback:
                 return Written("", "unsure", f"gemini_unavailable:{exc}", getattr(writer, "name", "gemini"), spent)
@@ -2375,6 +2486,14 @@ def _start_hard_stop(budget: RunBudget, lock_key: str, use_home_lock: bool) -> t
 def _is_page_error(exc: BaseException) -> bool:
     """Playwright's own errors (page.goto / inner_text timeouts, a closed target)."""
     return type(exc).__module__.startswith("playwright")
+
+
+def _is_goto_timeout(exc: BaseException) -> bool:
+    """True for builtin or Playwright `TimeoutError` raised by `Page.goto`."""
+    if isinstance(exc, TimeoutError) or type(exc).__name__ == "TimeoutError":
+        return True
+    msg = str(exc).lower()
+    return "timeout" in msg and "page.goto" in msg
 
 
 def _page_error_line(exc: BaseException) -> str:
@@ -3916,11 +4035,22 @@ class StudioDriver:
         if not _ITEM_ID_RE.fullmatch(c.item_id or ""):
             raise StepFailed("open the reply composer on the video surface: this comment has no usable item id "
                              "(the page's own response names none)")
+        target_url = VIDEO_COMMENT_URL.format(item_id=c.item_id)
         try:
-            self.page.goto(VIDEO_COMMENT_URL.format(item_id=c.item_id), wait_until="domcontentloaded")
+            self.page.goto(target_url, wait_until="domcontentloaded")
         except Exception as exc:                        # a refused or timed-out load is a failed STEP, not a crash
-            raise StepFailed(f"open the reply composer on the video surface: the page would not load "
-                             f"({type(exc).__name__})") from exc
+            if _is_goto_timeout(exc) and (self.can_retry is None or self.can_retry()):
+                self._wait(500, 1000)
+                try:
+                    self.page.goto(target_url, wait_until="domcontentloaded")
+                except Exception as exc2:
+                    raise StepFailed(
+                        f"open the reply composer on the video surface: the page would not load "
+                        f"({type(exc2).__name__})"
+                    ) from exc2
+            else:
+                raise StepFailed(f"open the reply composer on the video surface: the page would not load "
+                                 f"({type(exc).__name__})") from exc
         self._expected_url = self.page.url
         self._wait(3500, 5200)
         self._guard_page()
@@ -4479,9 +4609,10 @@ class StudioDriver:
             self._wait(3500, 5200)
             self._guard_page()
         except Exception as exc:
-            if not _is_page_error(exc) or (self.can_retry is not None and not self.can_retry()):
+            if not (_is_page_error(exc) or _is_goto_timeout(exc)) or (self.can_retry is not None and not self.can_retry()):
                 raise
             self._responses.clear()           # one more try: a loaded server is often just slow once
+            self._wait(500, 1000)
             self.page.goto(STUDIO_COMMENT_URL, wait_until="domcontentloaded")
             self._wait(3500, 5200)
             self._guard_page()
