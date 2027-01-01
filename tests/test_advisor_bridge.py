@@ -273,14 +273,14 @@ def test_circuit_breaker_max_auto_rounds_and_window_reset(tmp_path: Path) -> Non
     assert by_id["d3"]["circuit_breaker"] == "downgraded_max_auto_rounds_2"
     assert "/silent/" in by_id["d3"]["local_path"]
 
-    # Explicit round: 3 downgrades to SILENT even for a brand-new topic T002.
+    # Explicit round: 3 on a brand-new topic T002 wakes normally (round metadata only; cap is unanswered wakes in 6h).
     ok2, s2, w2 = _run_batch([
-        ("d4", "WAKE_20261230_T002-over.md", b"---\ntopic: T002\nround: 3\n---\nloop"),
+        ("d4", "WAKE_20261230_T002-over.md", b"---\ntopic: T002\nround: 3\n---\nround 3 fresh topic"),
     ], t0 + 60.0)
-    assert ok2 is True and w2 == []
-    assert s2["ingested"][0]["mode"] == "SILENT"
-    assert s2["ingested"][0]["circuit_breaker"] == "downgraded_max_auto_rounds_2"
-    assert "/silent/" in s2["ingested"][0]["local_path"]
+    assert ok2 is True and len(w2) == 1
+    assert s2["ingested"][0]["mode"] == "WAKE"
+    assert s2["ingested"][0]["round"] == 3
+    assert "circuit_breaker" not in s2["ingested"][0]
 
     # After > 6h, T001 window resets and wakes again.
     ok3, s3, w3 = _run_batch([

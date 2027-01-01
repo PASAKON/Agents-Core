@@ -121,7 +121,7 @@ FOLDER_META_FIELDS = "id,name,mimeType,shared,owners(me),permissions(type,role)"
 
 _CLOSE_TAG_RE = re.compile(r"</\s*external-advisor-data", re.IGNORECASE)
 _FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
-_TOPIC_ID_RE = re.compile(r"(?<![A-Za-z0-9])(T\d{3,4})(?![A-Za-z0-9])", re.IGNORECASE)
+_TOPIC_ID_RE = re.compile(r"(?<![A-Za-z0-9])([TD]\d{3,4})(?![A-Za-z0-9])", re.IGNORECASE)
 _ROUND_INT_RE = re.compile(r"\A\d+\Z")
 _SLUG_BAD_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _SOMPONG_USER = "sompong"
@@ -442,17 +442,28 @@ def _atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o640, sompong_o
 
 def load_state(state_path: Path = STATE_PATH) -> dict[str, Any]:
     if not state_path.is_file():
-        return {"processed_ids": {}, "org_brief_doc_id": DEFAULT_ORG_BRIEF_DOC_ID, "topic_wake_history": {}}
+        return {
+            "processed_ids": {},
+            "org_brief_doc_id": DEFAULT_ORG_BRIEF_DOC_ID,
+            "topic_wake_history": {},
+            "topic_breaker_notified": {},
+        }
     try:
         raw = json.loads(state_path.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
             raw.setdefault("processed_ids", {})
             raw.setdefault("org_brief_doc_id", DEFAULT_ORG_BRIEF_DOC_ID)
             raw.setdefault("topic_wake_history", {})
+            raw.setdefault("topic_breaker_notified", {})
             return raw
     except (OSError, ValueError):
         pass
-    return {"processed_ids": {}, "org_brief_doc_id": DEFAULT_ORG_BRIEF_DOC_ID, "topic_wake_history": {}}
+    return {
+        "processed_ids": {},
+        "org_brief_doc_id": DEFAULT_ORG_BRIEF_DOC_ID,
+        "topic_wake_history": {},
+        "topic_breaker_notified": {},
+    }
 
 
 def save_state(state: dict[str, Any], state_path: Path = STATE_PATH) -> None:
@@ -836,6 +847,7 @@ def cmd_poll(
     cold_start: bool | None = None,
     sender=None,
     waker=None,
+    defer_wakes: list[tuple[str, str, Path, str, dict[str, Any]]] | None = None,
     now_ts: float | None = None,
     dry_run: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
@@ -890,8 +902,19 @@ def cmd_poll(
                 if isinstance(t, (int, float)) and not isinstance(t, bool) and float(t) >= cutoff
             ]
             if kept:
-                topic_wakes[str(tkey)] = kept
+                m_code = _TOPIC_ID_RE.search(str(tkey))
+                norm_key = m_code.group(1).upper() if m_code else str(tkey)
+                topic_wakes.setdefault(norm_key, []).extend(kept)
     state["topic_wake_history"] = topic_wakes
+    raw_notified = state.setdefault("topic_breaker_notified", {})
+    breaker_notified: dict[str, float] = {}
+    if isinstance(raw_notified, dict):
+        for tkey, stamp in raw_notified.items():
+            if isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and float(stamp) >= cutoff:
+                m_code = _TOPIC_ID_RE.search(str(tkey))
+                norm_key = m_code.group(1).upper() if m_code else str(tkey)
+                breaker_notified[norm_key] = max(breaker_notified.get(norm_key, float(stamp)), float(stamp))
+    state["topic_breaker_notified"] = breaker_notified
     if not dry_run:
         _ensure_dir_safe(inbox_dir, "INBOX_DIR")
         _ensure_dir_safe(inbox_dir / "wake", "INBOX_DIR/wake")
@@ -963,17 +986,20 @@ def cmd_poll(
         round_num = extract_round_num(fm)
         mode, subdir = route_mode(name)
         circuit_breaker: str | None = None
+        send_breaker_notice = False
         if mode == "WAKE":
-            over_round = round_num is not None and round_num > MAX_AUTO_ROUNDS
             over_window = topic_key is not None and len(topic_wakes.get(topic_key, [])) >= MAX_AUTO_ROUNDS
-            if over_round or over_window:
+            if over_window:
                 mode = "SILENT"
                 subdir = "silent"
                 circuit_breaker = "downgraded_max_auto_rounds_2"
+                if topic_key is not None and topic_key not in breaker_notified:
+                    send_breaker_notice = True
 
         local_name = safe_local_filename(name, fid)
         local_path = inbox_dir / subdir / local_name
 
+        breaker_notice_queued = False
         if not dry_run:
             # Persist locally, record state, and archive on Drive BEFORE waking
             # so a timeout/crash during wake never re-delivers the same doc.
@@ -981,6 +1007,8 @@ def cmd_poll(
             processed[fid] = modified
             if mode == "WAKE" and topic_key is not None:
                 topic_wakes.setdefault(topic_key, []).append(ts_now)
+            if send_breaker_notice and topic_key is not None:
+                breaker_notified[topic_key] = ts_now
             save_state(state, state_path)
             drv.api(
                 f"{drv.DRIVE_FILES}/{fid}",
@@ -1007,6 +1035,20 @@ def cmd_poll(
             if mode == "WAKE":
                 pending_wakes.append((fid, name, local_path, text, lat_rec))
             else:
+                if send_breaker_notice and sender is None:
+                    clean_title = re.sub(r"[\r\n]+", " ", name).strip()
+                    try:
+                        breaker_notice_queued = bool(
+                            default_coo_sender(
+                                f"[Advisor CIRCUIT-BREAKER] {clean_title[:64]}",
+                                f"Circuit breaker ({MAX_AUTO_ROUNDS} unanswered wakes in 6h on {topic_key}) "
+                                f"routed {name} ({fid}) to silent/: {local_path}",
+                                f"advisor-cb-{fid[:20]}",
+                                do_wake=False,
+                            )
+                        )
+                    except Exception as exc:  # noqa: BLE001 -- never break poll on breaker notice
+                        print(f"advisor_bridge: breaker notice skipped: {type(exc).__name__}", file=sys.stderr)
                 lat_rec.pop("_t1_archived_ts", None)
                 _safe_append_latency(log_path, lat_rec)
 
@@ -1017,6 +1059,7 @@ def cmd_poll(
             rec["round"] = round_num
         if circuit_breaker is not None:
             rec["circuit_breaker"] = circuit_breaker
+            rec["breaker_notice_queued"] = breaker_notice_queued
         summary["ingested"].append(rec)
 
     if not dry_run and pending_wakes:
@@ -1027,17 +1070,20 @@ def cmd_poll(
                 sender(f"[Advisor WAKE] {clean_title[:72]}", body, f"advisor-{fid[:20]}")
             else:
                 default_coo_sender(f"[Advisor WAKE] {clean_title[:72]}", body, f"advisor-{fid[:20]}", do_wake=False)
-        if sender is not None:
-            if waker is not None:
-                waker()
+        if defer_wakes is not None:
+            defer_wakes.extend(pending_wakes)
         else:
-            (waker or default_coo_waker)()
-        t2_done = time.time()
-        for _fid, _name, _local_path, _text, lat_rec in pending_wakes:
-            t1_arch = float(lat_rec.pop("_t1_archived_ts"))
-            lat_rec["t2_wake_done_utc"] = _iso_utc_ts(t2_done)
-            lat_rec["wake_ms"] = round(max(0.0, (t2_done - t1_arch) * 1000.0), 1)
-            _safe_append_latency(log_path, lat_rec)
+            if sender is not None:
+                if waker is not None:
+                    waker()
+            else:
+                (waker or default_coo_waker)()
+            t2_done = time.time()
+            for _fid, _name, _local_path, _text, lat_rec in pending_wakes:
+                t1_arch = float(lat_rec.pop("_t1_archived_ts"))
+                lat_rec["t2_wake_done_utc"] = _iso_utc_ts(t2_done)
+                lat_rec["wake_ms"] = round(max(0.0, (t2_done - t1_arch) * 1000.0), 1)
+                _safe_append_latency(log_path, lat_rec)
 
     if not dry_run and cold_start is None:
         _WARM_TICK_DONE = True
@@ -1111,6 +1157,8 @@ def cmd_poll_loop(
                 iterations += 1
                 is_cold = not _WARM_TICK_DONE
                 had_transient_error = False
+                deferred_wakes: list[tuple[str, str, Path, str, dict[str, Any]]] = []
+                log_path = _resolve_latency_log_path(state_path, latency_log_path)
                 try:
                     with _try_flock(tick_lock_path, timeout_s=tick_lock_timeout_s) as tick_locked:
                         if not tick_locked:
@@ -1129,6 +1177,7 @@ def cmd_poll_loop(
                                 cold_start=is_cold,
                                 sender=sender,
                                 waker=waker,
+                                defer_wakes=deferred_wakes,
                                 dry_run=False,
                             )
                             _WARM_TICK_DONE = True
@@ -1145,6 +1194,23 @@ def cmd_poll_loop(
                     errors_total += 1
                     cache.invalidate()
                     print(f"advisor_bridge: poll-loop tick error: {type(exc).__name__}", file=sys.stderr)
+
+                if deferred_wakes:
+                    # Release tick_lock_path BEFORE running Paseo wake so outbox pushes never starve.
+                    try:
+                        if sender is not None:
+                            if waker is not None:
+                                waker()
+                        else:
+                            (waker or default_coo_waker)()
+                    except Exception as exc:  # noqa: BLE001 -- letters already durable on disk
+                        print(f"advisor_bridge: deferred wake error: {type(exc).__name__}", file=sys.stderr)
+                    t2_done = time.time()
+                    for _fid, _name, _local_path, _text, lat_rec in deferred_wakes:
+                        t1_arch = float(lat_rec.pop("_t1_archived_ts"))
+                        lat_rec["t2_wake_done_utc"] = _iso_utc_ts(t2_done)
+                        lat_rec["wake_ms"] = round(max(0.0, (t2_done - t1_arch) * 1000.0), 1)
+                        _safe_append_latency(log_path, lat_rec)
 
                 if had_transient_error:
                     sleep_dur = backoff_s
@@ -1271,6 +1337,28 @@ def cmd_push_outbox(
                         "audience": aud,
                     }
                     fm = parse_frontmatter(raw.decode("utf-8", errors="replace").lstrip("\ufeff"))
+                    out_topic = extract_topic_key(fm, entry.name)
+                    out_code = _extract_topic_code(fm, entry.name)
+                    if out_topic or out_code:
+                        def _matches_topic(k: str) -> bool:
+                            if out_topic and k == out_topic:
+                                return True
+                            if out_code:
+                                m = _TOPIC_ID_RE.search(k)
+                                if m and m.group(1).upper() == out_code:
+                                    return True
+                            return False
+
+                        cleared = False
+                        for bucket_name in ("topic_wake_history", "topic_breaker_notified"):
+                            bucket = state.get(bucket_name)
+                            if not isinstance(bucket, dict):
+                                continue
+                            for k in [k for k in list(bucket.keys()) if _matches_topic(str(k))]:
+                                bucket.pop(k, None)
+                                cleared = True
+                        if cleared:
+                            save_state(state, state_path)
                     if _is_truthy_bool(fm.get("wake_advisor")):
                         topic_code = _extract_topic_code(fm, entry.name) or "UPDATE"
                         try:
