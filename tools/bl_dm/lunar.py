@@ -1287,6 +1287,7 @@ def _clip_keyword_decision(
                 not asked_acct
                 and "account_number" not in expected_inputs
                 and not _extract_mt5_id(typed_peer_text)
+                and not UNKNOWN_LONG_NUMBER_RE.fullmatch(typed_peer_text)
             ):
                 return LunarDecision(
                     action="skip",
