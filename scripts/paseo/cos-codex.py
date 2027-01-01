@@ -579,22 +579,28 @@ def run_filtered(cmd: list[str], filt: CosCodexFilter) -> int:
         sig = getattr(signal, sig_name, None)
         if sig is not None:
             signal.signal(sig, _forward_sig)
-    lock = threading.Lock()
+    to_child, to_client = threading.Lock(), threading.Lock()
 
     def write(out, data) -> None:
         if data is not None:
-            with lock:
+            with to_child if out is child.stdin else to_client:
                 out.write(data if isinstance(data, bytes) else json.dumps(data).encode("utf-8") + b"\n")
                 out.flush()
+
+    open_requests = codex_mode.OpenRequests(lambda reply: write(sys.stdout.buffer, reply), codex_mode.CONTROL_TIMEOUT_S)
+    client_left = threading.Event()
 
     def feed() -> None:
         try:
             for line in sys.stdin.buffer:
+                line = codex_mode.clamp_paseo_request(line)
                 out, reply = filt.to_agent(line)
                 if reply is not None:
                     write(sys.stdout.buffer, reply)
                 if out is not None:
+                    open_requests.add(out)
                     write(child.stdin, out)
+            client_left.set()
             child.stdin.close()
         except OSError:
             pass
@@ -602,13 +608,24 @@ def run_filtered(cmd: list[str], filt: CosCodexFilter) -> int:
     threading.Thread(target=feed, daemon=True).start()
     try:
         for line in child.stdout:
+            try:
+                msg = json.loads(line)
+                mid = msg.get("id") if isinstance(msg, dict) and "method" not in msg else None
+            except (ValueError, UnicodeDecodeError):
+                mid = None
+            if isinstance(mid, (int, str)) and not isinstance(mid, bool) and not open_requests.answered(mid):
+                continue
             out, reply = filt.from_agent(line)
             if reply is not None:
-                write(child.stdin, reply)
+                try:
+                    write(child.stdin, reply)
+                except (OSError, ValueError):
+                    pass
             if out is not None:
                 write(sys.stdout.buffer, out)
     except OSError:
         pass
+    open_requests.end(tell=not client_left.is_set())
     return child.wait()
 
 

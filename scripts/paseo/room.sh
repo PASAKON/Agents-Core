@@ -38,23 +38,9 @@ room_limit() {
   ROOM+=(--)
 }
 
-# latest_model <claude's arguments>: sets ARGS to them, with the newest model of the same family.
-# Paseo keeps the model a chat was started with and names it again each time the chat opens, and its own list
-# is older than the newest release. claude's aliases follow each release. Any other model stays as it is,
-# and claude ends with an error for one it does not know.
+# latest_model <claude's arguments>: preserves explicit User model selections in Paseo 0.22+ (Q-20270101-1325-021b).
+# Earlier Paseo releases lacked Opus 5.6 / Sonnet 5.6 / Haiku 5.5 in their manifest; Paseo 0.22.4+ and Claude Code 2.1.354+
+# carry the full catalog, so any model the User picks in Paseo UI is passed through verbatim.
 latest_model() {
-  ARGS=()
-  local a prev="" flag value
-  for a in "$@"; do
-    flag="" value=""
-    case "$a" in --model=*) flag=--model= value="${a#--model=}" ;; esac
-    if [ "$prev" = --model ]; then value="$a"; fi
-    prev="$a"
-    case "$value" in
-      claude-opus-*) a="${flag}opus[1m]" ;;
-      claude-sonnet-*) a="${flag}sonnet" ;;
-      claude-haiku-*) a="${flag}haiku" ;;
-    esac
-    ARGS+=("$a")
-  done
+  ARGS=("$@")
 }

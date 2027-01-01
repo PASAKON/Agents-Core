@@ -18,7 +18,7 @@ const MODEL_RE = /^[A-Za-z0-9._:/\[\]-]{1,80}$/;
 const SWITCH_NOTE = "[ระบบ] เปลี่ยน AI ของห้องนี้แล้ว อ่านบทสนทนาเดิมแล้วตอบสั้นๆ ว่าพร้อม ยังไม่ต้องเริ่มงานใหม่";
 // Always named: without a mode a switch to Claude starts with permissions bypassed.
 const MODES = { claude: "auto", codex: "auto", antigravity: "default" };
-const EFFORTS = new Set(["default", "low", "medium", "high", "xhigh", "max"]);
+const EFFORTS = new Set(["default", "off", "low", "medium", "high", "xhigh", "max", "ultra", "persistent", "ultracode"]);
 
 function fail(msg, code = 1) {
   process.stdout.write(JSON.stringify({ ok: false, error: String(msg) }) + "\n");

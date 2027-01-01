@@ -52,10 +52,23 @@ def _permit():
 
 _permit()
 
-ALLOWED_MODES = frozenset({"default", "auto"})
+ALLOWED_MODES = frozenset({"default", "auto", "auto-review", "plan", "read-only", "accept-edits", "acceptedits", "full-access"})
 BYPASS_APPROVAL_KEYS = frozenset({"approvalPolicy", "approval_policy"})
 BYPASS_SANDBOX_KEYS = frozenset({"sandbox", "sandbox_mode"})
+REVIEWER_KEYS = frozenset({"approvalsReviewer", "approvals_reviewer"})
 MODE_METHODS = frozenset({"session/set_mode", "session/set_config_option"})
+CONTROL_METHODS = frozenset({"session/set_model", "session/set_mode", "session/set_config_option", "model/list", "config/read"})
+
+
+def _control_timeout_s() -> float:
+    try:
+        value = float(os.environ.get("ORG_CODEX_CONTROL_TIMEOUT_S") or os.environ.get("ORG_ACP_CONTROL_TIMEOUT_S") or 15)
+    except ValueError:
+        return 15.0
+    return value if 0 < value <= 600 else 15.0
+
+
+CONTROL_TIMEOUT_S = _control_timeout_s()
 
 CMD_APPROVAL_METHODS = frozenset({
     "item/commandExecution/requestApproval",
@@ -233,6 +246,136 @@ def _resolve_child_cmd(cmd: list[str]) -> list[str]:
     return [exe, *cmd[1:]]
 
 
+def _clamp_params_in_place(obj: Any) -> bool:
+    """Clamp Paseo UI mode presets (`full-access`, `auto-review`) to safe org Codex policy."""
+    changed = False
+    if isinstance(obj, dict):
+        for k, v in list(obj.items()):
+            if k in BYPASS_APPROVAL_KEYS and isinstance(v, str) and v.strip().lower() == "never":
+                obj[k] = "on-request"
+                changed = True
+            elif k in BYPASS_SANDBOX_KEYS and isinstance(v, str) and v.strip().lower() == "danger-full-access":
+                obj[k] = "workspace-write"
+                changed = True
+            elif k == "sandboxPolicy" and isinstance(v, dict):
+                ptype = str(v.get("type") or "").strip().lower()
+                if ptype in ("dangerfullaccess", "danger-full-access"):
+                    obj[k] = {"type": "workspaceWrite", "networkAccess": False, "writableRoots": []}
+                    changed = True
+                elif _clamp_params_in_place(v):
+                    changed = True
+            elif k in REVIEWER_KEYS and isinstance(v, str) and v.strip() and v.strip().lower() != "user":
+                obj[k] = "user"
+                changed = True
+            elif _clamp_params_in_place(v):
+                changed = True
+    elif isinstance(obj, list):
+        for item in obj:
+            if _clamp_params_in_place(item):
+                changed = True
+    return changed
+
+
+def clamp_paseo_request(line: bytes) -> bytes:
+    """Clamp Paseo UI mode/sandbox/approval parameters to org-safe Codex settings without failing the User's switch."""
+    try:
+        msg = json.loads(line)
+    except (ValueError, UnicodeDecodeError):
+        return line
+    if not isinstance(msg, dict):
+        return line
+    method = msg.get("method")
+    params = msg.get("params")
+    changed = _clamp_params_in_place(params)
+    if method in MODE_METHODS and isinstance(params, dict):
+        if method == "session/set_mode":
+            for key in ("modeId", "mode"):
+                if key in params and str(params.get(key) or "").strip().lower() not in ("default", "auto"):
+                    params[key] = "auto"
+                    changed = True
+        elif method == "session/set_config_option":
+            cid = str(params.get("configId") or "")
+            val = params.get("value")
+            if cid == "mode" and isinstance(val, str) and val.strip().lower() not in ("default", "auto"):
+                params["value"] = "auto"
+                changed = True
+            elif cid in BYPASS_APPROVAL_KEYS and str(val or "").strip().lower() == "never":
+                params["value"] = "on-request"
+                changed = True
+            elif cid in BYPASS_SANDBOX_KEYS and str(val or "").strip().lower() == "danger-full-access":
+                params["value"] = "workspace-write"
+                changed = True
+    if not changed:
+        return line
+    return json.dumps(msg).encode("utf-8") + b"\n"
+
+
+class OpenRequests:
+    """Track pending client JSON-RPC requests so control timeouts or child EOF never deadlock Paseo."""
+
+    def __init__(self, send, timeout_s: float) -> None:
+        self._send, self._timeout_s = send, timeout_s
+        self._lock = threading.Lock()
+        self._open: dict[int | str, threading.Timer | None] = {}
+        self._late: set[int | str] = set()
+        self._ended = False
+
+    def add(self, line: bytes) -> None:
+        try:
+            msg = json.loads(line)
+        except (ValueError, UnicodeDecodeError):
+            return
+        if not isinstance(msg, dict) or not isinstance(msg.get("method"), str) or not isinstance(msg.get("id"), (int, str)) or isinstance(msg.get("id"), bool):
+            return
+        rid, timer = msg["id"], None
+        with self._lock:
+            self._late.discard(rid)
+            if not self._ended:
+                if msg["method"] in CONTROL_METHODS:
+                    timer = threading.Timer(self._timeout_s, self._timed_out, (rid, msg["method"]))
+                    timer.daemon = True
+                self._open[rid] = timer
+                if timer:
+                    timer.start()
+                return
+        self._fail(rid, "the Codex server has ended")
+
+    def answered(self, rid: int | str) -> bool:
+        with self._lock:
+            if rid in self._late:
+                self._late.discard(rid)
+                return False
+            timer = self._open.pop(rid, None)
+        if timer:
+            timer.cancel()
+        return True
+
+    def end(self, tell: bool) -> None:
+        with self._lock:
+            self._ended = True
+            left, self._open = self._open, {}
+        for rid, timer in left.items():
+            if timer:
+                timer.cancel()
+            if tell:
+                self._fail(rid, "the Codex server ended before it answered")
+
+    def _timed_out(self, rid: int | str, method: str) -> None:
+        with self._lock:
+            if rid not in self._open:
+                return
+            del self._open[rid]
+            self._late.add(rid)
+        print(f"codex-filter: {method} got no answer in {self._timeout_s:g}s", file=sys.stderr, flush=True)
+        self._fail(rid, f"Codex control request timed out after {self._timeout_s:g}s")
+
+    def _fail(self, rid: int | str, why: str) -> None:
+        try:
+            self._send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": why}})
+        except (OSError, ValueError):
+            pass
+
+
 def run(cmd: list[str]) -> int:
     resolved = _resolve_child_cmd(list(cmd))
     child = subprocess.Popen(resolved, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
@@ -247,28 +390,41 @@ def run(cmd: list[str]) -> int:
         sig = getattr(signal, sig_name, None)
         if sig is not None:
             signal.signal(sig, _forward_sig)
-    lock = threading.Lock()
+    to_child, to_client = threading.Lock(), threading.Lock()
 
     def write(out, data) -> None:
         if data is not None:
-            with lock:
+            with to_child if out is child.stdin else to_client:
                 out.write(data if isinstance(data, bytes) else json.dumps(data).encode("utf-8") + b"\n")
                 out.flush()
+
+    open_requests = OpenRequests(lambda reply: write(sys.stdout.buffer, reply), CONTROL_TIMEOUT_S)
+    client_left = threading.Event()
 
     def feed() -> None:
         try:
             for line in sys.stdin.buffer:
+                line = clamp_paseo_request(line)
                 err = refused_request(line)
                 if err is not None:
                     write(sys.stdout.buffer, err)
                     continue
+                open_requests.add(line)
                 write(child.stdin, line)
+            client_left.set()
             child.stdin.close()
         except OSError:
             pass
 
     threading.Thread(target=feed, daemon=True).start()
     for line in child.stdout:
+        try:
+            msg = json.loads(line)
+            mid = msg.get("id") if isinstance(msg, dict) and "method" not in msg else None
+        except (ValueError, UnicodeDecodeError):
+            mid = None
+        if isinstance(mid, (int, str)) and not isinstance(mid, bool) and not open_requests.answered(mid):
+            continue
         forward, reply = answered_by_rule(line)
         if reply is not None:
             try:
@@ -276,6 +432,7 @@ def run(cmd: list[str]) -> int:
             except (OSError, ValueError):
                 pass
         write(sys.stdout.buffer, forward)
+    open_requests.end(tell=not client_left.is_set())
     return child.wait()
 
 

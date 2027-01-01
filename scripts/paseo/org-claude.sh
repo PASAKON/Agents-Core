@@ -43,7 +43,7 @@ if [ -n "${ORG_PASEO_CLEVEL:-}" ]; then
   fi
   # The flag, the claim, and one session per C-level: each time the chat opens.
   (cd "$ROOT" && "$ORG_PY" -m tools.paseo_clevel check --role "$ROLE" --session "$CXO_SESSION_ID") >&2 || exit 2
-elif [ "$ROLE" != project_head ] || [ "${CXO_SESSION_ID:-}" != "$ORG_PASEO_PH" ]; then
+elif { [ "$ROLE" != project_head ] && [ "$ROLE" != project_manager ]; } || [ "${CXO_SESSION_ID:-}" != "$ORG_PASEO_PH" ]; then
   echo "org-claude: only a Project Head started by spawn_ph runs under Paseo" >&2
   exit 2
 elif [ ! -e "$ORG_PASEO_HOME/org-on" ]; then
@@ -90,7 +90,7 @@ if [ "$effort_chosen" = 0 ]; then
   effort="$(cd "$ROOT" && "$ORG_PY" -c 'import sys
 from tools import paseo_clevel, spawn_ph
 role = sys.argv[1]
-print((spawn_ph._ph_engine() if role == "project_head" else paseo_clevel.engine(role))[1])' "$ROLE" 2>/dev/null || true)"
+print((spawn_ph._ph_engine() if role in ("project_head", "project_manager") else paseo_clevel.engine(role))[1])' "$ROLE" 2>/dev/null || true)"
   case "$effort" in
     low | medium | high | xhigh | max) set -- "$@" --effort "$effort" ;;
     *) echo "org-claude: cannot read the role's effort; starting without one" >&2 ;;

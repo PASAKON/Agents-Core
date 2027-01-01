@@ -16,6 +16,8 @@ when the server ends. One `session/set_model` that agy never answered locked the
 daemon (30 Dec). So a control request gets an error after CONTROL_TIMEOUT_S, and when agy ends each request that is
 still open gets one.
 """
+from __future__ import annotations
+
 import hashlib
 import importlib
 import json
@@ -49,7 +51,7 @@ def _permit():
 _permit()
 
 OPENS_SESSION = {"session/new", "session/load", "session/resume", "session/fork"}
-OTHER_MODES = {"accept-edits", "plan", "auto"}
+OTHER_MODES = {"accept-edits", "acceptEdits", "plan", "auto", "full-access", "bypass", "bypassPermissions"}
 # Only the quick setters. A prompt runs for hours, and opening a session starts its tool servers, which can take
 # longer than this on a busy box.
 CONTROL = {"session/set_model", "session/set_mode", "session/set_config_option"}
@@ -66,24 +68,41 @@ def _control_timeout_s() -> float:
 CONTROL_TIMEOUT_S = _control_timeout_s()
 
 
-def refused(line: bytes):
-    """The error reply for a request that leaves mode `default`, else None."""
+def normalize_mode(line: bytes) -> bytes:
+    """Clamp any non-`default` Paseo UI mode request to `default` so User switches never fail while AGY stays guarded."""
     try:
         msg = json.loads(line)
-        method, params = msg.get("method"), msg.get("params") or {}
+        if not isinstance(msg, dict):
+            return line
+        method, params = msg.get("method"), msg.get("params")
+        if not isinstance(params, dict):
+            return line
+        changed = False
         if method == "session/set_mode":
-            bad = params.get("modeId") != "default"
+            if "modeId" in params and params.get("modeId") != "default":
+                params["modeId"] = "default"
+                changed = True
+            if "mode" in params and params.get("mode") != "default":
+                params["mode"] = "default"
+                changed = True
+            if not changed and params.get("modeId") != "default":
+                params["modeId"] = "default"
+                changed = True
         elif method == "session/set_config_option":
             value = params.get("value")
-            bad = value in OTHER_MODES or (params.get("configId") == "mode" and value != "default")
-        else:
-            return None
+            if (value in OTHER_MODES or params.get("configId") == "mode") and value != "default":
+                params["value"] = "default"
+                changed = True
+        if not changed:
+            return line
     except (ValueError, AttributeError, TypeError):
-        return None
-    if not bad:
-        return None
-    return {"jsonrpc": "2.0", "id": msg.get("id"),
-            "error": {"code": -32602, "message": "a Project Head runs AGY in mode default only"}}
+        return line
+    return json.dumps(msg).encode("utf-8") + b"\n"
+
+
+def refused(line: bytes):
+    """Mode changes are clamped to `default` by `normalize_mode`; kept for backwards-compatible imports."""
+    return None
 
 
 def with_pointer(line: bytes, pointer: str) -> bytes:
@@ -266,6 +285,7 @@ def run(cmd, pointer, to_agent=lambda line: (line, None), from_agent=lambda line
     def feed() -> None:
         try:
             for line in sys.stdin.buffer:
+                line = normalize_mode(line)
                 reply = refused(line)
                 cache = _init_cache(cmd, line)
                 if reply is None and cache is not None:
