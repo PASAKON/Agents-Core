@@ -31,6 +31,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import sys
 import tempfile
 import threading
@@ -51,6 +52,7 @@ DEFAULT_CONFIG_PATH = ROOT / "config" / "room-lifecycle.yaml"
 DEFAULT_MINUTES = 60
 MIN_MINUTES = 5
 MAX_MINUTES = 1440
+DEFAULT_STALE_POLICY_MAX_AGE_S = 1800.0
 DEFAULT_LIVE_STATE_FILE = "hibernate-live.json"
 DEFAULT_KILL_SWITCH_FILE = "hibernate-off"
 NEVER_ALLOW_STAGES = frozenset(org_roles.SINGLETON_ROLES) | {"cos"}
@@ -304,12 +306,48 @@ def _read_lock_claims(locks_dir: Path) -> list[dict[str, str]]:
     return out
 
 
+class PaseoUnavailableError(RuntimeError):
+    """Raised when Paseo agent listing fails or times out across retries."""
+
+
 def _default_paseo_agents() -> list[dict[str, Any]]:
-    r = paseo_ph._run("agent", "ls", "--json")
-    rows = paseo_ph._json(r.stdout) if r is not None and r.returncode == 0 else None
+    rows = paseo_ph._retry_agent_ls(attempts=2, timeout=30)
     if not isinstance(rows, list):
-        raise RuntimeError("paseo agent ls --json failed")
+        raise PaseoUnavailableError("paseo agent ls --json failed")
     return [item for item in rows if isinstance(item, dict) and item.get("id")]
+
+
+def _valid_last_good_policy_age_s(
+    path: Path,
+    *,
+    max_age_s: float = DEFAULT_STALE_POLICY_MAX_AGE_S,
+    now: float | None = None,
+) -> float | None:
+    """Return file age in seconds if `path` is a valid non-symlink policy younger than `max_age_s`."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    age_s = (time.time() if now is None else now) - st.st_mtime
+    if age_s >= max_age_s:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("version") != 1:
+        return None
+    if not isinstance(data.get("rooms"), dict) or not isinstance(data.get("never"), list):
+        return None
+    return max(0.0, age_s)
 
 
 def _index_claims(
@@ -945,7 +983,20 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.cmd == "build-policy":
         eff_home = (args.paseo_home or paseo_ph.home()).expanduser().resolve()
-        res = _rebuild_and_write(args.config, eff_home, args.state_dir, args.out)
+        raw_target = (args.out or (eff_home / "room-lifecycle.json")).expanduser()
+        try:
+            res = _rebuild_and_write(args.config, eff_home, args.state_dir, args.out)
+        except PaseoUnavailableError as exc:
+            age_s = _valid_last_good_policy_age_s(raw_target)
+            if age_s is not None:
+                print(
+                    f"WARN: {exc}; keeping last known good {raw_target} (age={int(age_s)}s < {int(DEFAULT_STALE_POLICY_MAX_AGE_S)}s)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return 0
+            print(f"ERROR: {exc}; no valid fresh {raw_target} available", file=sys.stderr, flush=True)
+            return 1
         if args.json:
             print(json.dumps({"out": res["out"], "state": res["state"], "pending_by_stage": res["pending_by_stage"], "active_by_stage": res["active_by_stage"], **res["policy"]}, ensure_ascii=False, indent=2))
         else:

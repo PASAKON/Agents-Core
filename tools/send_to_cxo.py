@@ -1180,7 +1180,7 @@ def _send_to_ph(sid: str, message: str, sender: str | None = None, *,
             )
         if paseo_ph.enabled():
             if tab_sent is None:
-                if paseo_ph._retry_agent_ls(attempts=1, timeout=15) is None:
+                if paseo_ph._retry_agent_ls(attempts=2, timeout=25) is None:
                     raise PermissionError(
                         f"refused (CEO hard rule 2026-12-26, O-20261226-2129-e042): "
                         f"Paseo did not answer, try again in a minute "
