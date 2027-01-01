@@ -10,7 +10,7 @@ User=root
 WorkingDirectory=/opt/MoonieXHQ/Agents/Core
 Environment=HOME=/root
 Environment=ORG_PASEO_HOME=/opt/mooniex-paseo/home
-Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/bin
+Environment=PATH=/opt/node-v22/bin:/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/bin
 Nice=15
 CPUQuota=25%
 MemoryMax=256M
