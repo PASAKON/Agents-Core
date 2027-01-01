@@ -58,6 +58,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from lib.brand_isolation import brand_leaks  # noqa: E402
 from tools.bl_dm.lunar import (  # noqa: E402
     PEER_QUESTION_RE, _detect_broker_in_text, exness_kb_applies, kb_asks_something_else, match_exness_kb,
 )
@@ -2040,7 +2041,7 @@ def propose(
 DM_MAX_CHARS = 600      # per message. UNVERIFIED TikTok limit; the longest CMO block + opener is ~540
 DM_MAX_PARTS = 2        # the 10-messages-in-48h discipline from the COS rules: never spend more
 DM_OPENERS = ("ขอบคุณที่สนใจนะครับ", "สวัสดีครับ ขอบคุณที่คอมเมนต์ไว้นะครับ", "ยินดีครับ ขอบคุณที่ติดตามนะครับ",
-              "สวัสดีครับ แอดมินช่อง Black Liquidity ครับ ขอบคุณที่สนใจนะครับ")
+              "สวัสดีครับ แอดมินช่องครับ ขอบคุณที่สนใจนะครับ")
 REBATE_QUESTION = "ตอนนี้เทรดกับโบรกเกอร์ไหนอยู่ และเทรดประมาณกี่ lot ต่อเดือนครับ แจ้งมาได้เลย เดี๋ยวทีมงานดูให้ครับ"
 _BLOCK_META_RE = re.compile(r"^\s*(promise|owner|co[os]'s|note)\b", re.I)
 DM_STATES = ("none_found", "thread_exists", "blocked", "unreadable", "not_read")
@@ -2603,6 +2604,13 @@ def run_live(
         if st.kind != "none_found":
             res.dm_skipped += 1
             return True
+        _leaked = brand_leaks(account, p.dm_parts)
+        if _leaked:
+            ledger.record_skip(account, subj, f"brand_leak:{','.join(_leaked)}", author=handle, context=context,
+                               status=STATUS_UNSURE, kind="dm")
+            res.log.append(f"{handle}: first DM names {', '.join(_leaked)}; not sent")
+            res.dm_skipped += 1
+            return True
         if not ledger.begin(account, subj, "dm", text=json.dumps(p.dm_parts, ensure_ascii=False), author=handle,
                             context=context):
             res.dm_skipped += 1
@@ -2789,6 +2797,15 @@ def run_live(
             res.skipped += 1
             res.stopped = "wrong_recipient_refused"
             break
+
+        # 2c. another channel's name never leaves this one (CEO 2027-01-01, Q-20270101-0135-8467)
+        _leaked = brand_leaks(account, reply_to_post)
+        if _leaked:
+            ledger.record_skip(account, c.comment_id, f"brand_leak:{','.join(_leaked)}", author=c.author,
+                               context=context, status=STATUS_UNSURE)
+            res.skipped += 1
+            res.log.append(f"{c.comment_id}: reply names {', '.join(_leaked)}; not sent")
+            continue
 
         # 3. write-ahead: "sending" is committed BEFORE the click
         if not ledger.begin(account, c.comment_id, "reply", text=reply_to_post, author=c.author, context=context):

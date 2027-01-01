@@ -132,6 +132,7 @@ def test_thai_typo_chai_mai_tho_matches_yes_regexes_and_advances_to_partner_id()
 
 def test_browser_partial_send_returns_partial_send_blocked_and_blocks_closing_sent(tmp_path: Path) -> None:
     b = object.__new__(dm_browser.BlDmBrowser)
+    b.channel = dm_browser.DEFAULT_CHANNEL
     b.dry_run = False
     b.state_dir = tmp_path
     b.env = {"BL_DM_LIVE": "1"}

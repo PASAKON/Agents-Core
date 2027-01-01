@@ -3051,7 +3051,7 @@ def plan_lunar_followup(
     - Maximum 2 follow-ups total (`followup_count >= 2` -> permanent stop).
     - Follow-up #1 requires `elapsed_hours >= 24.0`; Follow-up #2 requires `elapsed_hours >= 47.0`
       (just before TikTok's 48-hour DM window locks).
-    - Zero `https://` URLs, zero emojis, <= 1 question, isolated Black Liquidity admin voice.
+    - Zero `https://` URLs, zero emojis, <= 1 question, admin voice of THIS channel only.
     """
     norm = normalize_messages(messages)
     turns = group_turns(norm)
