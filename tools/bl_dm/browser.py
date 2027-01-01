@@ -1813,12 +1813,23 @@ class BlDmBrowser:
         except Exception:
             return False
 
+    @staticmethod
+    def _safe_pick(target: Any, key: str) -> Any | None:
+        if target is None:
+            return None
+        try:
+            return pick(target, key)
+        except Exception:
+            return None
+
     def _chat_bottom_text(self, root: Any) -> str:
-        chatbox = pick(root, "dm_chatbox")
-        scope = chatbox.first if chatbox.count() else root
+        chatbox = self._safe_pick(root, "dm_chatbox")
+        scope = chatbox.first if (chatbox is not None and chatbox.count()) else root
         for target in (scope, root):
+            loc = self._safe_pick(target, "dm_chat_bottom")
+            if loc is None:
+                continue
             try:
-                loc = pick(target, "dm_chat_bottom")
                 if loc.count() > 0:
                     txt = " ".join(str(loc.first.inner_text() or "").split())
                     if txt:
@@ -1828,11 +1839,14 @@ class BlDmBrowser:
         return ""
 
     def _has_composer(self, root: Any) -> bool:
-        chatbox = pick(root, "dm_chatbox")
-        scope = chatbox.first if chatbox.count() else root
+        chatbox = self._safe_pick(root, "dm_chatbox")
+        scope = chatbox.first if (chatbox is not None and chatbox.count()) else root
         for target in (scope, root):
+            loc = self._safe_pick(target, "dm_composer")
+            if loc is None:
+                continue
             try:
-                if pick(target, "dm_composer").count() > 0:
+                if loc.count() > 0:
                     return True
             except Exception:
                 continue
@@ -1848,11 +1862,14 @@ class BlDmBrowser:
         """
         if self._has_composer(root):
             return None
-        chatbox = pick(root, "dm_chatbox")
-        scope = chatbox.first if chatbox.count() else root
+        chatbox = self._safe_pick(root, "dm_chatbox")
+        scope = chatbox.first if (chatbox is not None and chatbox.count()) else root
         for target in (scope, root):
+            loc = self._safe_pick(target, "dm_closed_notice")
+            if loc is None:
+                continue
             try:
-                if pick(target, "dm_closed_notice").count() > 0:
+                if loc.count() > 0:
                     return ("blocked", "DMs closed in this thread")
             except Exception:
                 continue
@@ -1896,12 +1913,15 @@ class BlDmBrowser:
     def _chat_ui_mounted(self, root: Any) -> bool:
         if self._chat_actionable_mounted(root):
             return True
-        chatbox = pick(root, "dm_chatbox")
-        scope = chatbox.first if chatbox.count() else root
+        chatbox = self._safe_pick(root, "dm_chatbox")
+        scope = chatbox.first if (chatbox is not None and chatbox.count()) else root
         for key in ("dm_message_list", "dm_bubble"):
             for target in (scope, root):
+                loc = self._safe_pick(target, key)
+                if loc is None:
+                    continue
                 try:
-                    if pick(target, key).count() > 0:
+                    if loc.count() > 0:
                         return True
                 except Exception:
                     continue
