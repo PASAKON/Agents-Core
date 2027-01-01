@@ -367,7 +367,7 @@ def test_push_outbox_wake_advisor_hook_and_gmail_insert_payload(tmp_path: Path) 
     parsed_msg = email.message_from_bytes(
         base64.urlsafe_b64decode(padded.encode("ascii")), policy=email_policy.default
     )
-    assert "[COS-TO-JORJOR] T001" in str(parsed_msg["Subject"])
+    assert "[COS-TO-DOT] T001" in str(parsed_msg["Subject"])
     assert "FACTS_20261230_T001-wake.md" in str(parsed_msg["Subject"])
     body_text = parsed_msg.get_content()
     assert "FACTS_20261230_T001-wake.md" in body_text
