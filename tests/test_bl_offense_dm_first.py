@@ -302,8 +302,8 @@ def test_live_transcript_with_existing_message_skips_cold_dm_and_records_history
 
 def test_lifetime_one_cold_dm_dedup_across_sent_and_privacy_blocked(tmp_path: Path) -> None:
     st = _approved_state(tmp_path)
-    # synth_user_05 has an empty open DM thread; synth_user_04 has no Message button (DMs closed)
-    no_msg_profile = "<html><body><h1>@synth_user_04</h1></body></html>"
+    # synth_user_05 has an empty open DM thread; synth_user_04 has a hydrated profile with no Message button (DMs closed)
+    no_msg_profile = "<html><body><h1 data-e2e='user-title'>@synth_user_04</h1></body></html>"
     page = FixturePage(_docs(**{"/@synth_user_04": no_msg_profile}))
     browser = _browser(page, dry_run=False, state_dir=st, env={"BL_DM_LIVE": "1"})
     t0 = datetime(2026, 12, 18, 14, 0, tzinfo=TH_TZ)
