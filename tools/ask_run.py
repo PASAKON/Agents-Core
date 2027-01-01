@@ -1086,6 +1086,100 @@ def resolve_delivery(args: argparse.Namespace) -> str | None:
     return None
 
 
+CAPTION_PREFLIGHT_CONFIG = Path(__file__).resolve().parent.parent / "config" / "creative" / "script-preflight.yaml"
+
+
+def _unquote_yaml_scalar(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        inner = s[1:-1]
+        if "'" in inner.replace("''", ""):
+            raise ValueError(f"invalid single-quoted YAML scalar: {raw!r}")
+        return inner.replace("''", "'")
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        return str(json.loads(s))
+    return s
+
+
+def _strip_yaml_inline_comment(line: str) -> str:
+    quote: str | None = None
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if quote == "'":
+            if ch == "'":
+                if i + 1 < n and line[i + 1] == "'":
+                    i += 2
+                    continue
+                quote = None
+        elif quote == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+        else:
+            if ch in ("'", '"'):
+                quote = ch
+            elif ch == "#" and (i == 0 or line[i - 1].isspace()):
+                return line[:i].rstrip()
+        i += 1
+    return line.rstrip()
+
+
+def parse_yaml_string_list_section(yaml_text: str, section: str) -> list[str]:
+    """Stdlib-only parser for a top-level YAML block list of string scalars (no PyYAML)."""
+    header_re = re.compile(rf"^{re.escape(section)}\s*:\s*(?:#.*)?$")
+    items: list[str] = []
+    in_section = False
+    for raw_line in yaml_text.splitlines():
+        if not in_section:
+            if header_re.match(raw_line):
+                in_section = True
+            continue
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not raw_line[0].isspace():
+            break
+        cleaned = _strip_yaml_inline_comment(stripped)
+        if not cleaned.startswith("- "):
+            raise ValueError(f"unsupported YAML entry in {section}: {raw_line!r}")
+        items.append(_unquote_yaml_scalar(cleaned[2:]))
+    return items
+
+
+def load_caption_banned_internal_patterns(config_path: Path | None = None) -> list[str]:
+    path = CAPTION_PREFLIGHT_CONFIG if config_path is None else Path(config_path)
+    return parse_yaml_string_list_section(
+        path.read_text(encoding="utf-8"),
+        "caption_banned_internal_patterns",
+    )
+
+
+def find_caption_internal_tag_leaks(
+    text: str,
+    *,
+    config_path: Path | None = None,
+    patterns: list[str] | None = None,
+) -> list[tuple[int, str, str]]:
+    """Return [(lineno, pattern, matched_text), ...] for banned internal tags in public text."""
+    if not text:
+        return []
+    pats = load_caption_banned_internal_patterns(config_path) if patterns is None else patterns
+    hits: list[tuple[int, str, str]] = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        for pat in pats:
+            if not pat:
+                continue
+            m = re.search(pat, line, flags=re.IGNORECASE)
+            if m:
+                hits.append((lineno, pat, m.group(0)))
+                break
+    return hits
+
+
 def validate_card_template(template: Any, fields: Any) -> tuple[str | None, dict[str, Any] | None]:
     """Validate optional (template, fields) against CARD_TEMPLATES; returns (None, None) when omitted."""
     if template is None or template == "":
@@ -1113,6 +1207,15 @@ def validate_card_template(template: Any, fields: Any) -> tuple[str | None, dict
         val = fields.get(req)
         if val is None or val == "":
             raise Refused(f"missing_template_field: {req} (required for {template})")
+    if template == "post":
+        post_title = fields.get("title")
+        if isinstance(post_title, str):
+            leaks = find_caption_internal_tag_leaks(post_title)
+            if leaks:
+                lineno, pat, matched = leaks[0]
+                raise Refused(
+                    f"internal_tag_leak: title line {lineno} matched {matched!r} (/{pat}/)"
+                )
     if template == "copy_post":
         cap = fields.get("caption_text")
         if not isinstance(cap, str) or not cap.strip() or len(cap) > COPY_POST_CAPTION_MAX:
@@ -1123,6 +1226,12 @@ def validate_card_template(template: Any, fields: Any) -> tuple[str | None, dict
             raise Refused(
                 "numbered_wrapper_not_allowed: remove [1]/[2] wrapper labels from caption_text"
             )
+        cap_leaks = find_caption_internal_tag_leaks(cap)
+        if cap_leaks:
+            lineno, pat, matched = cap_leaks[0]
+            raise Refused(
+                f"internal_tag_leak: caption_text line {lineno} matched {matched!r} (/{pat}/)"
+            )
         if "pinned_comment_text" in fields and fields["pinned_comment_text"] not in (None, ""):
             pinned = fields["pinned_comment_text"]
             if not isinstance(pinned, str) or not pinned.strip() or len(pinned) > COPY_POST_PINNED_COMMENT_MAX:
@@ -1132,6 +1241,12 @@ def validate_card_template(template: Any, fields: Any) -> tuple[str | None, dict
             if _NUMBERED_WRAPPER_RE.search(pinned):
                 raise Refused(
                     "numbered_wrapper_not_allowed: remove [1]/[2] wrapper labels from pinned_comment_text"
+                )
+            pin_leaks = find_caption_internal_tag_leaks(pinned)
+            if pin_leaks:
+                lineno, pat, matched = pin_leaks[0]
+                raise Refused(
+                    f"internal_tag_leak: pinned_comment_text line {lineno} matched {matched!r} (/{pat}/)"
                 )
     if template == "client_copy":
         check_client_copy_fields(fields)
