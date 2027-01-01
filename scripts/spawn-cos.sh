@@ -27,6 +27,8 @@ CONTABO_SCRIPT="/opt/MoonieXHQ/Agents/Core/scripts/spawn-coo.sh"
 
 PY="${ORG_PYTHON:-$ROOT/.venv/bin/python}"
 [ -x "$PY" ] || PY=python3
+COS_NAME="$("$PY" -c 'import sys; sys.path.insert(0, sys.argv[1]); from lib import org_identity; print(org_identity.persona_for("coo") or org_identity.role_ui_label("coo"))' "$ROOT" 2>/dev/null || true)"
+[ -n "$COS_NAME" ] || COS_NAME="COS"
 
 say() { printf '%s\n' "$*"; }
 die() { printf '%s\n' "$*" >&2; exit "${2:-1}"; }
@@ -52,24 +54,24 @@ on_contabo() {
   if session_exists && claude_alive; then
     local created
     created="$(tmux display-message -p -t "$PANE" '#{session_created}' 2>/dev/null)"
-    say "SomPong already online (tmux $SESSION, since $(fmt_epoch "${created:-0}"))"
+    say "$COS_NAME already online (tmux $SESSION, since $(fmt_epoch "${created:-0}"))"
     return 0
   fi
 
-  say "SomPong is not running — starting $UNIT"
+  say "$COS_NAME is not running — starting $UNIT"
   # 8>&-: systemctl must not carry the spawn lock into the unit it starts.
   systemctl start "$UNIT" 8>&- || die "systemctl start $UNIT failed — is the unit installed? (deploy/systemd/mooniex-sompong.service; the CTO installs it)"
 
   local waited=0
   while [ "$waited" -lt "$SC_WAIT_S" ]; do
     if session_exists && capture | pane_ready; then
-      say "SomPong online (tmux $SESSION)"
+      say "$COS_NAME online (tmux $SESSION)"
       return 0
     fi
     sleep "$SC_POLL_S"
     waited=$((waited + SC_POLL_S))
   done
-  die "SomPong did not show a ready prompt within ${SC_WAIT_S}s — look at: tmux capture-pane -p -t $PANE ; journalctl -u ${UNIT%.service}"
+  die "$COS_NAME did not show a ready prompt within ${SC_WAIT_S}s — look at: tmux capture-pane -p -t $PANE ; journalctl -u ${UNIT%.service}"
 }
 
 # A coo/cos session on a host that is not Contabo is a stray: one session ever. Only
@@ -86,7 +88,7 @@ off_contabo() {
   strays="$(local_strays)"
   if [ -n "$strays" ]; then
     printf '%s\n' "$strays" >&2
-    die "A SomPong (coo) session already exists on $here. There is one SomPong, on Contabo — close the stray first (tmux kill-session -t <name>), then run /spawn-coo again."
+    die "A $COS_NAME (coo) session already exists on $here. There is one $COS_NAME, on Contabo — close the stray first (tmux kill-session -t <name>), then run /spawn-coo again."
   fi
 
   route="$("$PY" "$ROOT/scripts/lib/cos_host.py" route)"
@@ -97,7 +99,7 @@ off_contabo() {
   fi
   alias="${route%% *}"
   root="${route#* }"
-  say "SomPong lives on Contabo — asking $alias"
+  say "$COS_NAME lives on Contabo — asking $alias"
   ssh -o BatchMode=yes -o ConnectTimeout=10 "$alias" "bash $root/scripts/spawn-coo.sh"
   exit $?
 }

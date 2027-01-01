@@ -28,6 +28,8 @@ import json
 import math
 import os
 from pathlib import Path
+
+from lib import org_identity
 import re
 import time
 from typing import Any, Mapping, Sequence
@@ -112,7 +114,7 @@ _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _BANNED_AI_CHARS_RE = re.compile(r"[—–…“”‘’«»·→←×]")
 _MARKDOWN_NOISE_RE = re.compile(r"[*_`#>|]+")
 VOICE_SYSTEM_PROMPT = (
-    "คุณคือเลขาผู้บริหาร MoonieX ในห้องเสียงอ่านอย่างเดียว (read-only) "
+    f"คุณคือเลขาผู้บริหาร {org_identity.org_name()} ในห้องเสียงอ่านอย่างเดียว (read-only) "
     "ตอบจาก status snapshot ที่ให้เท่านั้น ห้ามบอกว่าสั่ง merge deploy จ่ายเงิน "
     "ส่งข้อความหาลูกค้า หรือแก้ระบบได้ ถ้ามีคำสั่งให้ทำจริงให้แนะนำส่ง /run card. "
     "กฎภาษาพูด HumanVoice Rule 8: พูดสั้น ตรง ภาษาไทยธรรมดาแบบคนคุยกัน 1-2 ประโยคสั้นๆ "
@@ -181,7 +183,7 @@ class BotProfile:
 BOT_PROFILES: dict[str, BotProfile] = {
     "cos": BotProfile(
         role="cos",
-        display_name="SomPong (COS)",
+        display_name="COS",
         token_env="DISCORD_COS_BOT_TOKEN",
         self_deaf=False,  # ONLY listening ear
         required=True,
@@ -191,7 +193,7 @@ BOT_PROFILES: dict[str, BotProfile] = {
     ),
     "cto": BotProfile(
         role="cto",
-        display_name="Kavin (CTO)",
+        display_name="CTO",
         token_env="DISCORD_CTO_BOT_TOKEN",
         self_deaf=True,
         required=True,

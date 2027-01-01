@@ -58,7 +58,10 @@ fi
 # for a live one first) -- never an iTerm window here. cxo-claude.sh refuses it
 # off Contabo too; this stops it before any AppleScript work.
 if [ "$ROLE" = "coo" ] || [ "$ROLE" = "cos" ]; then
-  echo "SomPong (COS) runs on Contabo only — use /spawn-coo" >&2
+  COS_PY="$ROOT/.venv/bin/python"; [ -x "$COS_PY" ] || COS_PY=python3
+  COS_DISP="$("$COS_PY" -c 'import sys; sys.path.insert(0, sys.argv[1]); from lib import org_identity; print(org_identity.role_display("coo"))' "$ROOT" 2>/dev/null || true)"
+  [ -n "$COS_DISP" ] || COS_DISP="COS"
+  echo "$COS_DISP runs on Contabo only — use /spawn-coo" >&2
   exit 1
 fi
 

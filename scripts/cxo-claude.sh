@@ -131,13 +131,15 @@ done
 SOMPONG_DIR="${SOMPONG_DIR:-/opt/MoonieXHQ/Projects/MoonieX/SomPong}"
 if [ "$ROLE" = "coo" ]; then
   COO_PY="$ROOT/.venv/bin/python"; [ -x "$COO_PY" ] || COO_PY=python3
+  COO_DISPLAY="$("$COO_PY" -c 'import sys; sys.path.insert(0, sys.argv[1]); from lib import org_identity; print(org_identity.role_display("coo"))' "$ROOT" 2>/dev/null || true)"
+  [ -n "$COO_DISPLAY" ] || COO_DISPLAY="COS"
   COO_HOST="$("$COO_PY" "$ROOT/scripts/lib/cos_host.py" host)" || COO_HOST=""
   if [ "$COO_HOST" != "contabo" ]; then
-    echo "SomPong (COS) runs on Contabo only — use /spawn-coo" >&2
+    echo "$COO_DISPLAY runs on Contabo only — use /spawn-coo" >&2
     exit 1
   fi
   if [ -n "$SESSION_OVERRIDE" ]; then
-    echo "SomPong (COS) is one always-on session, never spawned per request — use /spawn-coo" >&2
+    echo "$COO_DISPLAY is one always-on session, never spawned per request — use /spawn-coo" >&2
     exit 1
   fi
 fi
@@ -223,7 +225,7 @@ if [ "$ROLE" = "coo" ]; then
     # Root work goes through a Run Inbox card (org tools ask_run / ask_run_wait), which read the hub
     # token from the session user's HOME. Missing = warn once and start anyway: only that path fails.
     if [ -z "$COO_PROBLEM" ] && [ ! -f "$COO_HOME/.config/mooniex/run-inbox.token" ]; then
-      echo "SomPong (COS) warning: $COO_HOME/.config/mooniex/run-inbox.token is missing - ask_run (root work through the Run Inbox) will fail until it is installed (mode 0600, owned by $COO_UNIX_USER)" >&2
+      echo "$COO_DISPLAY warning: $COO_HOME/.config/mooniex/run-inbox.token is missing - ask_run (root work through the Run Inbox) will fail until it is installed (mode 0600, owned by $COO_UNIX_USER)" >&2
     fi
   fi
   if [ -z "$COO_PROBLEM" ]; then
@@ -235,7 +237,7 @@ if [ "$ROLE" = "coo" ]; then
   fi
   if [ -n "$COO_PROBLEM" ]; then
     rm -f "$MCP_CONFIG" "$COO_SETTINGS"
-    echo "SomPong (COS) cannot start: $COO_PROBLEM" >&2
+    echo "$COO_DISPLAY cannot start: $COO_PROBLEM" >&2
     exit 1
   fi
   # Channel flag: a custom server is not on the channel allowlist, so it needs the
@@ -435,7 +437,7 @@ if [ "$ROLE" = "coo" ]; then
     if [ -n "$opid" ] && [ "$opid" != "$$" ] && kill -0 "$opid" 2>/dev/null \
        && tr '\0' ' ' <"/proc/$opid/cmdline" 2>/dev/null | grep -q 'cxo-claude'; then
       rm -f "$MCP_CONFIG" "$COO_SETTINGS"
-      echo "SomPong (COS) is already running (launcher pid $opid, $(basename "$other" .lock)) — one session only; use /spawn-coo to check on it" >&2
+      echo "$COO_DISPLAY is already running (launcher pid $opid, $(basename "$other" .lock)) — one session only; use /spawn-coo to check on it" >&2
       exit 1
     fi
   done
