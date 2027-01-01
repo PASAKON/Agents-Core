@@ -270,6 +270,42 @@ def test_xm_missing_generate_or_confirm_button_returns_period_not_applied():
     assert out["reasons"]["gross_commission_usd"] == "period_not_applied"
 
 
+def test_xm_english_portal_parses_same_as_thai():
+    # Real header row of the English portal (2027-01-01), with made-up amounts.
+    headers = [
+        "", "Period", "Ads Served", "Clicks", "sub-aff reg", "Real Account", "No. of Profiles", "NDAs", "NCR",
+        "UNDC", "TNCR", "VTNCR", "TNDC", "Conversion%", "APC Rate", "Active Traders", "Active Clients", "Lots",
+        "Traders Rebate Comm.", "Sub Aff. Comm.", "Adjustments", "Total Comm.",
+    ]
+    pad = ["7"] * 11 + ["-", "0%", "5", "4"]
+    body = [["", f"{d:02d}/12/2026", *pad, "1.50000", "$3.00000", "$0.50000", "$0.00", "$10.00000"] for d in range(1, 32)]
+    footer = [["Total", "", *pad, "46.50000", "$93.00000", "$15.50000", "$0.00", "$310.00000"]]
+    res = br.parse_xm_lot_rebate_stats_table(headers, body, footer, period_from="2026-12-01", period_to="2026-12-31")
+    assert (res["gross_commission_usd"], res["rebate_paid_usd"], res["net_after_rebate_usd"]) == (310.0, 93.0, 217.0)
+    assert res["portal_lot_stats"]["sub_affiliate_commission_usd"] == 15.5
+    assert res["portal_lot_stats"]["footer_match"] is True
+    assert "Run report" in br._XM_RUN_REPORT_SEL and "สร้างรายงาน" in br._XM_RUN_REPORT_SEL
+
+
+def test_xm_calendar_month_picks_label_in_either_language():
+    class _Sel:
+        def __init__(self, labels):
+            self.labels, self.picked = labels, None
+
+        def evaluate(self, js):
+            return self.labels
+
+        def select_option(self, label=""):
+            self.picked = label
+
+    for labels, want in ((["Nov", "Dec"], "Dec"), (["พ.ย. ", "ธ.ค. "], "ธ.ค. ")):
+        sel = _Sel(labels)
+        br._select_calendar_month(sel, 12)
+        assert sel.picked == want
+    with pytest.raises(br.PeriodNotApplied, match="period_month_not_offered"):
+        br._select_calendar_month(_Sel(["Jan"]), 12)
+
+
 def test_parse_exness_computes_net_and_flags_mismatch():
     res = br.parse_broker_html(
         "exness",
