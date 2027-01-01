@@ -279,6 +279,9 @@ def run_action(action, host, band, dry_run=False):
             result = subprocess.run(action['argv'], cwd=ROOT, capture_output=True, text=True, timeout=1800,
                                     env={**os.environ, 'ORG_HOST': host})
             row.update(status='run', rc=result.returncode)
+            if result.returncode:
+                # Without this the unit fails and nobody can tell why.
+                row['error'] = (result.stderr or result.stdout or '').strip()[-300:] or 'no output'
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         row.update(status='refused', rc=1, error=str(exc))
         if isinstance(exc, ProtectedPath) and close_key and not dry_run:
