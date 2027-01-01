@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import sys
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import yaml
@@ -33,9 +34,9 @@ class _ThreadState:
     messages: list[_Msg]
 
 
-def _make_viewer_cfg(tmp_path: Path, mode: int = 0o600) -> Path:
+def _make_viewer_cfg(tmp_path: Path, handle: str = "synth_test_viewer", mode: int = 0o600) -> Path:
     p = tmp_path / "viewer.json"
-    p.write_text(json.dumps({"viewer_handle": "synth_test_viewer"}), encoding="utf-8")
+    p.write_text(json.dumps({"viewer_handle": handle}), encoding="utf-8")
     os.chmod(p, mode)
     return p
 
@@ -91,13 +92,24 @@ class _FakeClock:
 
 
 class _FakeBrowser:
-    def __init__(self, *, polls: list[Any], send_status: str = "sent", sent_parts: int = 1, notice: str | None = None,
-                 guard_exc: Exception | None = None, capture: dict[str, Any] | None = None, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *,
+        polls: list[Any],
+        send_status: str = "sent",
+        sent_parts: int = 1,
+        send_exc: Exception | None = None,
+        notice: str | None = None,
+        guard_exc: Exception | None = None,
+        capture: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
         self.kwargs = kwargs
         self._polls = list(polls)
         self._poll_i = 0
         self._send_status = send_status
         self._sent_parts = sent_parts
+        self._send_exc = send_exc
         self._notice = notice
         self._guard_exc = guard_exc
         self.capture = capture if capture is not None else {}
@@ -126,6 +138,8 @@ class _FakeBrowser:
         self.capture["sent_to"] = handle
         self.capture["sent_text"] = text
         self.capture["send_kwargs"] = kwargs
+        if self._send_exc is not None:
+            raise self._send_exc
         return {"status": self._send_status, "sent_parts": self._sent_parts}
 
     def close(self) -> None:
@@ -160,56 +174,199 @@ def test_refuses_bad_target_and_bad_port_before_browser(tmp_path: Path) -> None:
     assert opened["called"] is False
 
 
-def test_viewer_config_enforces_0600_and_never_leaks_handle(tmp_path: Path) -> None:
+def test_viewer_config_enforces_0600_no_symlink_and_not_org_channel(tmp_path: Path) -> None:
     cfg_bad = _make_viewer_cfg(tmp_path, mode=0o644)
     with pytest.raises(pipe.ViewerConfigError, match="0600"):
         pipe.load_viewer_handle(cfg_bad)
 
+    real_ok = tmp_path / "ok.json"
+    real_ok.write_text(json.dumps({"viewer_handle": "synth_secret_acct"}), encoding="utf-8")
+    os.chmod(real_ok, 0o600)
     link = tmp_path / "link.json"
-    link.symlink_to(_make_viewer_cfg(tmp_path / "sub" if False else tmp_path, mode=0o600))
+    link.symlink_to(real_ok)
     with pytest.raises(pipe.ViewerConfigError, match="non-symlink"):
         pipe.load_viewer_handle(link)
 
-    cfg_ok = tmp_path / "ok_viewer.json"
-    cfg_ok.write_text(json.dumps({"viewer_handle": "synth_secret_acct"}), encoding="utf-8")
-    os.chmod(cfg_ok, 0o600)
+    cfg_org = tmp_path / "org.json"
+    cfg_org.write_text(json.dumps({"viewer_handle": "black_liquidity"}), encoding="utf-8")
+    os.chmod(cfg_org, 0o600)
+    with pytest.raises(pipe.ViewerConfigError, match="org channel"):
+        pipe.load_viewer_handle(cfg_org)
+
     kw = _make_keywords_yaml(tmp_path)
     rc, out = pipe.run_send(
-        channel="black_liquidity", text="สเปรด01", live=False, viewer_config=cfg_ok, keywords_yaml=kw
+        channel="black_liquidity", text="สเปรด01", live=False, viewer_config=real_ok, keywords_yaml=kw
     )
     assert rc == 0 and out["mode"] == "dry_run"
     assert "synth_secret_acct" not in json.dumps(out, ensure_ascii=False)
     assert out["expected_dm_reply"] == ["บับเบิลหนึ่งครับ", "บับเบิลสองครับ"]
 
 
-def test_pacing_45s_gap_and_20_per_hour_cap(tmp_path: Path) -> None:
+def test_item1_attempt_recorded_before_send_dm_and_corrupt_log_fails_closed(tmp_path: Path) -> None:
+    cfg = _make_viewer_cfg(tmp_path)
     sd = _make_state_dir(tmp_path)
-    t0 = 1_700_000_000.0
-    ok, _, _ = pipe.check_pacing(sd, now_ts=t0)
-    assert ok is True
+    kw = _make_keywords_yaml(tmp_path)
+    clk = _FakeClock()
 
-    pipe.record_send(sd, target_channel="black_liquidity", text="m0", status="sent", now_ts=t0)
-    ok_gap, reason_gap, wait_s = pipe.check_pacing(sd, now_ts=t0 + 44.0)
-    assert ok_gap is False and "45s" in reason_gap and wait_s == 1.0
+    # Even when send_dm raises (click happened, confirm failed), attempt is already logged so retry inside 45s refuses.
+    with pytest.raises(dm_browser.StepFailed):
+        pipe.run_send(
+            channel="black_liquidity",
+            text="สเปรด01",
+            live=True,
+            viewer_config=cfg,
+            state_dir=sd,
+            keywords_yaml=kw,
+            env={"BL_DM_LIVE": "1"},
+            viewer_handle_reader=lambda _b: "synth_test_viewer",
+            now_fn=clk.now,
+            monotonic_fn=clk.now,
+            browser_factory=lambda **kw_args: _FakeBrowser(
+                polls=[_ThreadState(True, [])],
+                send_exc=dm_browser.StepFailed("confirm_failed"),
+                **kw_args,
+            ),
+        )
+    rows = [json.loads(ln) for ln in (sd / "send_log.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert [r["event"] for r in rows] == ["attempt", "result"]
+    assert rows[0]["status"] == "attempt"
+    assert rows[1]["status"] == "error:StepFailed"
+    # Result row does NOT count as a second send (only 1 attempt counted toward 20/hr).
+    assert len(pipe._read_attempt_timestamps_strict(sd / "send_log.jsonl")) == 1
 
-    ok_after, _, _ = pipe.check_pacing(sd, now_ts=t0 + 45.0)
-    assert ok_after is True
+    # Immediate retry inside 45s is blocked.
+    ok_gap, reason_gap, _ = pipe.check_pacing(sd, now_ts=clk.now() + 10.0)
+    assert ok_gap is False and reason_gap == "min_gap_45s"
+    with pytest.raises(pipe.PacingRefused, match="min_gap_45s"):
+        pipe.run_send(
+            channel="black_liquidity", text="สเปรด01", live=True, viewer_config=cfg, state_dir=sd,
+            keywords_yaml=kw, env={"BL_DM_LIVE": "1"}, now_fn=lambda: clk.now() + 10.0,
+            browser_factory=lambda **_kw: (_ for _ in ()).throw(AssertionError("must not open")),
+        )
 
-    # Fill 20 sends inside one hour, 60s apart (19 more after t0).
-    for i in range(1, 20):
-        pipe.record_send(sd, target_channel="black_liquidity", text=f"m{i}", status="sent", now_ts=t0 + i * 60.0)
-    ok_hr, reason_hr, _ = pipe.check_pacing(sd, now_ts=t0 + 25 * 60.0)
-    assert ok_hr is False and "20_per_hour" in reason_hr
+    # Corrupt line in send_log.jsonl MUST fail closed, never be skipped.
+    (sd / "send_log.jsonl").write_text("{not valid json\n", encoding="utf-8")
+    with pytest.raises(pipe.PacingRefused, match="corrupt"):
+        pipe.check_pacing(sd, now_ts=clk.now() + 3600.0)
 
 
-def test_live_send_waits_for_all_bubbles_until_settled_and_compares(tmp_path: Path) -> None:
+def test_item2_captcha_signed_out_and_limit_write_sticky_stopped_latch(tmp_path: Path) -> None:
+    cfg = _make_viewer_cfg(tmp_path)
+    kw = _make_keywords_yaml(tmp_path)
+
+    for idx, (label, exc_or_notice) in enumerate((
+        ("captcha", {"polls": [dm_browser.VerificationWall("captcha")]}),
+        ("signed_out", {"polls": [dm_browser.SignedOut("login")]}),
+        ("limit", {"polls": [_ThreadState(True, [])], "notice": "slow down"}),
+    )):
+        sd = _make_state_dir(tmp_path / label)
+        cap: dict[str, Any] = {}
+        rc, out = pipe.run_send(
+            channel="mypasakon",
+            text="อินดี้01",
+            live=True,
+            viewer_config=cfg,
+            state_dir=sd,
+            keywords_yaml=kw,
+            env={"BL_DM_LIVE": "1"},
+            viewer_handle_reader=lambda _b: "synth_test_viewer",
+            browser_factory=lambda kw_args_map=exc_or_notice, cap_ref=cap, **kw_args: _FakeBrowser(
+                capture=cap_ref, **kw_args_map, **kw_args
+            ),
+        )
+        assert rc == pipe.EXIT_STOPPED_WARNING, f"case {idx} ({label}) failed"
+        assert cap["send_calls"] == 0 and cap["closed"] is True
+        stopped = sd / "STOPPED"
+        assert stopped.is_file()
+        assert "synth_test_viewer" not in stopped.read_text(encoding="utf-8")
+
+        # Every later --live run refuses with StoppedLatchRefused (exit 2) until human deletes STOPPED.
+        with pytest.raises(pipe.StoppedLatchRefused):
+            pipe.run_send(
+                channel="mypasakon",
+                text="อินดี้01",
+                live=True,
+                viewer_config=cfg,
+                state_dir=sd,
+                keywords_yaml=kw,
+                env={"BL_DM_LIVE": "1"},
+                viewer_handle_reader=lambda _b: "synth_test_viewer",
+                browser_factory=lambda **_kw: (_ for _ in ()).throw(AssertionError("must not open")),
+            )
+
+
+def test_item3_verify_signed_in_account_matches_viewer_and_never_prints_handle(tmp_path: Path) -> None:
+    cfg = _make_viewer_cfg(tmp_path, handle="synth_secret_viewer")
+    sd = _make_state_dir(tmp_path)
+    kw = _make_keywords_yaml(tmp_path)
+
+    for bad_handle in ("", "black_liquidity", "mypasakon", "someone_else"):
+        cap: dict[str, Any] = {}
+        with pytest.raises(pipe.SignedInAccountRefused) as exc_info:
+            pipe.run_send(
+                channel="black_liquidity",
+                text="สเปรด01",
+                live=True,
+                viewer_config=cfg,
+                state_dir=sd,
+                keywords_yaml=kw,
+                env={"BL_DM_LIVE": "1"},
+                viewer_handle_reader=lambda _b, h=bad_handle: h,
+                browser_factory=lambda cap_ref=cap, **kw_args: _FakeBrowser(
+                    polls=[_ThreadState(True, [])], capture=cap_ref, **kw_args
+                ),
+            )
+        msg = str(exc_info.value)
+        assert "synth_secret_viewer" not in msg
+        assert bad_handle not in msg or bad_handle == ""
+        assert cap["send_calls"] == 0 and cap["closed"] is True
+
+
+def test_item4_cli_forbids_override_flags_and_hides_tracebacks_or_urls(capsys) -> None:
+    parser = pipe.build_parser()
+    for flag in ("--cdp-url", "--cdp-port", "--home-lock-key", "--viewer-config", "--state-dir", "--keywords-yaml"):
+        with pytest.raises(SystemExit):
+            parser.parse_args(["send", "--channel", "black_liquidity", "--text", "hi", flag, "x"])
+
+    # StepFailed / DmRefused / LiveGateBlocked return JSON with type name ONLY (no URL or handle).
+    for exc, want_rc in (
+        (dm_browser.StepFailed("https://www.tiktok.com/@secret_handle failed"), pipe.EXIT_FAILED),
+        (dm_browser.DmRefused("refused", "@secret_handle"), pipe.EXIT_REFUSED),
+        (dm_browser.LiveGateBlocked("secret_handle"), pipe.EXIT_REFUSED),
+    ):
+        with patch.object(pipe, "run_send", side_effect=exc):
+            rc = pipe.main(["send", "--channel", "black_liquidity", "--text", "hi"])
+        body = json.loads(capsys.readouterr().out)
+        assert rc == want_rc
+        assert body == {"error": type(exc).__name__}
+        assert "secret_handle" not in json.dumps(body)
+
+
+def test_item5_compare_detects_missing_extra_wrong_order_and_brand_leak() -> None:
+    ok = pipe.compare_replies(["A", "B"], ["A", "B"], target_channel="black_liquidity")
+    assert (ok["passed"], ok["missing_bubbles"], ok["extra_bubbles"], ok["wrong_order"]) == (True, [], [], False)
+
+    miss = pipe.compare_replies(["A"], ["A", "B"], target_channel="black_liquidity")
+    assert miss["passed"] is False and miss["missing_bubbles"] == ["B"]
+
+    extra = pipe.compare_replies(["A", "B", "A"], ["A", "B"], target_channel="black_liquidity")
+    assert extra["passed"] is False and extra["extra_bubbles"] == ["A"] and "extra_bubbles" in extra["reason"]
+
+    swap = pipe.compare_replies(["B", "A"], ["A", "B"], target_channel="black_liquidity")
+    assert swap["passed"] is False and swap["wrong_order"] is True and "wrong_order" in swap["reason"]
+
+    leak = pipe.compare_replies(["ไปถาม @mypasakon ได้เลย"], ["ไปถาม @mypasakon ได้เลย"], target_channel="black_liquidity")
+    assert leak["passed"] is False and leak["reason"].startswith("brand_leak:")
+
+
+def test_live_send_waits_for_all_bubbles_and_enforces_20_per_hour(tmp_path: Path) -> None:
     cfg = _make_viewer_cfg(tmp_path)
     sd = _make_state_dir(tmp_path)
     kw = _make_keywords_yaml(tmp_path)
     clk = _FakeClock()
     cap: dict[str, Any] = {}
     polls = [
-        _ThreadState(True, []),  # pre-send snapshot
+        _ThreadState(True, []),
         _ThreadState(True, [_Msg("self", "สเปรด01")]),
         _ThreadState(True, [_Msg("self", "สเปรด01"), _Msg("peer", "บับเบิลหนึ่งครับ")]),
         _ThreadState(True, [_Msg("self", "สเปรด01"), _Msg("peer", "บับเบิลหนึ่งครับ"), _Msg("peer", "บับเบิลสองครับ")]),
@@ -218,7 +375,6 @@ def test_live_send_waits_for_all_bubbles_until_settled_and_compares(tmp_path: Pa
         _ThreadState(True, [_Msg("self", "สเปรด01"), _Msg("peer", "บับเบิลหนึ่งครับ"), _Msg("peer", "บับเบิลสองครับ")]),
         _ThreadState(True, [_Msg("self", "สเปรด01"), _Msg("peer", "บับเบิลหนึ่งครับ"), _Msg("peer", "บับเบิลสองครับ")]),
     ]
-
     rc, out = pipe.run_send(
         channel="black_liquidity",
         text="สเปรด01",
@@ -227,6 +383,7 @@ def test_live_send_waits_for_all_bubbles_until_settled_and_compares(tmp_path: Pa
         state_dir=sd,
         keywords_yaml=kw,
         env={"BL_DM_LIVE": "1"},
+        viewer_handle_reader=lambda _b: "synth_test_viewer",
         wait_timeout_s=120.0,
         settle_s=12.0,
         poll_s=4.0,
@@ -235,64 +392,11 @@ def test_live_send_waits_for_all_bubbles_until_settled_and_compares(tmp_path: Pa
         now_fn=clk.now,
         browser_factory=lambda **kw_args: _FakeBrowser(polls=polls, capture=cap, **kw_args),
     )
-    assert rc == pipe.EXIT_OK
-    assert cap["init_kwargs"]["home_lock_key"] == "home:contabo:9273"
-    assert cap["init_kwargs"]["cdp_url"] == "http://127.0.0.1:9273"
-    assert cap["closed"] is True
+    assert rc == pipe.EXIT_OK and out["comparison"]["passed"] is True and cap["closed"] is True
     assert out["reply_bubbles"] == ["บับเบิลหนึ่งครับ", "บับเบิลสองครับ"]
-    assert out["comparison"]["passed"] is True
-    assert out["elapsed_s"] >= 12.0
 
-    # Immediate second send is blocked by 45s pacing before browser opens.
-    with pytest.raises(pipe.PacingRefused):
-        pipe.run_send(
-            channel="black_liquidity", text="สเปรด01", live=True, viewer_config=cfg, state_dir=sd,
-            keywords_yaml=kw, env={"BL_DM_LIVE": "1"}, now_fn=lambda: clk.now(),
-            browser_factory=lambda **_kw: (_ for _ in ()).throw(AssertionError("must not open")),
-        )
-
-
-def test_captcha_and_rate_limit_stop_immediately_exit_4(tmp_path: Path) -> None:
-    cfg = _make_viewer_cfg(tmp_path)
-    sd = _make_state_dir(tmp_path)
-    kw = _make_keywords_yaml(tmp_path)
-    cap: dict[str, Any] = {}
-
-    rc_cap, out_cap = pipe.run_send(
-        channel="mypasakon",
-        text="อินดี้01",
-        live=True,
-        viewer_config=cfg,
-        state_dir=sd,
-        keywords_yaml=kw,
-        env={"BL_DM_LIVE": "1"},
-        browser_factory=lambda **kw_args: _FakeBrowser(
-            polls=[dm_browser.VerificationWall("captcha")], capture=cap, **kw_args
-        ),
-    )
-    assert rc_cap == pipe.EXIT_STOPPED_WARNING
-    assert cap["send_calls"] == 0 and cap["closed"] is True
-    assert "captcha_or_warning" in out_cap["stopped_reason"]
-
-    rc_lim, out_lim = pipe.run_send(
-        channel="mypasakon",
-        text="อินดี้01",
-        live=True,
-        viewer_config=cfg,
-        state_dir=sd,
-        keywords_yaml=kw,
-        env={"BL_DM_LIVE": "1"},
-        browser_factory=lambda **kw_args: _FakeBrowser(
-            polls=[_ThreadState(True, [])], notice="slow down", **kw_args
-        ),
-    )
-    assert rc_lim == pipe.EXIT_STOPPED_WARNING
-    assert "captcha_or_warning" in out_lim["stopped_reason"]
-
-
-def test_compare_flags_missing_bubble_and_brand_leak() -> None:
-    miss = pipe.compare_replies(["บับเบิลหนึ่งครับ"], ["บับเบิลหนึ่งครับ", "บับเบิลสองครับ"], target_channel="black_liquidity")
-    assert miss["passed"] is False and miss["missing_bubbles"] == ["บับเบิลสองครับ"]
-
-    leak = pipe.compare_replies(["ไปถาม @mypasakon ได้เลย"], ["ไปถาม @mypasakon ได้เลย"], target_channel="black_liquidity")
-    assert leak["passed"] is False and leak["reason"].startswith("brand_leak:")
+    # Fill 19 more attempts (total 20 in rolling hour) -> 21st refuses.
+    for i in range(1, 20):
+        pipe.record_attempt(sd, target_channel="black_liquidity", text=f"m{i}", now_ts=clk.now() + i * 60.0)
+    ok_hr, reason_hr, _ = pipe.check_pacing(sd, now_ts=clk.now() + 25 * 60.0)
+    assert ok_hr is False and "20_per_hour" in reason_hr

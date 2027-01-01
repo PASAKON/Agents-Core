@@ -5,22 +5,29 @@ Drives Browser Home `tiktok-testviewer` (strictly `http://127.0.0.1:9273`, lock 
 by reusing `tools/bl_dm/browser.py` (`BlDmBrowser`) and `tools/bl_dm/channel.py` (`ChannelSettings`)
 without modifying live bot code or `config/tiktok-keywords.yaml`.
 
-Usage (dry-run by default):
+Usage (dry-run by default; no CLI flags may override port, viewer config, or state dir):
   python -m tools.dm_test_pipe send --channel black_liquidity|mypasakon --text '...' [--live]
 
 Safety invariants (all refused BEFORE touching Browser Home or `home_lock`):
-  - Source CDP must be loopback `http://127.0.0.1:9273` (`port == 9273`, lock `home:contabo:9273`).
+  - Source CDP is hardcoded to loopback `http://127.0.0.1:9273` (`port == 9273`, `home:contabo:9273`).
   - Target channel must be strictly `black_liquidity` or `mypasakon`.
-  - Viewer handle is NEVER stored in this public repo; read from `/opt/MoonieXHQ/Work/dm-test/viewer.json`
-    (regular non-symlink file, mode `0600` strictly).
-  - Live mode requires `check_live_gate(state_dir, env)` (`BL_DM_LIVE=1` + `<state>/LIVE_APPROVED`).
-  - Persistent pacing ledger (`<state>/send_log.jsonl`, `0600` + `flock`): >= 45s gap, <= 20/hour.
-  - CAPTCHA / verification wall / sign-out / rate-limit banner stops immediately (exit 4); never solved.
+  - Viewer handle is NEVER stored in this public repo or printed in stdout/stderr; read from
+    `/opt/MoonieXHQ/Work/dm-test/viewer.json` (regular non-symlink file, mode `0600` strictly).
+  - Signed-in TikTok profile handle on port `9273` is verified against `viewer_handle` (and rejected
+    if it equals either org channel or cannot be read) BEFORE sending.
+  - Live mode requires `check_live_gate(state_dir, env)` (`BL_DM_LIVE=1` + `<state>/LIVE_APPROVED`),
+    and refuses with exit 2 whenever sticky `<state>/STOPPED` exists.
+  - Persistent pacing ledger (`<state>/send_log.jsonl`, `0600` + `flock`): records `status=attempt`
+    BEFORE `send_dm`, then appends `event=result` without double-counting. Corrupt/unreadable log
+    fails closed (exit 2). >= 45s gap, <= 20 attempts/hour.
+  - CAPTCHA / verification wall / sign-out / rate-limit notice writes sticky `<state>/STOPPED`
+    and stops immediately (exit 4); never solved or retried.
 
 Exit codes:
-  0  ok (dry-run ready, or live send matched expected dm_reply / no expected reply configured)
-  2  refused before browser (bad port/host/target, bad viewer config perms, live gate, pacing cap)
-  3  live send completed, comparison failed (missing expected bubble, timeout, or brand leak)
+  0  ok (dry-run ready, or live send exactly matched expected dm_reply / no expected reply)
+  2  refused before send (bad target/port, viewer config/mismatch, STOPPED latch, live gate,
+     pacing/corrupt log, LiveGateBlocked, DmRefused, HomeLockHeld)
+  3  live send failed comparison (missing/extra/out-of-order bubbles, timeout, brand leak) or error
   4  stopped immediately on CAPTCHA, verification wall, login wall, or TikTok rate-limit warning
 """
 from __future__ import annotations
@@ -38,6 +45,7 @@ import sys
 import time
 from typing import Any, Callable, Iterator, Mapping, Sequence
 from urllib.parse import urlsplit
+import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -47,16 +55,22 @@ from lib import clip_keywords  # noqa: E402
 from lib.brand_isolation import brand_leaks  # noqa: E402
 from tools.bl_dm import browser as dm_browser  # noqa: E402
 from tools.bl_dm import channel as dm_channel  # noqa: E402
+from tools.home_lock import HomeLockHeld, HubError as HomeLockHubError  # noqa: E402
 
 ALLOWED_CDP_PORT = 9273
 ALLOWED_CDP_URL = f"http://127.0.0.1:{ALLOWED_CDP_PORT}"
 ALLOWED_HOME_LOCK_KEY = f"home:contabo:{ALLOWED_CDP_PORT}"
 ALLOWED_TARGET_CHANNELS: frozenset[str] = frozenset({"black_liquidity", "mypasakon"})
+FORBIDDEN_VIEWER_HANDLES: frozenset[str] = frozenset({
+    dm_channel.BLACK_LIQUIDITY_CHANNEL.self_handle.strip().lstrip("@").lower(),
+    dm_channel.MYPASAKON_CHANNEL.self_handle.strip().lstrip("@").lower(),
+})
 
 DEFAULT_WORK_DIR = Path("/opt/MoonieXHQ/Work/dm-test")
 DEFAULT_VIEWER_CONFIG = DEFAULT_WORK_DIR / "viewer.json"
 DEFAULT_STATE_DIR = DEFAULT_WORK_DIR / "state"
 SEND_LOG_FILENAME = "send_log.jsonl"
+STOPPED_FILENAME = "STOPPED"
 
 MIN_GAP_S = 45.0
 MAX_PER_HOUR = 20
@@ -72,10 +86,50 @@ EXIT_FAILED = 3
 EXIT_STOPPED_WARNING = 4
 
 _HANDLE_RE = re.compile(r"^[A-Za-z0-9_.]{2,64}$")
+_SAFE_REASON_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,80}$")
+
+_JS_READ_SIGNED_IN_HANDLE = """
+() => {
+  try {
+    const u = window.__UNIVERSAL_DATA_FOR_REHYDRATION__;
+    const id1 = u && u.__DEFAULT_SCOPE__ && u.__DEFAULT_SCOPE__['webapp.app-context']
+      && u.__DEFAULT_SCOPE__['webapp.app-context'].user
+      && u.__DEFAULT_SCOPE__['webapp.app-context'].user.uniqueId;
+    if (typeof id1 === 'string' && id1.trim()) return id1.trim();
+  } catch (_) {}
+  try {
+    const s1 = document.querySelector('script#__UNIVERSAL_DATA_FOR_REHYDRATION__');
+    if (s1 && s1.textContent) {
+      const p1 = JSON.parse(s1.textContent);
+      const id2 = p1 && p1.__DEFAULT_SCOPE__ && p1.__DEFAULT_SCOPE__['webapp.app-context']
+        && p1.__DEFAULT_SCOPE__['webapp.app-context'].user
+        && p1.__DEFAULT_SCOPE__['webapp.app-context'].user.uniqueId;
+      if (typeof id2 === 'string' && id2.trim()) return id2.trim();
+    }
+  } catch (_) {}
+  try {
+    const s2 = document.querySelector('script#SIGI_STATE');
+    if (s2 && s2.textContent) {
+      const p2 = JSON.parse(s2.textContent);
+      const id3 = p2 && p2.AppContext && p2.AppContext.appContext
+        && p2.AppContext.appContext.user
+        && p2.AppContext.appContext.user.uniqueId;
+      if (typeof id3 === 'string' && id3.trim()) return id3.trim();
+    }
+  } catch (_) {}
+  try {
+    const nav = document.querySelector('[data-e2e="nav-profile"]');
+    const href = nav && nav.getAttribute ? (nav.getAttribute('href') || '') : '';
+    const m = href.match(/\\/@([A-Za-z0-9_.]+)/);
+    if (m && m[1]) return m[1];
+  } catch (_) {}
+  return '';
+}
+"""
 
 
 class PipeRefused(ValueError):
-    """Raised BEFORE opening Browser Home or taking `home_lock`."""
+    """Raised BEFORE sending (message is always hardcoded and handle-free)."""
 
 
 class SourcePortRefused(PipeRefused):
@@ -90,8 +144,16 @@ class ViewerConfigError(PipeRefused):
     """Viewer handle config is missing, symlinked, insecurely permissioned, or malformed."""
 
 
+class SignedInAccountRefused(PipeRefused):
+    """Signed-in account on port 9273 could not be verified as the configured test viewer."""
+
+
+class StoppedLatchRefused(PipeRefused):
+    """Sticky `state/STOPPED` exists until a human inspects and deletes it."""
+
+
 class PacingRefused(PipeRefused):
-    """Send violates the 45s minimum gap or 20/hour hard cap."""
+    """Send violates 45s gap / 20/hour cap, or `send_log.jsonl` is unreadable/corrupt."""
 
 
 class CaptchaOrWarningStop(RuntimeError):
@@ -102,16 +164,19 @@ def _norm_spaces(text: str) -> str:
     return " ".join(str(text or "").split()).strip()
 
 
+def _utc_iso(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
 def validate_target_channel(channel_slug: str) -> dm_channel.ChannelSettings:
     """Allow strictly `black_liquidity` or `mypasakon`; refuse anything else before browser."""
     slug = str(channel_slug or "").strip().lower()
     if slug not in ALLOWED_TARGET_CHANNELS:
-        allowed = ", ".join(sorted(ALLOWED_TARGET_CHANNELS))
-        raise TargetRefused(f"target channel {slug!r} refused; allowed targets: {allowed}")
+        raise TargetRefused("target channel refused; allowed targets: black_liquidity, mypasakon")
     try:
         return dm_channel.resolve_channel(slug)
     except dm_channel.UnknownChannelError as exc:
-        raise TargetRefused(str(exc)) from exc
+        raise TargetRefused("target channel refused; unknown channel") from exc
 
 
 def validate_source_port(
@@ -126,17 +191,14 @@ def validate_source_port(
     if parsed.scheme != "http" or parsed.hostname != "127.0.0.1":
         raise SourcePortRefused("source CDP must be loopback http://127.0.0.1:9273")
     if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
-        raise SourcePortRefused("source CDP URL must not contain path/query/fragment")
-    url_port = parsed.port
-    if url_port != ALLOWED_CDP_PORT:
-        raise SourcePortRefused(f"source CDP port must be {ALLOWED_CDP_PORT}, got {url_port!r}")
+        raise SourcePortRefused("source CDP URL must not contain path, query, or fragment")
+    if parsed.port != ALLOWED_CDP_PORT:
+        raise SourcePortRefused("source CDP port must be 9273")
     if cdp_port is not None and int(cdp_port) != ALLOWED_CDP_PORT:
-        raise SourcePortRefused(f"source cdp_port must be {ALLOWED_CDP_PORT}, got {cdp_port!r}")
+        raise SourcePortRefused("source cdp_port must be 9273")
     eff_lock = (home_lock_key or ALLOWED_HOME_LOCK_KEY).strip()
     if eff_lock != ALLOWED_HOME_LOCK_KEY:
-        raise SourcePortRefused(
-            f"home_lock_key must be {ALLOWED_HOME_LOCK_KEY!r}, got {eff_lock!r}"
-        )
+        raise SourcePortRefused("home_lock_key must be home:contabo:9273")
     return ALLOWED_CDP_URL, ALLOWED_CDP_PORT, ALLOWED_HOME_LOCK_KEY
 
 
@@ -146,22 +208,22 @@ def load_viewer_handle(config_path: Path = DEFAULT_VIEWER_CONFIG) -> str:
     try:
         st = os.lstat(path)
     except OSError as exc:
-        raise ViewerConfigError(f"viewer config missing: {path}") from exc
+        raise ViewerConfigError("viewer config missing") from exc
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        raise ViewerConfigError(f"viewer config must be a regular non-symlink file: {path}")
+        raise ViewerConfigError("viewer config must be a regular non-symlink file")
     if sys.platform != "win32" and (stat.S_IMODE(st.st_mode) & 0o077) != 0:
-        raise ViewerConfigError(
-            f"viewer config must have mode 0600 (no group/other access): {path}"
-        )
+        raise ViewerConfigError("viewer config must have mode 0600")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        raise ViewerConfigError(f"viewer config unreadable or invalid JSON: {path}") from exc
+        raise ViewerConfigError("viewer config unreadable or invalid JSON") from exc
     if not isinstance(data, Mapping):
-        raise ViewerConfigError("viewer config JSON must be an object with 'viewer_handle'")
+        raise ViewerConfigError("viewer config JSON must be an object with viewer_handle")
     handle = str(data.get("viewer_handle") or "").strip().lstrip("@")
     if not _HANDLE_RE.fullmatch(handle):
-        raise ViewerConfigError("viewer_handle is missing or contains invalid characters")
+        raise ViewerConfigError("viewer_handle is missing or invalid")
+    if handle.lower() in FORBIDDEN_VIEWER_HANDLES:
+        raise ViewerConfigError("viewer_handle must not be an org channel handle")
     return handle
 
 
@@ -184,6 +246,54 @@ def build_testviewer_channel(
         account_slug="dm-test-viewer",
         tutorial_links={},
     )
+
+
+def _stopped_path(state_dir: Path) -> Path:
+    return Path(state_dir) / STOPPED_FILENAME
+
+
+def check_stopped(state_dir: Path) -> None:
+    """Refuse every live run with exit 2 while sticky `state/STOPPED` exists."""
+    path = _stopped_path(state_dir)
+    if not os.path.lexists(path):
+        return
+    reason = "stopped"
+    at = ""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, Mapping):
+            r_raw = str(raw.get("reason") or "")
+            if _SAFE_REASON_RE.fullmatch(r_raw):
+                reason = r_raw
+            a_raw = str(raw.get("at") or "")
+            if re.fullmatch(r"[0-9T:Z+-]{10,32}", a_raw):
+                at = a_raw
+    except (OSError, ValueError):
+        pass
+    detail = f" ({reason} at {at})" if at else f" ({reason})"
+    raise StoppedLatchRefused(f"STOPPED latch active{detail}; delete state/STOPPED after review")
+
+
+def write_stopped(state_dir: Path, reason: str, *, now_ts: float | None = None) -> None:
+    """Write sticky `state/STOPPED` (0600) with sanitized reason code and UTC timestamp."""
+    sdir = Path(state_dir)
+    sdir.mkdir(parents=True, exist_ok=True)
+    path = _stopped_path(sdir)
+    now = float(time.time() if now_ts is None else now_ts)
+    clean_reason = reason if _SAFE_REASON_RE.fullmatch(reason) else "captcha_or_warning"
+    payload = json.dumps({"reason": clean_reason, "at": _utc_iso(now)}, ensure_ascii=False) + "\n"
+    tmp = sdir / f".{STOPPED_FILENAME}.{uuid.uuid4().hex[:8]}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 @contextmanager
@@ -218,23 +328,44 @@ def _pacing_lock(state_dir: Path) -> Iterator[None]:
         fh.close()
 
 
-def _read_send_timestamps(log_path: Path) -> list[float]:
-    if not log_path.is_file():
+def _read_attempt_timestamps_strict(log_path: Path) -> list[float]:
+    """Read attempt timestamps strictly; any unreadable or corrupt line fails closed."""
+    if not os.path.lexists(log_path):
         return []
+    try:
+        st = os.lstat(log_path)
+    except OSError as exc:
+        raise PacingRefused("send_log unreadable") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise PacingRefused("send_log must be a regular non-symlink file")
+    try:
+        raw_text = log_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise PacingRefused("send_log unreadable") from exc
+
     out: list[float] = []
-    for raw in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for raw in raw_text.splitlines():
         line = raw.strip()
         if not line:
             continue
         try:
             rec = json.loads(line)
-        except ValueError:
-            continue
+        except ValueError as exc:
+            raise PacingRefused("send_log corrupt") from exc
         if not isinstance(rec, Mapping):
+            raise PacingRefused("send_log corrupt")
+        epoch = rec.get("epoch")
+        if not isinstance(epoch, (int, float)) or isinstance(epoch, bool):
+            raise PacingRefused("send_log corrupt")
+        event = rec.get("event")
+        status = str(rec.get("status") or "")
+        # Result rows update an earlier attempt and must never count as a second send.
+        if event == "result":
             continue
-        ts_val = rec.get("epoch")
-        if isinstance(ts_val, (int, float)) and not isinstance(ts_val, bool):
-            out.append(float(ts_val))
+        if event == "attempt" or status == "attempt" or event is None:
+            out.append(float(epoch))
+        else:
+            raise PacingRefused("send_log corrupt")
     return sorted(out)
 
 
@@ -245,10 +376,10 @@ def check_pacing(
     min_gap_s: float = MIN_GAP_S,
     max_per_hour: int = MAX_PER_HOUR,
 ) -> tuple[bool, str, float]:
-    """Enforce >= 45s gap between sends and <= 20 sends per rolling 3600s window."""
+    """Enforce >= 45s gap between attempts and <= 20 attempts per rolling 3600s window."""
     now = float(time.time() if now_ts is None else now_ts)
     log_path = Path(state_dir) / SEND_LOG_FILENAME
-    stamps = _read_send_timestamps(log_path)
+    stamps = _read_attempt_timestamps_strict(log_path)
     if stamps:
         gap = now - stamps[-1]
         if gap < min_gap_s:
@@ -260,36 +391,123 @@ def check_pacing(
     return True, "ok", 0.0
 
 
-def record_send(
-    state_dir: Path,
-    *,
-    target_channel: str,
-    text: str,
-    status: str,
-    now_ts: float | None = None,
-) -> None:
-    """Append one live-send pacing record (0600, no viewer handle or raw text)."""
-    now = float(time.time() if now_ts is None else now_ts)
+def _append_send_log(state_dir: Path, rec: Mapping[str, Any]) -> None:
     sdir = Path(state_dir)
     sdir.mkdir(parents=True, exist_ok=True)
     log_path = sdir / SEND_LOG_FILENAME
-    rec = {
-        "epoch": now,
-        "at": datetime.fromtimestamp(now, tz=timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
-        "channel": target_channel,
-        "text_sha256": hashlib.sha256(str(text).encode("utf-8")).hexdigest()[:16],
-        "status": status,
-    }
     fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     try:
         with os.fdopen(fd, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            fh.write(json.dumps(dict(rec), ensure_ascii=False) + "\n")
     finally:
         if sys.platform != "win32":
             try:
                 os.chmod(log_path, 0o600)
             except OSError:
                 pass
+
+
+def record_attempt(
+    state_dir: Path,
+    *,
+    target_channel: str,
+    text: str,
+    now_ts: float | None = None,
+    attempt_id: str | None = None,
+) -> str:
+    """Append `event=attempt, status=attempt` BEFORE `send_dm` (0600, no viewer handle/text)."""
+    now = float(time.time() if now_ts is None else now_ts)
+    aid = attempt_id or uuid.uuid4().hex[:12]
+    _append_send_log(state_dir, {
+        "event": "attempt",
+        "attempt_id": aid,
+        "epoch": now,
+        "at": _utc_iso(now),
+        "channel": target_channel,
+        "text_sha256": hashlib.sha256(str(text).encode("utf-8")).hexdigest()[:16],
+        "status": "attempt",
+    })
+    return aid
+
+
+def record_result(
+    state_dir: Path,
+    *,
+    attempt_id: str,
+    target_channel: str,
+    text: str,
+    status: str,
+    now_ts: float | None = None,
+) -> None:
+    """Append `event=result` for an earlier attempt (never counted as a second send)."""
+    now = float(time.time() if now_ts is None else now_ts)
+    _append_send_log(state_dir, {
+        "event": "result",
+        "attempt_id": attempt_id,
+        "epoch": now,
+        "at": _utc_iso(now),
+        "channel": target_channel,
+        "text_sha256": hashlib.sha256(str(text).encode("utf-8")).hexdigest()[:16],
+        "status": str(status or "unknown")[:60],
+    })
+
+
+def record_send(
+    state_dir: Path,
+    *,
+    target_channel: str,
+    text: str,
+    status: str = "attempt",
+    now_ts: float | None = None,
+) -> str:
+    """Compatibility helper writing one `attempt` record (plus optional `result` if not attempt)."""
+    aid = record_attempt(state_dir, target_channel=target_channel, text=text, now_ts=now_ts)
+    if status != "attempt":
+        record_result(state_dir, attempt_id=aid, target_channel=target_channel, text=text, status=status, now_ts=now_ts)
+    return aid
+
+
+def _read_signed_in_handle(browser: Any) -> str:
+    """Read the logged-in TikTok handle from port 9273 without modifying bot code."""
+    ensure = getattr(browser, "_ensure_page", None)
+    if callable(ensure):
+        ensure()
+    open_inbox = getattr(browser, "open_inbox", None)
+    page = getattr(browser, "page", None)
+    cur_url = str(getattr(page, "url", "") or "")
+    if "tiktok.com" not in cur_url and callable(open_inbox):
+        open_inbox()
+        page = getattr(browser, "page", None)
+    _check_browser_warning(browser)
+    if page is None or not callable(getattr(page, "evaluate", None)):
+        return ""
+    try:
+        raw = page.evaluate(_JS_READ_SIGNED_IN_HANDLE)
+    except Exception:
+        return ""
+    return str(raw or "").strip().lstrip("@").lower()
+
+
+def verify_signed_in_viewer(
+    browser: Any,
+    expected_handle: str,
+    *,
+    handle_reader: Callable[[Any], str] | None = None,
+) -> None:
+    """Verify the signed-in account on 9273 equals `viewer_handle` and is not an org channel."""
+    reader = handle_reader or _read_signed_in_handle
+    try:
+        detected = str(reader(browser) or "").strip().lstrip("@").lower()
+    except (CaptchaOrWarningStop, dm_browser.VerificationWall, dm_browser.SignedOut):
+        raise
+    except Exception as exc:
+        raise SignedInAccountRefused("signed_in_account_unreadable") from exc
+    if not detected:
+        raise SignedInAccountRefused("signed_in_account_unknown")
+    if detected in FORBIDDEN_VIEWER_HANDLES:
+        raise SignedInAccountRefused("signed_in_account_is_org_channel")
+    if detected != expected_handle.strip().lstrip("@").lower():
+        raise SignedInAccountRefused("signed_in_account_mismatch")
 
 
 def match_expected_dm_reply(
@@ -308,7 +526,7 @@ def compare_replies(
     *,
     target_channel: str,
 ) -> dict[str, Any]:
-    """Compare actual bot bubbles against expected `dm_reply` and check brand isolation."""
+    """Compare actual bot bubbles strictly (missing, extra/duplicate, wrong order, brand leak)."""
     cleaned_actual = [_norm_spaces(b) for b in actual_bubbles if _norm_spaces(b)]
     leaks = brand_leaks(target_channel, cleaned_actual) if cleaned_actual else []
     if leaks:
@@ -318,15 +536,20 @@ def compare_replies(
             "matched_bubbles": 0,
             "expected_count": len(expected_bubbles or ()),
             "missing_bubbles": [],
+            "extra_bubbles": [],
+            "wrong_order": False,
             "brand_leaks": list(leaks),
         }
-    if not expected_bubbles:
+    exp_norm = [_norm_spaces(b) for b in (expected_bubbles or ()) if _norm_spaces(b)]
+    if not exp_norm:
         return {
             "passed": None,
             "reason": "no_expected_dm_reply",
             "matched_bubbles": 0,
             "expected_count": 0,
             "missing_bubbles": [],
+            "extra_bubbles": [],
+            "wrong_order": False,
             "brand_leaks": [],
         }
     if not cleaned_actual:
@@ -334,28 +557,46 @@ def compare_replies(
             "passed": False,
             "reason": "no_reply",
             "matched_bubbles": 0,
-            "expected_count": len(expected_bubbles),
-            "missing_bubbles": [str(b) for b in expected_bubbles],
+            "expected_count": len(exp_norm),
+            "missing_bubbles": exp_norm,
+            "extra_bubbles": [],
+            "wrong_order": False,
             "brand_leaks": [],
         }
-    joined = " ".join(cleaned_actual)
-    missing: list[str] = []
-    matched = 0
-    for exp in expected_bubbles:
-        exp_norm = _norm_spaces(exp)
-        if not exp_norm:
-            continue
-        if exp_norm in cleaned_actual or exp_norm in joined:
-            matched += 1
+
+    used_exp: set[int] = set()
+    matched_exp_indices: list[int] = []
+    extra_bubbles: list[str] = []
+    for act in cleaned_actual:
+        found_idx: int | None = None
+        for idx, exp in enumerate(exp_norm):
+            if idx not in used_exp and act == exp:
+                found_idx = idx
+                break
+        if found_idx is not None:
+            used_exp.add(found_idx)
+            matched_exp_indices.append(found_idx)
         else:
-            missing.append(exp_norm)
-    ok = not missing
+            extra_bubbles.append(act)
+
+    missing_bubbles = [exp_norm[i] for i in range(len(exp_norm)) if i not in used_exp]
+    wrong_order = any(a > b for a, b in zip(matched_exp_indices, matched_exp_indices[1:]))
+    issues: list[str] = []
+    if missing_bubbles:
+        issues.append("missing_expected_bubbles")
+    if extra_bubbles:
+        issues.append("extra_bubbles")
+    if wrong_order:
+        issues.append("wrong_order")
+    ok = not issues
     return {
         "passed": ok,
-        "reason": "matched_expected_dm_reply" if ok else "missing_expected_bubbles",
-        "matched_bubbles": matched,
-        "expected_count": matched + len(missing),
-        "missing_bubbles": missing,
+        "reason": "matched_expected_dm_reply" if ok else ",".join(issues),
+        "matched_bubbles": len(matched_exp_indices),
+        "expected_count": len(exp_norm),
+        "missing_bubbles": missing_bubbles,
+        "extra_bubbles": extra_bubbles,
+        "wrong_order": wrong_order,
         "brand_leaks": [],
     }
 
@@ -385,7 +626,6 @@ def _extract_reply_bubbles_after_send(
     prev_norm = [_norm_spaces(t) for t in before_peer_texts if _norm_spaces(t)]
     if len(cur_peer) >= len(prev_norm) and cur_peer[: len(prev_norm)] == prev_norm:
         return cur_peer[len(prev_norm) :]
-    # Fallback when TikTok virtualizes older messages at top: align on longest suffix/prefix overlap.
     max_ov = min(len(prev_norm), len(cur_peer))
     for ov in range(max_ov, 0, -1):
         if prev_norm[-ov:] == cur_peer[:ov]:
@@ -399,12 +639,12 @@ def _check_browser_warning(browser: Any) -> None:
         try:
             guard()
         except (dm_browser.VerificationWall, dm_browser.SignedOut) as exc:
-            raise CaptchaOrWarningStop(f"{type(exc).__name__}: {exc}") from exc
+            raise CaptchaOrWarningStop(type(exc).__name__) from exc
     notice_fn = getattr(browser, "limit_notice", None)
     if callable(notice_fn):
         notice = notice_fn()
         if notice:
-            raise CaptchaOrWarningStop(f"rate_limit_notice: {notice}")
+            raise CaptchaOrWarningStop("rate_limit_notice")
 
 
 def _wait_for_settled_replies(
@@ -428,7 +668,7 @@ def _wait_for_settled_replies(
         try:
             state = browser.read_thread(target_handle)
         except (dm_browser.VerificationWall, dm_browser.SignedOut) as exc:
-            raise CaptchaOrWarningStop(f"{type(exc).__name__}: {exc}") from exc
+            raise CaptchaOrWarningStop(type(exc).__name__) from exc
         if state.exists and state.messages:
             cur = _extract_reply_bubbles_after_send(state.messages, sent_text, before_peer_texts)
             if cur != last_bubbles:
@@ -458,6 +698,7 @@ def run_send(
     poll_s: float = DEFAULT_POLL_S,
     env: Mapping[str, str] | None = None,
     browser_factory: Callable[..., Any] | None = None,
+    viewer_handle_reader: Callable[[Any], str] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     monotonic_fn: Callable[[], float] = time.monotonic,
     now_fn: Callable[[], float] = time.time,
@@ -495,14 +736,17 @@ def run_send(
                 "matched_bubbles": 0,
                 "expected_count": len(expected_bubbles or ()),
                 "missing_bubbles": [],
+                "extra_bubbles": [],
+                "wrong_order": False,
                 "brand_leaks": [],
             },
             "stopped_reason": None,
         }
 
-    gate_ok, gate_refusal = dm_browser.check_live_gate(eff_state_dir, eff_env)
+    check_stopped(eff_state_dir)
+    gate_ok, _gate_refusal = dm_browser.check_live_gate(eff_state_dir, eff_env)
     if not gate_ok:
-        raise PipeRefused(f"live refused: {gate_refusal}")
+        raise PipeRefused("live refused: missing BL_DM_LIVE=1 or state/LIVE_APPROVED")
 
     pace_ok, pace_reason, wait_s = check_pacing(eff_state_dir, now_ts=now_fn())
     if not pace_ok:
@@ -525,6 +769,8 @@ def run_send(
     )
     t0 = monotonic_fn()
     try:
+        _check_browser_warning(browser)
+        verify_signed_in_viewer(browser, viewer_handle, handle_reader=viewer_handle_reader)
         before_state = browser.read_thread(target.self_handle)
         _check_browser_warning(browser)
         before_peer = [
@@ -534,24 +780,42 @@ def run_send(
         ]
 
         with _pacing_lock(eff_state_dir):
+            check_stopped(eff_state_dir)
             pace_ok2, pace_reason2, wait_s2 = check_pacing(eff_state_dir, now_ts=now_fn())
             if not pace_ok2:
                 raise PacingRefused(f"pacing refused ({pace_reason2}); retry after {wait_s2}s")
-            send_res = browser.send_dm(
-                target.self_handle,
-                msg,
-                allow_existing=True,
-                allow_after_out=True,
+            # Record attempt BEFORE send_dm so a crash/exception still enforces 45s & 20/hr.
+            attempt_id = record_attempt(
+                eff_state_dir,
+                target_channel=target.slug,
+                text=msg,
+                now_ts=now_fn(),
             )
-            send_status = str(send_res.get("status") or "sent")
-            if int(send_res.get("sent_parts") or 0) > 0 or send_status in ("sent", "ok", "partial_send_blocked"):
-                record_send(
+            try:
+                send_res = browser.send_dm(
+                    target.self_handle,
+                    msg,
+                    allow_existing=True,
+                    allow_after_out=True,
+                )
+            except Exception as exc:
+                record_result(
                     eff_state_dir,
+                    attempt_id=attempt_id,
                     target_channel=target.slug,
                     text=msg,
-                    status=send_status,
+                    status=f"error:{type(exc).__name__}",
                     now_ts=now_fn(),
                 )
+                raise
+            record_result(
+                eff_state_dir,
+                attempt_id=attempt_id,
+                target_channel=target.slug,
+                text=msg,
+                status=str(send_res.get("status") or "sent"),
+                now_ts=now_fn(),
+            )
 
         replies, timed_out = _wait_for_settled_replies(
             browser,
@@ -582,6 +846,9 @@ def run_send(
             "stopped_reason": stopped_reason,
         }
     except (CaptchaOrWarningStop, dm_browser.VerificationWall, dm_browser.SignedOut) as exc:
+        stop_code = str(exc) if isinstance(exc, CaptchaOrWarningStop) else type(exc).__name__
+        reason_tag = f"captcha_or_warning:{stop_code}"
+        write_stopped(eff_state_dir, reason_tag, now_ts=now_fn())
         elapsed_s = round(max(0.0, monotonic_fn() - t0), 2)
         return EXIT_STOPPED_WARNING, {
             "mode": "live",
@@ -599,9 +866,11 @@ def run_send(
                 "matched_bubbles": 0,
                 "expected_count": len(expected_bubbles or ()),
                 "missing_bubbles": [],
+                "extra_bubbles": [],
+                "wrong_order": False,
                 "brand_leaks": [],
             },
-            "stopped_reason": f"captcha_or_warning:{type(exc).__name__}",
+            "stopped_reason": reason_tag,
         }
     finally:
         close_fn = getattr(browser, "close", None)
@@ -616,12 +885,6 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--channel", required=True, help="black_liquidity or mypasakon")
     sp.add_argument("--text", required=True, help="Single message text to send")
     sp.add_argument("--live", action="store_true", help="Send live (default is dry-run)")
-    sp.add_argument("--cdp-url", default=ALLOWED_CDP_URL)
-    sp.add_argument("--cdp-port", type=int, default=ALLOWED_CDP_PORT)
-    sp.add_argument("--home-lock-key", default=ALLOWED_HOME_LOCK_KEY)
-    sp.add_argument("--viewer-config", type=Path, default=DEFAULT_VIEWER_CONFIG)
-    sp.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR)
-    sp.add_argument("--keywords-yaml", type=Path, default=None)
     sp.add_argument("--wait-timeout", type=float, default=DEFAULT_WAIT_TIMEOUT_S)
     sp.add_argument("--settle-seconds", type=float, default=DEFAULT_SETTLE_S)
     sp.add_argument("--poll-seconds", type=float, default=DEFAULT_POLL_S)
@@ -636,12 +899,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 channel=args.channel,
                 text=args.text,
                 live=bool(args.live),
-                cdp_url=args.cdp_url,
-                cdp_port=args.cdp_port,
-                home_lock_key=args.home_lock_key,
-                viewer_config=args.viewer_config,
-                state_dir=args.state_dir,
-                keywords_yaml=args.keywords_yaml,
                 wait_timeout_s=args.wait_timeout,
                 settle_s=args.settle_seconds,
                 poll_s=args.poll_seconds,
@@ -649,6 +906,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         except PipeRefused as exc:
             print(json.dumps({"error": str(exc)}, ensure_ascii=False))
             return EXIT_REFUSED
+        except (dm_browser.LiveGateBlocked, dm_browser.DmRefused, HomeLockHeld, HomeLockHubError) as exc:
+            print(json.dumps({"error": type(exc).__name__}))
+            return EXIT_REFUSED
+        except Exception as exc:  # noqa: BLE001 -- never emit traceback, URL, or handle
+            print(json.dumps({"error": type(exc).__name__}))
+            return EXIT_FAILED
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return rc
     return EXIT_REFUSED
