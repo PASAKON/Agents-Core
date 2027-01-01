@@ -1,0 +1,59 @@
+# Scoped OSV ignores for scripts/paseo/app/package-lock.json (@getpaseo/*@0.22.4)
+# Tight 31-day expiry (2027-02-01) pending npm ci + spare-port verification of ws 8.23.4 override
+# and @getpaseo/cli@0.23.0 upgrade evaluation. Contabo Paseo is isolated by scripts/paseo/contabo.sh
+# nftables table mooniex_paseo (lo + CEO Tailscale phone IPs only). One entry per ID.
+
+[[IgnoredVulns]]
+id = "GHSA-25qv-j4h4-x525"
+ignoreUntil = 2027-02-01
+reason = "ws 8.23.2 -> 8.23.4 exact-pinned by @getpaseo/{cli,client,relay,server}@0.22.4; mitigated by scripts/paseo/contabo.sh mooniex_paseo nftables isolation (lo + CEO Tailscale phone IPs only). Pending ws override test and @getpaseo/cli@0.23.0 upgrade evaluation."
+
+[[IgnoredVulns]]
+id = "GHSA-8862-65x6-997w"
+ignoreUntil = 2027-02-01
+reason = "ws 8.23.2 -> 8.23.4 exact-pinned by @getpaseo/{cli,client,relay,server}@0.22.4; mitigated by scripts/paseo/contabo.sh mooniex_paseo nftables isolation (lo + CEO Tailscale phone IPs only). Pending ws override test and @getpaseo/cli@0.23.0 upgrade evaluation."
+
+[[IgnoredVulns]]
+id = "GHSA-22p9-wv53-3rq4"
+ignoreUntil = 2027-02-01
+reason = "linkify-it 2.2.0 -> 5.0.1 pulled by markdown-it@10.0.0 (^2.0.0), exact-pinned by @getpaseo/server@0.22.4; 3-major ESM jump unsafe via override. Mitigated by mooniex_paseo nftables isolation (lo + CEO Tailscale phone IPs only). Scheduled @getpaseo/cli@0.23.0 upgrade evaluation."
+
+[[IgnoredVulns]]
+id = "GHSA-v245-v573-v5vm"
+ignoreUntil = 2027-02-01
+reason = "linkify-it 2.2.0 -> 5.0.2 pulled by markdown-it@10.0.0 (^2.0.0), exact-pinned by @getpaseo/server@0.22.4; 3-major ESM jump unsafe via override. Mitigated by mooniex_paseo nftables isolation (lo + CEO Tailscale phone IPs only). Scheduled @getpaseo/cli@0.23.0 upgrade evaluation."
+
+[[IgnoredVulns]]
+id = "GHSA-253c-mchw-3w2r"
+ignoreUntil = 2027-02-01
+reason = "markdown-it 10.0.0 -> 14.3.1 exact-pinned by @getpaseo/server@0.22.4; 4-major jump unsafe via override. Mitigated by mooniex_paseo nftables isolation (lo + CEO Tailscale phone IPs only). Scheduled @getpaseo/cli@0.23.0 upgrade evaluation."
+
+[[IgnoredVulns]]
+id = "GHSA-6v5v-wf23-fmfq"
+ignoreUntil = 2027-02-01
+reason = "markdown-it 10.0.0 -> 14.2.0 exact-pinned by @getpaseo/server@0.22.4; 4-major jump unsafe via override. Mitigated by mooniex_paseo nftables isolation (lo + CEO Tailscale phone IPs only). Scheduled @getpaseo/cli@0.23.0 upgrade evaluation."
+
+[[IgnoredVulns]]
+id = "GHSA-6vfc-qv3f-vr6c"
+ignoreUntil = 2027-02-01
+reason = "markdown-it 10.0.0 -> 12.3.2 exact-pinned by @getpaseo/server@0.22.4; 2-to-4-major jump unsafe via override. Mitigated by mooniex_paseo nftables isolation (lo + CEO Tailscale phone IPs only). Scheduled @getpaseo/cli@0.23.0 upgrade evaluation."
+
+[[IgnoredVulns]]
+id = "GHSA-r7fv-28h4-cvq7"
+ignoreUntil = 2027-02-01
+reason = "markdown-it 10.0.0 -> 14.3.2 exact-pinned by @getpaseo/server@0.22.4; 4-major jump unsafe via override. Mitigated by mooniex_paseo nftables isolation (lo + CEO Tailscale phone IPs only). Scheduled @getpaseo/cli@0.23.0 upgrade evaluation."
+
+[[IgnoredVulns]]
+id = "GHSA-vfgh-jcmw-g37q"
+ignoreUntil = 2027-02-01
+reason = "markdown-it 10.0.0 -> 14.3.3 exact-pinned by @getpaseo/server@0.22.4; 4-major jump unsafe via override. Mitigated by mooniex_paseo nftables isolation (lo + CEO Tailscale phone IPs only). Scheduled @getpaseo/cli@0.23.0 upgrade evaluation."
+
+[[IgnoredVulns]]
+id = "GHSA-wp8c-jm64-5g84"
+ignoreUntil = 2027-02-01
+reason = "parse5 7.3.0 -> 8.1.1 exact-pinned by @getpaseo/server@0.22.4; major v8 jump unsafe via override. Mitigated by mooniex_paseo nftables isolation (lo + CEO Tailscale phone IPs only). Scheduled @getpaseo/cli@0.23.0 upgrade evaluation."
+
+[[IgnoredVulns]]
+id = "GHSA-w5hq-g745-h8pq"
+ignoreUntil = 2027-02-01
+reason = "uuid 9.0.1 -> 11.1.1 exact-pinned by @getpaseo/server@0.22.4; 2-major jump unsafe via override. Mitigated by mooniex_paseo nftables isolation (lo + CEO Tailscale phone IPs only). Scheduled @getpaseo/cli@0.23.0 upgrade evaluation."
