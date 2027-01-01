@@ -24,6 +24,7 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 import urllib.request
 
+from lib.brand_isolation import brand_leaks
 from tools.bl_line_oa import (
     BL_BASIC_ID,
     BL_BOT_ID,
@@ -509,6 +510,9 @@ class BlLineOaBrowser:
         clean = [str(b or "").strip() for b in bubbles if str(b or "").strip()]
         if not clean:
             raise ValueError("bubbles must be non-empty")
+        leaked = brand_leaks("black_liquidity", clean)
+        if leaked:
+            raise LineOaRefused("brand_leak", f"message names {', '.join(leaked)}")
 
         if not self.dry_run:
             ok, refusal = check_live_gate(self.state_dir, self.env)
