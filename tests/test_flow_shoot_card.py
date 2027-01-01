@@ -513,3 +513,10 @@ def test_filtered_tree_help(tmp_path):
         'assert not any(x in sys.modules for x in ("requests", "playwright", "tools.flow_shoot"))'],
         cwd=tree, capture_output=True, text=True)
     assert check.returncode == 0, check.stderr
+
+
+def test_bundle_includes_org_identity():
+    files = card.bundle()
+    assert 'lib/config.py' in files
+    assert 'lib/org_identity.py' in files
+    assert 'config/org-identity.yaml' in files
