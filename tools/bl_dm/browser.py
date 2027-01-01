@@ -180,7 +180,8 @@ NETWORK_KEYS_MAX = 40          # top-level JSON keys kept per row
 PUMP_TOTAL_S = 30.0            # the CTO's budget: "wait up to 30 s pumping"
 PUMP_SLICE_S = 1.5
 PROFILE_MSG_BTN_MAX_WAIT_S = 75.0
-POST_OPEN_CHAT_WAIT_S = 45.0
+POST_OPEN_CHAT_WAIT_S = 60.0
+POST_OPEN_FALLBACK_WAIT_S = 4.5
 COMPOSER_WAIT_S = 15.0
 ROW_CLICK_TIMEOUT_MS = 2500    # bounded per-rung timeout so no click rung ever hangs for 30s
 ROW_OPEN_POLLS = 3             # short pumped polls after each rung to confirm the chat rendered
@@ -237,6 +238,7 @@ _MEDIA_SEL = (
 _OVERLAY_SEL = (
     "[class*='TUXModal-backdrop--entered']",
     "#tux-portal-container",
+    "[data-e2e='inbox-notifications']",
 )
 
 # TikTok Studio's own hooks (data-e2e) first — they are what the reference driver found on the live
@@ -337,10 +339,10 @@ SEL: dict[str, tuple[str, ...]] = {
         "button[aria-label='ข้อความ']",
     ),
     "profile_hydrated": (
-        "[data-e2e='follow-button']",
-        "[data-e2e='follow-back']",
-        "[data-e2e='unfollow']",
         "[data-e2e='user-title']",
+        "[data-e2e='user-subtitle']",
+        "[data-e2e='user-page'] [data-e2e='follow-button']",
+        "[data-e2e='user-page'] [data-e2e='unfollow']",
     ),
     "dm_bubble": (
         "[data-e2e='dm-new-chat-item']",
@@ -1712,8 +1714,26 @@ class BlDmBrowser:
         return items
 
     def _profile_header_hydrated(self) -> bool:
-        """True once React has hydrated a real profile-header hook (never raw document.readyState)."""
+        """True once React has hydrated a real profile-header hook outside notifications/inbox drawers."""
+        eval_fn = getattr(self.page, "evaluate", None)
+        js = (
+            "(sel) => { "
+            "const nodes = document.querySelectorAll(sel); "
+            "for (const el of nodes) { "
+            "if (el.closest('[data-e2e=\"inbox-notifications\"], [data-e2e=\"inbox-list\"]')) continue; "
+            "return true; "
+            "} return false; }"
+        )
         for selector in SEL["profile_hydrated"]:
+            if callable(eval_fn):
+                try:
+                    res = eval_fn(js, selector)
+                    if isinstance(res, bool):
+                        if res:
+                            return True
+                        continue
+                except Exception:
+                    pass
             try:
                 if self.page.locator(selector).count() > 0:
                     return True
@@ -1736,8 +1756,58 @@ class BlDmBrowser:
                 if np is not self.page:
                     self.page = np
                     self._chat = {}
+                    self._bound_page_timeouts(np)
+                    self._bring_to_front_safe(np)
                     return True
         return False
+
+    @staticmethod
+    def _normalize_same_origin_messages_url(raw_href: str) -> str:
+        href = str(raw_href or "").strip()
+        if not href:
+            return ""
+        parsed = urlsplit(href)
+        path = parsed.path or ""
+        if not path.startswith("/messages"):
+            return ""
+        if parsed.scheme or parsed.netloc:
+            if parsed.scheme not in ("https", "http"):
+                return ""
+            if (parsed.hostname or "").lower() not in ("www.tiktok.com", "tiktok.com"):
+                return ""
+        rel = path + (f"?{parsed.query}" if parsed.query else "")
+        return f"https://www.tiktok.com{rel}"
+
+    def _extract_messages_href(self, loc: Any) -> str:
+        raw = ""
+        eval_fn = getattr(loc, "evaluate", None)
+        if callable(eval_fn):
+            try:
+                res = eval_fn(
+                    "(el) => { const a = el && el.closest ? el.closest('a[href*=\"/messages\"]') : null; "
+                    "return (a && a.getAttribute('href')) || (el && el.getAttribute && el.getAttribute('href')) || ''; }"
+                )
+                if isinstance(res, str):
+                    raw = res
+            except Exception:
+                raw = ""
+        if not raw:
+            try:
+                raw = str(loc.get_attribute("href") or "")
+            except Exception:
+                raw = ""
+        return self._normalize_same_origin_messages_url(raw)
+
+    @staticmethod
+    def _js_click_message_control(loc: Any) -> bool:
+        eval_fn = getattr(loc, "evaluate", None)
+        if not callable(eval_fn):
+            return False
+        try:
+            eval_fn("(el) => (el.closest('a[href*=\"/messages\"]') || el).click()")
+            return True
+        except Exception:
+            return False
 
     def _chat_ui_mounted(self, root: Any) -> bool:
         chatbox = pick(root, "dm_chatbox")
@@ -1765,13 +1835,17 @@ class BlDmBrowser:
         Polls for `profile_message_btn` up to 75 s (bounded by `time_left`), ignoring
         `document.readyState == 'complete'` because React hydrates profile XHR later on TikTok SPA.
         Raises `DmRefused('blocked')` ONLY when the full wait finishes with a hydrated profile
-        header and still no Message button; otherwise raises `StepFailed('page_slow: ...')`.
-        After clicking Message, switches to any newly opened `/messages` tab and pumps up to 45 s
-        (bounded by `time_left`) until chat UI renders, else raises `StepFailed('page_slow: ...')`.
+        header (outside notifications/inbox drawers) and still no Message button; otherwise raises
+        `StepFailed('page_slow_msg_btn: ...')`.
+        After dismissing overlays and clicking Message (with bounded 5 s timeout, JS click fallback,
+        and same-origin `/messages` href fallback), switches to any newly opened `/messages` tab
+        (binding timeouts + bringing to front) and pumps up to 60 s (bounded by `time_left`) until
+        chat UI renders, else raises `StepFailed('page_slow_chat_ui: ...')`.
         """
         if self._open_thread_handle == handle.casefold():
             return
         self._goto(PROFILE_URL.format(handle=handle.lstrip("@")))
+        self._dismiss_overlays()
         btn = pick(self.page, "profile_message_btn")
         if not btn.count():
             t_start = monotonic_fn()
@@ -1797,7 +1871,7 @@ class BlDmBrowser:
                 if self._profile_header_hydrated() and elapsed_end >= full_cap_s:
                     raise DmRefused("blocked", "no Message button on the profile: DMs closed, or not allowed")
                 raise StepFailed(
-                    "page_slow: Message button did not appear before wait cap while page still loading"
+                    "page_slow_msg_btn: Message button did not appear before wait cap while page still loading"
                 )
         first = btn.first
         labels = control_labels(first)
@@ -1812,31 +1886,62 @@ class BlDmBrowser:
         # an unclear control is a refusal, never a guess.
         if not any(_DM_OPEN_OK_RE.search(label or "") for label in labels):
             raise DmRefused("blocked", f"refusing to click {labels or ['?']}: not the Message control")
+        self._dismiss_overlays()
         ctx = getattr(self, "_ctx", None)
         pages_before = set(getattr(ctx, "pages", None) or []) if ctx is not None else set()
-        self._click(first, "dm_open")
+        fallback_href = self._extract_messages_href(first)
+        click_timed_out = False
+        try:
+            self._click(first, "dm_open", timeout=5000)
+        except NeverClick:
+            raise
+        except StepFailed:
+            click_timed_out = True
         self._open_thread_handle = handle.casefold()
-        self._switch_to_new_messages_page(pages_before)
         t_chat = monotonic_fn()
         pumped_chat_s = 0.0
         chat_cap_s = max(0.0, float(chat_wait_s))
         if time_left is not None:
             chat_cap_s = min(chat_cap_s, max(0.0, float(time_left())))
-        self._chat = {}
-        root = self._resolve_chat_root()
-        while not self._chat_ui_mounted(root):
-            elapsed_c = max(monotonic_fn() - t_chat, pumped_chat_s)
-            caller_rem_c = float(time_left()) if time_left is not None else (chat_cap_s - elapsed_c)
-            rem_c = min(chat_cap_s - elapsed_c, caller_rem_c)
-            if rem_c <= 0.0:
-                self._open_thread_handle = ""
-                raise StepFailed("page_slow: chat composer did not render")
-            slice_c = min(PUMP_SLICE_S, rem_c)
-            self.page.wait_for_timeout(int(min(rem_c, slice_c * self.pace) * 1000))
-            pumped_chat_s += slice_c
-            self._switch_to_new_messages_page(pages_before)
+
+        def _pump_until(limit_s: float) -> tuple[Any, bool]:
+            nonlocal pumped_chat_s
+            switched = self._switch_to_new_messages_page(pages_before)
             self._chat = {}
-            root = self._resolve_chat_root()
+            cur_root = self._resolve_chat_root()
+            t_seg = max(monotonic_fn() - t_chat, pumped_chat_s)
+            while not self._chat_ui_mounted(cur_root):
+                if switched or ("/messages" in str(getattr(self.page, "url", "") or "")):
+                    if limit_s < chat_cap_s:
+                        break
+                elapsed_c = max(monotonic_fn() - t_chat, pumped_chat_s)
+                caller_rem_c = float(time_left()) if time_left is not None else (chat_cap_s - elapsed_c)
+                seg_rem = min(chat_cap_s - elapsed_c, caller_rem_c, limit_s - (elapsed_c - t_seg))
+                if seg_rem <= 0.0:
+                    break
+                slice_c = min(PUMP_SLICE_S, seg_rem)
+                self.page.wait_for_timeout(int(min(seg_rem, slice_c * self.pace) * 1000))
+                pumped_chat_s += slice_c
+                if self._switch_to_new_messages_page(pages_before):
+                    switched = True
+                self._chat = {}
+                cur_root = self._resolve_chat_root()
+            return cur_root, switched
+
+        root, switched_tab = (self._resolve_chat_root(), False) if click_timed_out else _pump_until(POST_OPEN_FALLBACK_WAIT_S)
+        cur_url = str(getattr(self.page, "url", "") or "")
+        if click_timed_out or (not switched_tab and "/messages" not in cur_url and not self._chat_ui_mounted(root)):
+            js_clicked = self._js_click_message_control(first)
+            if js_clicked:
+                root, switched_tab = _pump_until(POST_OPEN_FALLBACK_WAIT_S)
+            cur_url = str(getattr(self.page, "url", "") or "")
+            if not switched_tab and "/messages" not in cur_url and not self._chat_ui_mounted(root):
+                if fallback_href:
+                    self._goto(fallback_href)
+        root, _switched_final = _pump_until(chat_cap_s)
+        if not self._chat_ui_mounted(root):
+            self._open_thread_handle = ""
+            raise StepFailed("page_slow_chat_ui: chat composer did not render")
         self._wait()
 
     def _chat_rendered_for(self, conv_id: str, display_name: str = "") -> bool:
@@ -2258,7 +2363,15 @@ class BlDmBrowser:
         except DmRefused as exc:
             return ThreadState(handle=handle, exists=False, detail=exc.detail or exc.kind, refused_kind=exc.kind)
         except Exception as exc:
-            detail = f"{type(exc).__name__}:page_slow" if "page_slow" in str(exc) else type(exc).__name__
+            msg = str(exc)
+            if "page_slow_msg_btn" in msg:
+                detail = f"{type(exc).__name__}:page_slow_msg_btn"
+            elif "page_slow_chat_ui" in msg:
+                detail = f"{type(exc).__name__}:page_slow_chat_ui"
+            elif "page_slow" in msg:
+                detail = f"{type(exc).__name__}:page_slow"
+            else:
+                detail = type(exc).__name__
             return ThreadState(handle=handle, exists=None, detail=detail)
 
         root, ready = self._chat_scope()
@@ -2470,7 +2583,7 @@ class BlDmBrowser:
         if closed.count() and not box.count():
             raise DmRefused("blocked", "DMs closed in this thread")
         if not box.count():
-            raise StepFailed("page_slow: chat composer did not render")
+            raise StepFailed("page_slow_chat_ui: chat composer did not render")
 
         # Live TikTok DM DraftJS findings (2026-12-18, @ai_home33):
         # 1) Pressing Shift+Enter inside the DM composer submits line 1 prematurely and drops line 2.

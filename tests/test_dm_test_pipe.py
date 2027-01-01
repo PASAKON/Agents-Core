@@ -408,3 +408,65 @@ def test_live_send_waits_for_all_bubbles_and_enforces_20_per_hour(tmp_path: Path
         pipe.record_attempt(sd, target_channel="black_liquidity", text=f"m{i}", now_ts=clk.now() + i * 60.0)
     ok_hr, reason_hr, _ = pipe.check_pacing(sd, now_ts=clk.now() + 25 * 60.0)
     assert ok_hr is False and "20_per_hour" in reason_hr
+
+
+def test_run_send_fast_fails_before_recording_attempt_and_sanitizes_stage(tmp_path: Path, capsys) -> None:
+    cfg = _make_viewer_cfg(tmp_path)
+    kw = _make_keywords_yaml(tmp_path)
+
+    for label, before_st, want_kind, want_stage in (
+        (
+            "unreadable_msg_btn",
+            dm_browser.ThreadState(handle="black_liquidity", exists=None, detail="StepFailed:page_slow_msg_btn"),
+            "unreadable",
+            "page_slow_msg_btn",
+        ),
+        (
+            "refused_blocked",
+            dm_browser.ThreadState(
+                handle="black_liquidity",
+                exists=False,
+                detail="no Message button on the profile: DMs closed, or not allowed",
+                refused_kind="blocked",
+            ),
+            "blocked",
+            "no_msg_btn",
+        ),
+    ):
+        sd = _make_state_dir(tmp_path / label)
+        cap: dict[str, Any] = {}
+        with pytest.raises(dm_browser.DmRefused) as exc_info:
+            pipe.run_send(
+                channel="black_liquidity",
+                text="สเปรด01",
+                live=True,
+                viewer_config=cfg,
+                state_dir=sd,
+                keywords_yaml=kw,
+                env={"BL_DM_LIVE": "1"},
+                viewer_handle_reader=lambda _b: "synth_test_viewer",
+                browser_factory=lambda st_ref=before_st, cap_ref=cap, **kw_args: _FakeBrowser(
+                    polls=[st_ref], capture=cap_ref, **kw_args
+                ),
+            )
+        assert exc_info.value.kind == want_kind
+        assert cap["send_calls"] == 0 and cap["closed"] is True
+        assert not (sd / pipe.SEND_LOG_FILENAME).exists()
+
+        with patch.object(pipe, "run_send", side_effect=exc_info.value):
+            rc = pipe.main(["send", "--channel", "black_liquidity", "--text", "hi"])
+        body = json.loads(capsys.readouterr().out)
+        assert rc == pipe.EXIT_REFUSED
+        assert body == {"error": "DmRefused", "kind": want_kind, "stage": want_stage}
+
+    # Unrecognized DOM text / URL / handle NEVER leaks into stage.
+    with patch.object(
+        pipe,
+        "run_send",
+        side_effect=dm_browser.DmRefused("blocked", "https://www.tiktok.com/@secret_handle random DOM"),
+    ):
+        rc = pipe.main(["send", "--channel", "black_liquidity", "--text", "hi"])
+    body_clean = json.loads(capsys.readouterr().out)
+    assert rc == pipe.EXIT_REFUSED
+    assert body_clean == {"error": "DmRefused", "kind": "blocked"}
+    assert "secret_handle" not in json.dumps(body_clean)
