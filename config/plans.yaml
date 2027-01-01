@@ -9,7 +9,7 @@ providers:
   # 2026-10-14 CEO (via SomPong): Google AI Ultra (Colab, Argon via agy, Flow Music).
   # Flow credit pool is 25,000 cr/mo per Google's current plan page (spend-control-plan §1, 2026-12-26).
   # Claude Max $200, ChatGPT $20.
-  google:    {runner: agy,    plans: [{usd: 100, from: "2026-09-01"}]}
+  google:    {runner: agy,    plans: [{usd: 100, from: "2026-09-01"}, {usd: 200, from: "2026-12-16"}]}
   openai:    {runner: codex,  plans: [{usd: 20,  from: "2026-09-01"}]}
 # Monthly target once the org settles (CEO 2026-10-14, via SomPong): $320 now -> $140. tools/tool_value.py
 # reports the gap weekly. The router does not read this block.
