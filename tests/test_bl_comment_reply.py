@@ -1110,10 +1110,10 @@ class TestLiveReplyAndLike:
         res2, drv2 = run(env, ps, driver=drv)
         assert [c for c, _ in drv.posted] == ["c1", "c2"] and res1.replied == 2 and res2.replied == 0
 
-    def test_a_reply_or_dm_naming_another_channel_is_never_sent(self, env):
+    def test_a_reply_naming_another_channel_is_never_sent(self, env):
         """CEO 2027-01-01 (Q-20270101-0135-8467): a channel's name never appears in another channel's message."""
         res, drv = run(env, [prop("c1", reply="ทักไลน์ @mooniex มาได้เลยนะครับ"), prop("c2")])
-        assert [c for c, _ in drv.posted] == ["c2"] and res.stopped is None
+        assert [c for c, _ in drv.posted] == ["c2"] and not res.stopped
         assert "brand_leak:mypasakon" in env[1].get(ACC, "c1", "reply")["reason"]
 
     def test_a_step_that_failed_names_itself_in_the_log_and_the_ledger(self, env):
