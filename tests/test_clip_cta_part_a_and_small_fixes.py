@@ -202,9 +202,10 @@ def test_small_fix_open_inbox_retries_once_on_timeout_inside_budget() -> None:
     def _make_browser(goto_side_effect):
         b = dm_browser.BlDmBrowser.__new__(dm_browser.BlDmBrowser)
         calls = []
+        waits = []
         b._ensure_page = lambda: None
         b._attach_network = lambda: None
-        b._wait = lambda *_a, **_kw: None
+        b._wait = lambda lo=0.0, hi=0.0: waits.append((lo, hi))
         b._pump = lambda **_kw: 0.5
         b._dismiss_overlays = lambda: None
         b._active_folder = ""
@@ -216,25 +217,28 @@ def test_small_fix_open_inbox_retries_once_on_timeout_inside_budget() -> None:
                 raise res
 
         b._goto = _goto
-        return b, calls
+        return b, calls, waits
 
-    # Retries once on Playwright-style TimeoutError and succeeds.
-    b_ok, calls_ok = _make_browser(lambda n: _FakePlaywrightTimeout("Page.goto: Timeout") if n == 1 else None)
-    assert b_ok.open_inbox(time_left=lambda: 12.0) == 0.5
+    # Retries once after ~10s on Playwright-style TimeoutError and succeeds.
+    b_ok, calls_ok, waits_ok = _make_browser(
+        lambda n: _FakePlaywrightTimeout("Page.goto: Timeout") if n == 1 else None
+    )
+    assert b_ok.open_inbox(time_left=lambda: 25.0) == 0.5
     assert len(calls_ok) == 2
-    assert calls_ok[1][1] == 11_000
+    assert waits_ok == [(9_500.0, 10_500.0)]
+    assert calls_ok[1][1] == 15_000
 
-    # Does NOT retry when run budget < 3s.
-    b_low, calls_low = _make_browser(lambda _n: TimeoutError("timed out"))
+    # Does NOT retry when run budget < 12s.
+    b_low, calls_low, waits_low = _make_browser(lambda _n: TimeoutError("timed out"))
     with pytest.raises(TimeoutError):
-        b_low.open_inbox(time_left=lambda: 2.0)
-    assert len(calls_low) == 1
+        b_low.open_inbox(time_left=lambda: 10.0)
+    assert len(calls_low) == 1 and waits_low == []
 
     # Does NOT retry non-timeout errors (e.g. SignedOut).
-    b_so, calls_so = _make_browser(lambda _n: dm_browser.SignedOut("login"))
+    b_so, calls_so, waits_so = _make_browser(lambda _n: dm_browser.SignedOut("login"))
     with pytest.raises(dm_browser.SignedOut):
-        b_so.open_inbox(time_left=lambda: 20.0)
-    assert len(calls_so) == 1
+        b_so.open_inbox(time_left=lambda: 30.0)
+    assert len(calls_so) == 1 and waits_so == []
 
 
 def test_small_fix_empty_inbox_message_vs_missing_target(tmp_path: Path, capsys) -> None:

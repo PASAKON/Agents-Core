@@ -2869,10 +2869,15 @@ def run_defense(
     coo_notifier: Callable[[str], dict[str, Any]] | None = None,
     standby_seconds: int = 1200,
     channel: ChannelSettings | None = None,
+    open_failed_counted_cids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Read each thread (by `@handle` or `data-conv-id`), then answer it, escalate it, or leave it."""
     ch = channel or getattr(browser, "channel", None) or DEFAULT_CHANNEL
     handled: list[dict[str, Any]] = []
+    counted_cids = open_failed_counted_cids if open_failed_counted_cids is not None else set()
+    consecutive_open_failures = 0
+    stopped_reason = ""
+    exit_nonzero = False
     for handle in targets:
         state = browser.read_thread(handle)
         handled.append(
@@ -2996,6 +3001,7 @@ def run_defense(
         except (LiveGateBlocked, SignedOut, VerificationWall, NeverClick):
             raise
         except DmRefused as exc:
+            consecutive_open_failures = 0
             handled.append({
                 "user_handle": row_handle or f"conv:{conv_id}",
                 "conv_id": conv_id,
@@ -3005,6 +3011,52 @@ def run_defense(
                 "reason": exc.kind if exc.kind == "unread_refused" else f"refused:{exc.kind}",
             })
             continue
+        except StepFailed:
+            consecutive_open_failures += 1
+            streak_key = f"open_failed_streak:{conv_id}"
+            raw_streak = ledger.get_meta(streak_key) if conv_id else ""
+            parts_s = raw_streak.split(":")
+            try:
+                streak = int(parts_s[0]) if parts_s and parts_s[0] else 0
+            except ValueError:
+                streak = 0
+            already_alerted = len(parts_s) > 1 and parts_s[1] == "alerted"
+            if conv_id and conv_id not in counted_cids:
+                streak += 1
+                counted_cids.add(conv_id)
+            raise_human = bool(conv_id and streak >= 3 and not already_alerted)
+            if raise_human:
+                already_alerted = True
+                existing_conv = ledger.get_conversation(
+                    user_handle=row_handle or None,
+                    external_id=conv_id or None,
+                )
+                if existing_conv is not None:
+                    ledger.mark_needs_human(existing_conv["user_handle"], "open_failed_3_runs")
+                if coo_notifier is not None:
+                    coo_notifier(
+                        f"DM defense ({ch.slug}): conversation {conv_id} failed to open in 3 runs in a row"
+                    )
+            if conv_id:
+                ledger.set_meta(streak_key, f"{streak}:alerted" if already_alerted else str(streak))
+            handled.append({
+                "user_handle": row_handle or f"conv:{conv_id}",
+                "conv_id": conv_id,
+                "folder": folder,
+                "exists": None,
+                "action": "needs_human" if raise_human else "none",
+                "reason": "open_failed_3_runs" if raise_human else "open_failed",
+                "open_failed_streak": streak,
+            })
+            if consecutive_open_failures >= 2:
+                stopped_reason = "consecutive_open_failures"
+                exit_nonzero = True
+                break
+            continue
+
+        consecutive_open_failures = 0
+        if conv_id and ledger.get_meta(f"open_failed_streak:{conv_id}"):
+            ledger.set_meta(f"open_failed_streak:{conv_id}", "")
 
         handled.append(
             _handle_opened_defense_thread(
@@ -3026,7 +3078,7 @@ def run_defense(
             )
         )
 
-    return {
+    res: dict[str, Any] = {
         "generated_at": utc_now_iso(),
         "mode": "live" if live else "dry_run",
         "dry_run": not live,
@@ -3035,6 +3087,11 @@ def run_defense(
         "needs_human_count": sum(1 for h in handled if h["action"] == "needs_human"),
         "handled": handled,
     }
+    if stopped_reason:
+        res["stopped_reason"] = stopped_reason
+    if exit_nonzero:
+        res["exit_nonzero"] = True
+    return res
 
 
 @contextmanager
@@ -3084,11 +3141,15 @@ def run_two_gear_defense_loop(
     clock_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     sleep_fn: Callable[[float], None] = time.sleep,
     channel: ChannelSettings | None = None,
+    open_failed_counted_cids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Gear-2 0-token watcher for BL TikTok DM: polls inbox every ~25s while `standby_until > now`
     (or while a burst DM is settling), releasing `home:contabo:9282` during every sleep (24/7 Always-On)."""
     ticks = 0
     replied_in_gear2 = 0
+    exit_nonzero = False
+    stopped_reason = ""
+    counted_cids = open_failed_counted_cids if open_failed_counted_cids is not None else set()
     if gear2_seconds <= 0 and typing_settle_seconds <= 0:
         return {"gear2_ticks": 0, "gear2_replied_count": 0, "active_standby_remaining": 0}
 
@@ -3146,21 +3207,31 @@ def run_two_gear_defense_loop(
                 coo_notifier=coo_notifier,
                 standby_seconds=gear2_seconds,
                 channel=channel,
+                open_failed_counted_cids=counted_cids,
             )
             replied_in_gear2 += sum(
                 1 for h in (tick_out.get("handled") or []) if h.get("action") in ("replied", "would_reply")
             )
+            if tick_out.get("exit_nonzero"):
+                exit_nonzero = True
+                stopped_reason = str(tick_out.get("stopped_reason") or "consecutive_open_failures")
+                break
         except HomeLockHeld:
             # Yield gracefully if org-bl-comment-delta briefly holds home:contabo:9282
             continue
         finally:
             browser.close()
 
-    return {
+    g2_out: dict[str, Any] = {
         "gear2_ticks": ticks,
         "gear2_replied_count": replied_in_gear2,
         "active_standby_remaining": len(ledger.list_active_standby(now=clock_fn())),
     }
+    if stopped_reason:
+        g2_out["stopped_reason"] = stopped_reason
+    if exit_nonzero:
+        g2_out["exit_nonzero"] = True
+    return g2_out
 
 
 def _followup_elapsed_hours(conv: Mapping[str, Any], ref_utc: datetime) -> tuple[float, bool]:
@@ -4770,6 +4841,7 @@ def main(argv: list[str] | None = None) -> int:
                                 handle = _clean_handle(item.get("handle"))
                                 if handle and handle not in targets:
                                     targets.append(handle)
+                    open_failed_seen: set[str] = set()
                     if not targets and not conv_targets:
                         out = {
                             "mode": "live" if args.live else "dry_run",
@@ -4801,6 +4873,7 @@ def main(argv: list[str] | None = None) -> int:
                             coo_recipient=getattr(args, "coo_recipient", None),
                             standby_seconds=gear2_s if gear2_s > 0 else 0,
                             channel=channel,
+                            open_failed_counted_cids=(open_failed_seen := set()),
                         )
                 except HomeLockHeld as exc:
                     _print({"error": f"HomeLockHeld: {exc}"})
@@ -4820,7 +4893,7 @@ def main(argv: list[str] | None = None) -> int:
                 finally:
                     browser.close()
 
-                if out is not None and args.live and args.inbox and gear2_s > 0:
+                if out is not None and not out.get("exit_nonzero") and args.live and args.inbox and gear2_s > 0:
                     g2_stats = run_two_gear_defense_loop(
                         ledger=ledger,
                         config=config,
@@ -4837,10 +4910,11 @@ def main(argv: list[str] | None = None) -> int:
                         typing_settle_seconds=eff_settle_s,
                         max_gear2_ticks=getattr(args, "max_gear2_ticks", None),
                         channel=channel,
+                        open_failed_counted_cids=open_failed_seen,
                     )
                     out = {**out, **g2_stats}
                 _print(out or {})
-                return EXIT_OK
+                return EXIT_ERROR if (out or {}).get("exit_nonzero") else EXIT_OK
 
     if args.command == "followup":
         with _open_ledger() as ledger:

@@ -338,7 +338,8 @@ def test_item4_cli_forbids_override_flags_and_hides_tracebacks_or_urls(capsys) -
             rc = pipe.main(["send", "--channel", "black_liquidity", "--text", "hi"])
         body = json.loads(capsys.readouterr().out)
         assert rc == want_rc
-        assert body == {"error": type(exc).__name__}
+        want_body = {"error": "DmRefused", "kind": exc.kind} if isinstance(exc, dm_browser.DmRefused) else {"error": type(exc).__name__}
+        assert body == want_body
         assert "secret_handle" not in json.dumps(body)
 
 
