@@ -95,7 +95,7 @@ def bundle():
     names = ['tools/' + n + '.py' for n in (
         'flow_shoot', 'flow_cdp', 'flow_tabs_health', 'flow_ledger', 'clip_review', 'decide',
         'storage_policy', 'flow_shoot_card_remote')]
-    names += ['lib/config.py', 'lib/decision_ledger.py', 'lib/session_names.py']
+    names += ['lib/config.py', 'lib/org_identity.py', 'lib/decision_ledger.py', 'lib/session_names.py']
     names += [n for n in ('tools/__init__.py', 'lib/__init__.py') if (ROOT / n).exists()]
     names += [str(p.relative_to(ROOT)) for p in (ROOT / 'config').rglob('*.yaml')]
     return {n: (ROOT / n).read_bytes() for n in sorted(names)}

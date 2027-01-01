@@ -95,6 +95,7 @@ GUARDED_FILES = (
     "lib/cawo_policy.py",
     "lib/org_flags.py",
     "lib/config.py",
+    "lib/org_identity.py",
     "lib/decision_ledger.py",
     "lib/session_names.py",
     "lib/db.py",
