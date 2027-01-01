@@ -32,6 +32,7 @@ import re
 import stat
 import sys
 import threading
+import time as _time
 from typing import Any, Callable, Iterable, Sequence
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -178,6 +179,8 @@ NETWORK_MAX = 40               # rows recorded; past this only the matched count
 NETWORK_KEYS_MAX = 40          # top-level JSON keys kept per row
 PUMP_TOTAL_S = 30.0            # the CTO's budget: "wait up to 30 s pumping"
 PUMP_SLICE_S = 1.5
+PROFILE_MSG_BTN_MAX_WAIT_S = 75.0
+PROFILE_MSG_BTN_AFTER_COMPLETE_S = 10.0
 ROW_CLICK_TIMEOUT_MS = 2500    # bounded per-rung timeout so no click rung ever hangs for 30s
 ROW_OPEN_POLLS = 3             # short pumped polls after each rung to confirm the chat rendered
 ROW_OPEN_POLL_MS = 500
@@ -1700,20 +1703,73 @@ class BlDmBrowser:
         self._inbox_loaded = True
         return items
 
-    def _open_thread(self, handle: str) -> None:
-        """Profile -> Message button. An open, never a send. 0 Follow: Follow is NEVER clicked."""
+    def _page_ready_state(self) -> str:
+        evaluate = getattr(self.page, "evaluate", None)
+        if not callable(evaluate):
+            return ""
+        try:
+            return str(evaluate("() => document.readyState || ''") or "").strip().lower()
+        except Exception:
+            return ""
+
+    def _open_thread(
+        self,
+        handle: str,
+        *,
+        time_left: Callable[[], float] | None = None,
+        max_wait_s: float = PROFILE_MSG_BTN_MAX_WAIT_S,
+        monotonic_fn: Callable[[], float] = _time.monotonic,
+    ) -> None:
+        """Profile -> Message button. An open, never a send. 0 Follow: Follow is NEVER clicked.
+
+        Polls until `profile_message_btn` appears, or until `document.readyState == 'complete'`
+        plus 10 s with no button, capped at 75 s and never past the caller's `time_left` budget.
+        If the cap expires before `complete + 10 s`, raises `StepFailed('page_slow: ...')` instead
+        of `DmRefused('blocked')` because a slow page is not a closed DM.
+        """
         if self._open_thread_handle == handle.casefold():
             return
         self._goto(PROFILE_URL.format(handle=handle.lstrip("@")))
         btn = pick(self.page, "profile_message_btn")
         if not btn.count():
-            self._pump(
-                25.0,
-                stop_when=lambda: bool(pick(self.page, "profile_message_btn").count()),
-            )
-            btn = pick(self.page, "profile_message_btn")
-        if not btn.count():
-            raise DmRefused("blocked", "no Message button on the profile: DMs closed, or not allowed")
+            t_start = monotonic_fn()
+            pumped_s = 0.0
+            cap_s = max(0.0, float(max_wait_s))
+            if time_left is not None:
+                cap_s = min(cap_s, max(0.0, float(time_left())))
+            complete_elapsed: float | None = None
+            while True:
+                now = monotonic_fn()
+                elapsed = max(now - t_start, pumped_s)
+                if self._page_ready_state() == "complete" and complete_elapsed is None:
+                    complete_elapsed = elapsed
+                if (
+                    complete_elapsed is not None
+                    and (elapsed - complete_elapsed) >= PROFILE_MSG_BTN_AFTER_COMPLETE_S
+                ):
+                    break
+                caller_rem = float(time_left()) if time_left is not None else (cap_s - elapsed)
+                rem = min(cap_s - elapsed, caller_rem)
+                if rem <= 0.0:
+                    break
+                slice_s = min(PUMP_SLICE_S, rem)
+                self.page.wait_for_timeout(int(min(rem, slice_s * self.pace) * 1000))
+                pumped_s += slice_s
+                btn = pick(self.page, "profile_message_btn")
+                if btn.count():
+                    break
+            if not btn.count():
+                elapsed_end = max(monotonic_fn() - t_start, pumped_s)
+                if complete_elapsed is None and self._page_ready_state() == "complete":
+                    complete_elapsed = elapsed_end
+                if (
+                    complete_elapsed is not None
+                    and (elapsed_end - complete_elapsed) >= PROFILE_MSG_BTN_AFTER_COMPLETE_S
+                ):
+                    raise DmRefused("blocked", "no Message button on the profile: DMs closed, or not allowed")
+                raise StepFailed(
+                    "page_slow: Message button did not appear before wait cap while page still loading"
+                )
         first = btn.first
         labels = control_labels(first)
         try:
@@ -2150,7 +2206,8 @@ class BlDmBrowser:
         except DmRefused as exc:
             return ThreadState(handle=handle, exists=False, detail=exc.detail or exc.kind)
         except Exception as exc:
-            return ThreadState(handle=handle, exists=None, detail=type(exc).__name__)
+            detail = f"{type(exc).__name__}:page_slow" if "page_slow" in str(exc) else type(exc).__name__
+            return ThreadState(handle=handle, exists=None, detail=detail)
 
         root, ready = self._chat_scope()
         if not ready:

@@ -277,9 +277,10 @@ def test_open_thread_polls_25s_for_message_button_and_keeps_follow_refusal() -> 
         b1._open_thread("synth_target")
     assert b1.clicked == 1 and polls["n"] >= 3
 
-    # 2. Never appears -> DmRefused('blocked').
+    # 2. Never appears after readyState=='complete' + 10s -> DmRefused('blocked').
     btn_none = _FakeBtn(lambda: 0)
     b2 = _make_browser(btn_none)
+    b2.page.evaluate = lambda _js: "complete"
     with patch.object(dm_browser, "pick", return_value=btn_none):
         with pytest.raises(dm_browser.DmRefused) as exc_none:
             b2._open_thread("synth_target")
@@ -292,6 +293,103 @@ def test_open_thread_polls_25s_for_message_button_and_keeps_follow_refusal() -> 
         with pytest.raises(dm_browser.DmRefused) as exc_fol:
             b3._open_thread("synth_target")
     assert exc_fol.value.kind == "follow_forbidden" and b3.clicked == 0
+
+
+def test_open_thread_waits_for_57s_button_complete_plus_10s_and_page_slow_cap() -> None:
+    class _FakeBtn:
+        def __init__(self, count_fn, label="Message", e2e="message-button") -> None:
+            self._count_fn = count_fn
+            self._label = label
+            self._e2e = e2e
+            self.first = self
+
+        def count(self) -> int:
+            return self._count_fn()
+
+        def inner_text(self, timeout=None) -> str:
+            return self._label
+
+        def text_content(self, timeout=None) -> str:
+            return self._label
+
+        def get_attribute(self, name: str) -> str:
+            return self._e2e if name == "data-e2e" else self._label
+
+    class _Clock:
+        def __init__(self) -> None:
+            self.t = 0.0
+
+        def now(self) -> float:
+            return self.t
+
+        def wait_ms(self, ms: int) -> None:
+            self.t += ms / 1000.0
+
+    def _make_browser(clk: _Clock, ready_fn):
+        b = dm_browser.BlDmBrowser.__new__(dm_browser.BlDmBrowser)
+        b._open_thread_handle = ""
+        b._pumped_urls = set()
+        b.pace = 1.0
+        b.clicked = 0
+        b._ensure_page = lambda: None
+        b._goto = lambda _url: None
+        b._wait = lambda *_a, **_kw: None
+        b._click = lambda *_a, **_kw: setattr(b, "clicked", b.clicked + 1)
+        b.self_handle = "synth_viewer"
+        b.page = type(
+            "_P",
+            (),
+            {
+                "url": "https://www.tiktok.com/@x",
+                "wait_for_timeout": lambda _s, ms: clk.wait_ms(ms),
+                "evaluate": lambda _s, _js: ready_fn(clk.t),
+            },
+        )()
+        return b
+
+    # 1. Button appears at 57s while page still loading (complete would be 81s) -> opens and clicks!
+    clk1 = _Clock()
+    btn1 = _FakeBtn(lambda: 1 if clk1.t >= 57.0 else 0)
+    b1 = _make_browser(clk1, lambda t: "complete" if t >= 81.0 else "interactive")
+    with patch.object(dm_browser, "pick", return_value=btn1):
+        b1._open_thread("synth_target", monotonic_fn=clk1.now)
+    assert b1.clicked == 1 and 57.0 <= clk1.t < 75.0
+
+    # 2. readyState=='complete' at 5s with no button -> waits +10s (to ~15s) then DmRefused('blocked').
+    clk2 = _Clock()
+    btn2 = _FakeBtn(lambda: 0)
+    b2 = _make_browser(clk2, lambda t: "complete" if t >= 5.0 else "interactive")
+    with patch.object(dm_browser, "pick", return_value=btn2):
+        with pytest.raises(dm_browser.DmRefused) as exc2:
+            b2._open_thread("synth_target", monotonic_fn=clk2.now)
+    assert exc2.value.kind == "blocked" and 14.5 <= clk2.t < 20.0
+
+    # 3. Cap (75s) reached while still loading -> StepFailed('page_slow...'), NOT DmRefused('blocked').
+    clk3 = _Clock()
+    btn3 = _FakeBtn(lambda: 0)
+    b3 = _make_browser(clk3, lambda _t: "interactive")
+    with patch.object(dm_browser, "pick", return_value=btn3):
+        with pytest.raises(dm_browser.StepFailed, match="page_slow"):
+            b3._open_thread("synth_target", monotonic_fn=clk3.now)
+    assert abs(clk3.t - 75.0) <= 0.1
+
+    # 4. Caller time_left cap (20s) respected while loading -> StepFailed('page_slow...').
+    clk4 = _Clock()
+    btn4 = _FakeBtn(lambda: 0)
+    b4 = _make_browser(clk4, lambda _t: "loading")
+    with patch.object(dm_browser, "pick", return_value=btn4):
+        with pytest.raises(dm_browser.StepFailed, match="page_slow"):
+            b4._open_thread("synth_target", time_left=lambda: 20.0 - clk4.t, monotonic_fn=clk4.now)
+    assert abs(clk4.t - 20.0) <= 0.1
+
+    # 5. read_thread turns page_slow into exists=None (unknown), never exists=False (closed DM).
+    clk5 = _Clock()
+    btn5 = _FakeBtn(lambda: 0)
+    b5 = _make_browser(clk5, lambda _t: "loading")
+    with patch.object(dm_browser, "pick", return_value=btn5):
+        with patch.object(b5, "_open_thread", side_effect=dm_browser.StepFailed("page_slow: still loading")):
+            st = b5.read_thread("synth_target")
+    assert st.exists is None and st.detail == "StepFailed:page_slow"
 
 
 def test_dm_test_pipe_reports_dm_refused_kind_and_unreadable_exception_type(capsys) -> None:
