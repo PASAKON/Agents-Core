@@ -394,6 +394,13 @@ def test_live_send_waits_for_all_bubbles_and_enforces_20_per_hour(tmp_path: Path
     )
     assert rc == pipe.EXIT_OK and out["comparison"]["passed"] is True and cap["closed"] is True
     assert out["reply_bubbles"] == ["บับเบิลหนึ่งครับ", "บับเบิลสองครับ"]
+    assert out["first_bubble_s"] == 4.0
+
+    # Per-channel default wait timeouts and 20s poll interval (CTO 2027-01-01).
+    _, bl_dry = pipe.run_send(channel="black_liquidity", text="สเปรด01", live=False, viewer_config=cfg, keywords_yaml=kw)
+    _, mpk_dry = pipe.run_send(channel="mypasakon", text="อินดี้01", live=False, viewer_config=cfg, keywords_yaml=kw)
+    assert bl_dry["wait_timeout_s"] == 1200.0 and bl_dry["poll_s"] == 20.0
+    assert mpk_dry["wait_timeout_s"] == 2700.0 and mpk_dry["poll_s"] == 20.0
 
     # Fill 19 more attempts (total 20 in rolling hour) -> 21st refuses.
     for i in range(1, 20):

@@ -76,9 +76,13 @@ MIN_GAP_S = 45.0
 MAX_PER_HOUR = 20
 HOUR_WINDOW_S = 3600.0
 
-DEFAULT_WAIT_TIMEOUT_S = 180.0
+DEFAULT_WAIT_TIMEOUT_BY_CHANNEL: dict[str, float] = {
+    "black_liquidity": 1200.0,
+    "mypasakon": 2700.0,
+}
+DEFAULT_WAIT_TIMEOUT_S = 1200.0
 DEFAULT_SETTLE_S = 12.0
-DEFAULT_POLL_S = 4.0
+DEFAULT_POLL_S = 20.0
 
 EXIT_OK = 0
 EXIT_REFUSED = 2
@@ -658,10 +662,14 @@ def _wait_for_settled_replies(
     poll_s: float = DEFAULT_POLL_S,
     sleep_fn: Callable[[float], None] = time.sleep,
     monotonic_fn: Callable[[], float] = time.monotonic,
-) -> tuple[list[str], bool]:
-    """Poll the thread until new bot bubbles appear and stay quiet for `settle_s`."""
+) -> tuple[list[str], float | None, bool]:
+    """Poll the thread until new bot bubbles appear and stay quiet for `settle_s`.
+
+    Returns `(bubbles, first_bubble_s, timed_out)`.
+    """
     t_start = monotonic_fn()
     last_bubbles: list[str] = []
+    first_bubble_s: float | None = None
     last_change_ts: float | None = None
     while True:
         _check_browser_warning(browser)
@@ -669,16 +677,18 @@ def _wait_for_settled_replies(
             state = browser.read_thread(target_handle)
         except (dm_browser.VerificationWall, dm_browser.SignedOut) as exc:
             raise CaptchaOrWarningStop(type(exc).__name__) from exc
+        now_m = monotonic_fn()
         if state.exists and state.messages:
             cur = _extract_reply_bubbles_after_send(state.messages, sent_text, before_peer_texts)
             if cur != last_bubbles:
+                if cur and first_bubble_s is None:
+                    first_bubble_s = round(max(0.0, now_m - t_start), 2)
                 last_bubbles = cur
-                last_change_ts = monotonic_fn() if cur else None
-        now_m = monotonic_fn()
+                last_change_ts = now_m if cur else None
         if last_bubbles and last_change_ts is not None and (now_m - last_change_ts) >= settle_s:
-            return last_bubbles, False
+            return last_bubbles, first_bubble_s, False
         if (now_m - t_start) >= wait_timeout_s:
-            return last_bubbles, True
+            return last_bubbles, first_bubble_s, True
         sleep_fn(min(max(0.0, poll_s), max(0.0, wait_timeout_s - (now_m - t_start))))
 
 
@@ -693,7 +703,7 @@ def run_send(
     viewer_config: Path = DEFAULT_VIEWER_CONFIG,
     state_dir: Path = DEFAULT_STATE_DIR,
     keywords_yaml: Path | None = None,
-    wait_timeout_s: float = DEFAULT_WAIT_TIMEOUT_S,
+    wait_timeout_s: float | None = None,
     settle_s: float = DEFAULT_SETTLE_S,
     poll_s: float = DEFAULT_POLL_S,
     env: Mapping[str, str] | None = None,
@@ -714,6 +724,11 @@ def run_send(
     viewer_handle = load_viewer_handle(viewer_config)
     eff_state_dir = Path(state_dir)
     eff_env = dict(os.environ if env is None else env)
+    eff_wait_timeout_s = (
+        float(wait_timeout_s)
+        if wait_timeout_s is not None
+        else DEFAULT_WAIT_TIMEOUT_BY_CHANNEL.get(target.slug, DEFAULT_WAIT_TIMEOUT_S)
+    )
 
     expected_entry = match_expected_dm_reply(msg, channel=target.slug, keywords_yaml=keywords_yaml)
     expected_kw = expected_entry["keyword"] if expected_entry else None
@@ -727,7 +742,10 @@ def run_send(
             "sent_text": msg,
             "reply_bubbles": [],
             "reply_text": "",
+            "first_bubble_s": None,
             "elapsed_s": 0.0,
+            "wait_timeout_s": eff_wait_timeout_s,
+            "poll_s": poll_s,
             "expected_keyword": expected_kw,
             "expected_dm_reply": expected_bubbles,
             "comparison": {
@@ -817,12 +835,12 @@ def run_send(
                 now_ts=now_fn(),
             )
 
-        replies, timed_out = _wait_for_settled_replies(
+        replies, first_bubble_s, timed_out = _wait_for_settled_replies(
             browser,
             target_handle=target.self_handle,
             sent_text=msg,
             before_peer_texts=before_peer,
-            wait_timeout_s=wait_timeout_s,
+            wait_timeout_s=eff_wait_timeout_s,
             settle_s=settle_s,
             poll_s=poll_s,
             sleep_fn=sleep_fn,
@@ -839,6 +857,7 @@ def run_send(
             "sent_text": msg,
             "reply_bubbles": replies,
             "reply_text": "\n".join(replies),
+            "first_bubble_s": first_bubble_s,
             "elapsed_s": elapsed_s,
             "expected_keyword": expected_kw,
             "expected_dm_reply": expected_bubbles,
@@ -857,6 +876,7 @@ def run_send(
             "sent_text": msg,
             "reply_bubbles": [],
             "reply_text": "",
+            "first_bubble_s": None,
             "elapsed_s": elapsed_s,
             "expected_keyword": expected_kw,
             "expected_dm_reply": expected_bubbles,
@@ -885,7 +905,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--channel", required=True, help="black_liquidity or mypasakon")
     sp.add_argument("--text", required=True, help="Single message text to send")
     sp.add_argument("--live", action="store_true", help="Send live (default is dry-run)")
-    sp.add_argument("--wait-timeout", type=float, default=DEFAULT_WAIT_TIMEOUT_S)
+    sp.add_argument("--wait-timeout", type=float, default=None, help="Defaults: black_liquidity=1200s, mypasakon=2700s")
     sp.add_argument("--settle-seconds", type=float, default=DEFAULT_SETTLE_S)
     sp.add_argument("--poll-seconds", type=float, default=DEFAULT_POLL_S)
     return ap
