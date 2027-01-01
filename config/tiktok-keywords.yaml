@@ -100,10 +100,13 @@ unique_clip_keywords:
     arm: K-20261231-004
     keyword: "เช็กจุดW1"
     intent: value_magnet
-    fuzzy_aliases: []
+    fuzzy_aliases: ["เช็คจุดW1", "เช็กจุด", "เช็คจุด"]
     route: mpk_wave1_stack
     lead_magnet_keyword: "ชีททอง1"
     ebook_confirmed: true
+    dm_reply:
+      - "3 จุดดูต้นทุนพอร์ตทองครับ 1. สเปรด: ส่วนต่างราคา SELL กับ BUY ก่อนกด 2. ค่าคอมมิชชัน 3. Swap ของไม้ที่ถือข้ามคืน สองข้อหลังดูได้ที่หน้าประวัติ เลือก 1 เดือน"
+      - "อีบุ๊กอ่านกราฟทองฟรี รับได้ทาง LINE @mooniex ลิงก์อยู่หน้าโปรไฟล์ช่องครับ ทักไปแล้วพิมพ์ {keyword} ได้เลย"
     enabled: true
   - channel: mypasakon
     clip_id: K-20261231-004
@@ -111,7 +114,7 @@ unique_clip_keywords:
     arm: K-20261231-004
     keyword: "ตั้งค่าW1"
     intent: value_magnet
-    fuzzy_aliases: []
+    fuzzy_aliases: ["ตั่งค่าW1"]
     route: mpk_wave1_stack
     lead_magnet_keyword: "ชีททอง1"
     ebook_confirmed: true
@@ -123,7 +126,7 @@ unique_clip_keywords:
     arm: K-20261231-001
     keyword: "สเปรด01"
     intent: rebate
-    fuzzy_aliases: []
+    fuzzy_aliases: ["เสปรด01", "สเปรต01", "สเปรดศูนย์หนึ่ง"]
     route: rebate
     dm_reply:
       - "วิธีเช็กต้นทุนต่อไม้ใน MT5 ครับ เปิดเส้น Ask Price Line ในตั้งค่ากราฟ ช่องว่างระหว่าง Bid กับ Ask คือสเปรด ส่วนคอมมิชชันกับสวอปดูที่หน้าประวัติ เลือก 1 เดือนล่าสุด"
@@ -136,8 +139,12 @@ unique_clip_keywords:
     arm: K-20261231-001
     keyword: "เช็กโบรก02"
     intent: rebate
-    fuzzy_aliases: []
+    fuzzy_aliases: ["เช็คโบรก02", "เช็กโบรก", "เช็คโบรก"]
     route: rebate
+    dm_reply:
+      - "วิธีเช็กโบรกครับ 1. หาเลขใบอนุญาตที่ท้ายหน้าเว็บโบรก 2. เอาเลขนั้นไปค้นในเว็บของหน่วยงานที่ออกใบเอง อย่ากดลิงก์จากหน้าเว็บโบรก 3. ดูว่าชื่อบริษัทกับชื่อเว็บตรงกันทุกตัวอักษร"
+      - "ถ้าให้โอนเงินเข้าบัญชีชื่อคนธรรมดา หรือให้โอนเพิ่มก่อนถึงจะถอนได้ หยุดโอนทันทีครับ"
+      - "ตอนนี้ใช้โบรกไหนอยู่ พิมพ์ชื่อมาได้เลยครับ"
     enabled: true
   - channel: black_liquidity
     clip_id: K-20261231-001-C3
@@ -145,8 +152,12 @@ unique_clip_keywords:
     arm: K-20261231-001
     keyword: "รีเบต03"
     intent: rebate
-    fuzzy_aliases: []
+    fuzzy_aliases: ["รีเบท03"]
     route: rebate
+    dm_reply:
+      - "เงินคืนสเปรดคือส่วนหนึ่งของค่าสเปรดที่เราจ่ายโบรกทุกไม้ครับ ถ้าบัญชีอยู่ใต้โค้ชหรือพาร์ทเนอร์คนไหน ส่วนแบ่งนั้นไปที่เขา เราจะได้คืนหรือไม่ขึ้นกับข้อตกลง"
+      - "วิธีเช็ก: ถามซัพพอร์ตโบรกว่าบัญชีนี้อยู่ใต้พาร์ทเนอร์ไหม และมีเงินคืนให้เราหรือเปล่า"
+      - "ตอนนี้ใช้โบรกไหนอยู่ครับ เดี๋ยวช่วยดูขั้นตอนของโบรกนั้นให้"
     enabled: true
   - channel: black_liquidity
     clip_id: K-20261231-001-C4
@@ -154,7 +165,7 @@ unique_clip_keywords:
     arm: K-20261231-001
     keyword: "คืนสเปรด04"
     intent: rebate
-    fuzzy_aliases: []
+    fuzzy_aliases: ["คืนเสปรด04", "คืนสเปรต04"]
     route: rebate
     enabled: true
   - channel: black_liquidity
@@ -163,8 +174,12 @@ unique_clip_keywords:
     arm: K-20261231-001
     keyword: "เช็กถอน05"
     intent: rebate
-    fuzzy_aliases: []
+    fuzzy_aliases: ["เช็คถอน05", "เช็กถอน", "เช็คถอน"]
     route: rebate
+    dm_reply:
+      - "3 สัญญาณที่ต้องหยุดโอนครับ 1. ให้โอนภาษีหรือค่าธรรมเนียมเพิ่มก่อนถึงจะถอนได้ 2. ให้โอนเข้าบัญชีชื่อคนธรรมดา 3. เร่งเวลา ขู่ว่าจะล็อกบัญชี"
+      - "ถ้าโอนไปแล้ว เก็บสลิปกับแชทไว้ให้ครบ โทรแจ้งธนาคารทันที แล้วแจ้งสายด่วน 1441 ครับ"
+      - "ตอนนี้ติดอยู่กับเว็บไหน พิมพ์ชื่อมาได้เลยครับ ไม่ต้องส่งรหัสหรือเลขบัตร"
     enabled: true
   # #180 @mypasakon 5 clips (K-20261231-002, starting Sat 2 Jan 17:30 TH).
   - channel: mypasakon
@@ -173,7 +188,7 @@ unique_clip_keywords:
     arm: K-20261231-002
     keyword: "อินดี้01"
     intent: value_magnet
-    fuzzy_aliases: []
+    fuzzy_aliases: ["อินดี้", "อินดี01", "อินดิเคเตอร์", "อินดิเคเตอ", "moonrush", "moonflow"]
     route: mpk_wave1_stack
     lead_magnet_keyword: "ชีททอง1"
     ebook_confirmed: true
@@ -189,10 +204,14 @@ unique_clip_keywords:
     arm: K-20261231-002
     keyword: "เสี่ยง02"
     intent: value_magnet
-    fuzzy_aliases: []
+    fuzzy_aliases: ["เสียง02"]
     route: mpk_wave1_stack
     lead_magnet_keyword: "ชีททอง1"
     ebook_confirmed: true
+    dm_reply:
+      - "สูตรคิดล็อตทองแบบเสี่ยง 1% ครับ: ล็อต = (เงินในพอร์ต x 1%) หารด้วย (ระยะ SL เป็นดอลลาร์ x 100)"
+      - "เช่น พอร์ต 500 ดอลลาร์ เสี่ยงได้ 5 ดอลลาร์ ตั้ง SL ห่าง 5 ดอลลาร์ = 0.01 ล็อต (คิดแบบ 1 ล็อต = 100 ออนซ์ ยังไม่รวมสเปรด)"
+      - "อีบุ๊กอ่านกราฟทองฟรี รับได้ทาง LINE @mooniex ลิงก์อยู่หน้าโปรไฟล์ช่องครับ ทักไปแล้วพิมพ์ {keyword} ได้เลย"
     enabled: true
   - channel: mypasakon
     clip_id: K-20261231-002-C3
@@ -200,7 +219,7 @@ unique_clip_keywords:
     arm: K-20261231-002
     keyword: "กราฟทอง03"
     intent: value_magnet
-    fuzzy_aliases: []
+    fuzzy_aliases: ["กราฟทองคำ03"]
     route: sheet_gold_1
     lead_magnet_keyword: "ชีททอง1"
     ebook_confirmed: true
@@ -211,10 +230,14 @@ unique_clip_keywords:
     arm: K-20261231-002
     keyword: "ข่าวทอง04"
     intent: value_magnet
-    fuzzy_aliases: []
+    fuzzy_aliases: ["ข่าวทองคำ04"]
     route: mpk_wave1_stack
     lead_magnet_keyword: "ชีททอง1"
     ebook_confirmed: true
+    dm_reply:
+      - "เช็กลิสต์ก่อนข่าวแรงครับ 1. ดูเวลาข่าวในปฏิทินก่อนเปิดไม้ 2. ดูสเปรดจริงก่อนกด ช่วงข่าวจะถ่างกว่าปกติ 3. ลดล็อต หรือรอให้ข่าวผ่านก่อน"
+      - "SL ช่วงข่าวอาจได้ราคาแย่กว่าที่ตั้งไว้ครับ ให้คิดเผื่อไว้ในความเสี่ยงของไม้นั้น"
+      - "อีบุ๊กอ่านกราฟทองฟรี รับได้ทาง LINE @mooniex ลิงก์อยู่หน้าโปรไฟล์ช่องครับ ทักไปแล้วพิมพ์ {keyword} ได้เลย"
     enabled: true
   - channel: mypasakon
     clip_id: K-20261231-002-C5
@@ -222,10 +245,13 @@ unique_clip_keywords:
     arm: K-20261231-002
     keyword: "แผนทอง05"
     intent: value_magnet
-    fuzzy_aliases: []
+    fuzzy_aliases: ["แผนทองคำ05"]
     route: mpk_wave1_stack
     lead_magnet_keyword: "ชีททอง1"
     ebook_confirmed: true
+    dm_reply:
+      - "แผนเตรียมพอร์ตทองครับ 1. จดวันกับเวลาข่าวใหญ่ไว้ก่อน 2. กำหนดเงินที่ยอมเสียต่อไม้ ไม่เกิน 1% ของพอร์ต 3. ตัดสินใจล่วงหน้าว่าจะถือข้ามข่าวหรือปิดก่อน"
+      - "อีบุ๊กอ่านกราฟทองฟรี รับได้ทาง LINE @mooniex ลิงก์อยู่หน้าโปรไฟล์ช่องครับ ทักไปแล้วพิมพ์ {keyword} ได้เลย"
     enabled: true
 
   # #175 / T006 Lo-Fi Story pilot, 2-16 Jan 2027 (CEO Q-20261231-1216-405c). Story-only keywords.
@@ -244,7 +270,7 @@ unique_clip_keywords:
     arm: K-20261231-006
     keyword: "สตอรี่MPK"
     intent: value_magnet
-    fuzzy_aliases: []
+    fuzzy_aliases: ["สตอรีMPK", "สตอรี่เอ็มพีเค"]
     route: mpk_wave1_stack
     lead_magnet_keyword: "ชีททอง1"
     ebook_confirmed: true
