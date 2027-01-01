@@ -1176,22 +1176,78 @@ class BlDmBrowser:
         return False
 
     def _focus_composer(self, field: Any) -> None:
-        """Focus TikTok's DraftJS contenteditable composer (JS focus+click bypasses hit-test overlay,
-        falling back to `_click` when `.evaluate` is unavailable on synthetic test locators)."""
+        """Focus TikTok's composer with a real trusted click first so React/DraftJS/Lexical
+        registers Blink focus and a collapsed Selection before `Input.insertText`.
+        Falls back to physical bounding-box `mouse.click` and then JS focus+Selection."""
         refuse_never_click(*control_labels(field))
+        click_err: StepFailed | None = None
+        if callable(getattr(field, "click", None)):
+            try:
+                self._click(field, "dm_composer", timeout=ROW_CLICK_TIMEOUT_MS)
+                return
+            except NeverClick:
+                raise
+            except (StepFailed, TimeoutError) as exc:
+                click_err = exc if isinstance(exc, StepFailed) else StepFailed(str(exc))
+
+        bbox_fn = getattr(field, "bounding_box", None)
+        mouse = getattr(self.page, "mouse", None)
+        if callable(bbox_fn) and mouse is not None and callable(getattr(mouse, "click", None)):
+            try:
+                rect = bbox_fn()
+                if isinstance(rect, dict) and rect.get("width", 0) > 0 and rect.get("height", 0) > 0:
+                    cx = float(rect["x"]) + float(rect["width"]) / 2.0
+                    cy = float(rect["y"]) + float(rect["height"]) / 2.0
+                    mouse.click(cx, cy)
+                    return
+            except Exception:
+                pass
+
         evaluate = getattr(field, "evaluate", None)
         if evaluate is not None:
             try:
-                evaluate("el => { el.focus(); el.click(); }")
+                evaluate(
+                    "el => { el.focus(); el.click(); "
+                    "try { const s = window.getSelection(); const r = document.createRange(); "
+                    "r.selectNodeContents(el); r.collapse(false); s.removeAllRanges(); s.addRange(r); } "
+                    "catch (_) {} }"
+                )
                 return
             except Exception:
                 pass
+        if click_err is not None:
+            raise click_err
         self._click(field, "dm_composer", timeout=ROW_CLICK_TIMEOUT_MS)
+
+    @staticmethod
+    def _send_target_bounding_box(send_btn: Any) -> dict[str, float] | None:
+        """Prefer the clickable `<button>` / `[role='button']` ancestor rect when `send_btn` is an `<svg>`."""
+        evaluate = getattr(send_btn, "evaluate", None)
+        if callable(evaluate):
+            try:
+                rect = evaluate(
+                    "el => { const t = (el.closest && el.closest('button, [role=\"button\"]')) || el; "
+                    "const r = t.getBoundingClientRect(); "
+                    "return {x: r.x, y: r.y, width: r.width, height: r.height}; }"
+                )
+                if isinstance(rect, dict) and rect.get("width", 0) > 0 and rect.get("height", 0) > 0:
+                    return rect
+            except Exception:
+                pass
+        bbox_fn = getattr(send_btn, "bounding_box", None)
+        if callable(bbox_fn):
+            try:
+                rect = bbox_fn()
+                if isinstance(rect, dict) and rect.get("width", 0) > 0 and rect.get("height", 0) > 0:
+                    return rect
+            except Exception:
+                pass
+        return None
 
     def _click_send(self, send_btn: Any) -> None:
         """Click the DM Send control (`<svg data-e2e='dm-new-send-btn'>` live, `<button>` in fixtures).
-        Enforces `refuse_never_click` first, tries bounded Playwright click, and falls back to a
-        bubbling MouseEvent('click') or Enter when SVG hit-testing times out."""
+        Enforces `refuse_never_click` first, tries bounded Playwright click, and falls back to full
+        pointer/mouse events on the closest button/[role='button'] ancestor or Enter."""
         refuse_never_click(*control_labels(send_btn))
         try:
             self._click(send_btn, "dm_send", timeout=ROW_CLICK_TIMEOUT_MS)
@@ -1205,7 +1261,11 @@ class BlDmBrowser:
         if evaluate is not None:
             try:
                 evaluate(
-                    "el => el.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true}))"
+                    "el => { const t = (el.closest && el.closest('button, [role=\"button\"]')) || el; "
+                    "const opts = {bubbles: true, cancelable: true, composed: true}; "
+                    "for (const ev of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) { "
+                    "try { t.dispatchEvent(new (ev.startsWith('pointer') ? PointerEvent : MouseEvent)(ev, opts)); } "
+                    "catch (_) { t.dispatchEvent(new MouseEvent(ev, opts)); } } }"
                 )
                 return
             except Exception:
@@ -2613,23 +2673,128 @@ class BlDmBrowser:
                 except Exception:
                     continue
 
-    def _retry_send_if_stuck(self, field: Any, send_btn: Any) -> None:
-        """When `<svg data-e2e='dm-new-send-btn'>` ignores synthetic `MouseEvent('click')` in `?scene=business`
-        and non-URL text remains in DraftJS, retry via physical bounding-box mouse click and then Enter."""
-        refuse_never_click(*control_labels(send_btn))
-        bbox_fn = getattr(send_btn, "bounding_box", None)
-        mouse = getattr(self.page, "mouse", None)
-        if callable(bbox_fn) and mouse is not None and callable(getattr(mouse, "click", None)):
+    def _composer_has_unsent_text(self, field: Any, baseline_txt: str = "") -> bool:
+        cur_txt = self._composer_text(field)
+        if not cur_txt:
+            return False
+        if baseline_txt and cur_txt == baseline_txt:
+            return False
+        return True
+
+    @staticmethod
+    def _selector_count(target: Any, selector: str) -> int:
+        loc_fn = getattr(target, "locator", None)
+        if not callable(loc_fn):
+            return 0
+        try:
+            return int(loc_fn(selector).count())
+        except Exception:
+            return 0
+
+    def _is_dm_new_input_editor_page(self, scope: Any, root: Any) -> bool:
+        return (
+            self._selector_count(scope, "[data-e2e='dm-new-input-editor']") > 0
+            or self._selector_count(root, "[data-e2e='dm-new-input-editor']") > 0
+        )
+
+    def _count_enabled_dm_new_send_btn(self, scope: Any, root: Any) -> int:
+        for target in (scope, root):
+            loc_fn = getattr(target, "locator", None)
+            if not callable(loc_fn):
+                continue
             try:
-                rect = bbox_fn()
-                if isinstance(rect, dict) and rect.get("width", 0) > 0 and rect.get("height", 0) > 0:
-                    cx = float(rect["x"]) + float(rect["width"]) / 2.0
-                    cy = float(rect["y"]) + float(rect["height"]) / 2.0
-                    mouse.click(cx, cy)
-                    self._wait(1000.0, 2000.0)
+                loc = loc_fn("[data-e2e='dm-new-send-btn']")
+                cnt = int(loc.count())
+                if cnt <= 0:
+                    continue
+                eval_fn = getattr(loc.last, "evaluate", None)
+                if callable(eval_fn):
+                    enabled = eval_fn(
+                        "el => { const b = (el.closest && el.closest('button, [role=\"button\"]')) || el; "
+                        "return !(b.disabled === true || b.getAttribute('aria-disabled') === 'true' "
+                        "|| el.getAttribute('aria-disabled') === 'true'); }"
+                    )
+                    if isinstance(enabled, bool):
+                        return cnt if enabled else 0
+                return cnt
+            except Exception:
+                continue
+        return 0
+
+    def _pump_ms(self, ms: float) -> None:
+        wait_fn = getattr(self.page, "wait_for_timeout", None)
+        if callable(wait_fn):
+            wait_fn(int(max(0.0, ms) * self.pace))
+
+    def _insert_bubble_verified(self, scope: Any, root: Any, field: Any, bubble: str) -> None:
+        """Insert one bubble and fall back to ClipboardEvent paste / execCommand / keyboard.type
+        if `[data-e2e='dm-new-send-btn']` stays absent/disabled on a `dm-new-input-editor` page."""
+        # Step A: single-call insert preserves Thai combining marks in TikTok composers.
+        self.page.keyboard.insert_text(bubble)
+        self._pump_ms(250.0)
+        if not callable(getattr(field, "evaluate", None)):
+            return
+        if not self._is_dm_new_input_editor_page(scope, root):
+            return
+        if self._count_enabled_dm_new_send_btn(scope, root) > 0:
+            return
+
+        # Step B: synthetic ClipboardEvent paste (or execCommand insertText) to trigger React editorState.
+        self._clear_composer(field)
+        self._focus_composer(field)
+        try:
+            field.evaluate(
+                "(el, text) => { el.focus(); "
+                "try { const dt = new DataTransfer(); dt.setData('text/plain', text); "
+                "el.dispatchEvent(new ClipboardEvent('paste', {clipboardData: dt, bubbles: true, cancelable: true})); } "
+                "catch (_) {} "
+                "if (!(el.innerText || '').trim()) { document.execCommand('insertText', false, text); } }",
+                bubble,
+            )
+        except Exception:
+            pass
+        self._pump_ms(300.0)
+        if self._count_enabled_dm_new_send_btn(scope, root) > 0:
+            return
+
+        # Step C: real per-key events (keydown/keypress/beforeinput/input/keyup) when paste didn't update React.
+        keyboard = getattr(self.page, "keyboard", None)
+        type_fn = getattr(keyboard, "type", None) if keyboard is not None else None
+        if callable(type_fn):
+            self._clear_composer(field)
+            self._focus_composer(field)
+            try:
+                type_fn(bubble, delay=25)
+            except TypeError:
+                type_fn(bubble)
+            self._pump_ms(300.0)
+
+    def _count_out_bubbles(self, scope: Any, root: Any) -> int | None:
+        try:
+            msgs, err = _read_bubbles(scope, self_handle=getattr(self, "self_handle", ""))
+            if not msgs and scope is not root:
+                msgs, err = _read_bubbles(root, self_handle=getattr(self, "self_handle", ""))
+            if err:
+                return None
+            return sum(1 for m in msgs if getattr(m, "direction", "") == "out")
+        except Exception:
+            return None
+
+    def _retry_send_if_stuck(self, field: Any, send_btn: Any, *, baseline_txt: str = "") -> None:
+        """When `<svg data-e2e='dm-new-send-btn'>` ignores synthetic events in `?scene=business`
+        and non-URL text remains in DraftJS, retry via the clickable ancestor bounding box then Enter."""
+        refuse_never_click(*control_labels(send_btn))
+        mouse = getattr(self.page, "mouse", None)
+        rect = self._send_target_bounding_box(send_btn)
+        if rect is not None and mouse is not None and callable(getattr(mouse, "click", None)):
+            try:
+                cx = float(rect["x"]) + float(rect["width"]) / 2.0
+                cy = float(rect["y"]) + float(rect["height"]) / 2.0
+                mouse.click(cx, cy)
+                self._wait(1000.0, 2000.0)
             except Exception:
                 pass
-        if not self._composer_text(field):
+        if not self._composer_has_unsent_text(field, baseline_txt):
             return
         keyboard = getattr(self.page, "keyboard", None)
         if keyboard is not None and callable(getattr(keyboard, "press", None)):
@@ -2686,6 +2851,7 @@ class BlDmBrowser:
     ) -> int:
         """Type each <=300-char part into DraftJS `dm_composer` and click `dm_send`, pausing 3-8 s."""
         self._refuse_brand_leak(parts)
+        self._bring_to_front_safe(self.page)
         chatbox = pick(root, "dm_chatbox")
         scope = chatbox.first if chatbox.count() else root
         box = pick(scope, "dm_composer")
@@ -2735,9 +2901,10 @@ class BlDmBrowser:
                 )
             field = box.last
             self._clear_composer(field)
+            baseline_txt = self._composer_text(field)
+            out_before = self._count_out_bubbles(scope, root)
             self._focus_composer(field)
-            # one insert per bubble: per-key typing drops Thai marks in TikTok's composers
-            self.page.keyboard.insert_text(bubble)
+            self._insert_bubble_verified(scope, root, field, bubble)
             send = pick(scope, "dm_send")
             if not send.count():
                 send = pick(root, "dm_send")
@@ -2746,13 +2913,19 @@ class BlDmBrowser:
             self.send_clicked = True
             self._click_send(send.last)
             self._wait(1600.0, 3200.0)
-            if self._composer_text(field) and not re.search(r"https?://", bubble, re.I):
-                self._retry_send_if_stuck(field, send.last)
-            if self._composer_text(field):
+            if self._composer_has_unsent_text(field, baseline_txt) and not re.search(r"https?://", bubble, re.I):
+                self._retry_send_if_stuck(field, send.last, baseline_txt=baseline_txt)
+            transmitted = not self._composer_has_unsent_text(field, baseline_txt)
+            if not transmitted and out_before is not None:
+                out_after = self._count_out_bubbles(scope, root)
+                if out_after is not None and out_after > out_before:
+                    transmitted = True
+                    self._clear_composer(field)
+            if transmitted:
+                sent_parts += 1
+            else:
                 self._last_blocked_bubbles.append(bubble)
                 self._clear_composer(field)
-            else:
-                sent_parts += 1
         return sent_parts
 
     def send_dm(

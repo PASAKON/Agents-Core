@@ -401,3 +401,229 @@ def test_privacy_block_detection_and_zero_parts_classification() -> None:
         with pytest.raises(dm_browser.DmRefused) as exc_pb:
             b._ensure_parts_transmitted(0, 1, root=root)
         assert exc_pb.value.kind == "dm_privacy_blocked"
+
+
+def test_trusted_focus_react_insert_fallback_and_send_ancestor_click() -> None:
+    # 1. _focus_composer tries trusted click first, then bounding-box mouse.click, then JS focus+Selection.
+    calls: list[str] = []
+
+    class _Field:
+        def __init__(self, *, fail_click: bool = False, rect: dict | None = None) -> None:
+            self.fail_click = fail_click
+            self._rect = rect
+            self.evals: list[str] = []
+
+        def click(self, timeout=None) -> None:
+            calls.append(f"click:{timeout}")
+            if self.fail_click:
+                raise TimeoutError("blocked")
+
+        def bounding_box(self):
+            return self._rect
+
+        def inner_text(self) -> str:
+            return ""
+
+        def evaluate(self, js: str, arg=None):
+            self.evals.append(js)
+            calls.append("js_eval")
+
+    b = dm_browser.BlDmBrowser.__new__(dm_browser.BlDmBrowser)
+    b.pace = 1.0
+    mouse_clicks: list[tuple[float, float]] = []
+    b.page = type(
+        "_P",
+        (),
+        {
+            "mouse": type("_M", (), {"click": lambda _s, x, y: mouse_clicks.append((x, y))})(),
+            "keyboard": type(
+                "_K",
+                (),
+                {
+                    "insert_text": lambda _s, t: calls.append(f"insert:{t}"),
+                    "type": lambda _s, t, delay=0: calls.append(f"type:{t}:{delay}"),
+                    "press": lambda _s, k: calls.append(f"press:{k}"),
+                },
+            )(),
+            "wait_for_timeout": lambda _s, _ms: None,
+        },
+    )()
+
+    f_ok = _Field()
+    b._focus_composer(f_ok)
+    assert calls == [f"click:{dm_browser.ROW_CLICK_TIMEOUT_MS}"]
+    assert f_ok.evals == []
+
+    calls.clear()
+    f_bbox = _Field(fail_click=True, rect={"x": 10.0, "y": 20.0, "width": 100.0, "height": 40.0})
+    b._focus_composer(f_bbox)
+    assert mouse_clicks == [(60.0, 40.0)]
+    assert f_bbox.evals == []
+
+    calls.clear()
+    f_js = _Field(fail_click=True, rect=None)
+    b._focus_composer(f_js)
+    assert any("createRange" in js and "getSelection" in js for js in f_js.evals)
+
+    # 2. _insert_bubble_verified runs ClipboardEvent paste then keyboard.type(delay=25) when
+    #    dm-new-input-editor is mounted and dm-new-send-btn stays 0.
+    calls.clear()
+    send_ready = {"enabled": False}
+
+    class _FakeSendLoc:
+        def __init__(self) -> None:
+            self.last = self
+
+        def count(self) -> int:
+            return 1 if send_ready["enabled"] else 0
+
+        def evaluate(self, _js: str):
+            return send_ready["enabled"]
+
+    class _Scope:
+        def locator(self, sel: str):
+            if sel == "[data-e2e='dm-new-input-editor']":
+                return type("_L", (), {"count": lambda _s: 1})()
+            if sel == "[data-e2e='dm-new-send-btn']":
+                return _FakeSendLoc()
+            return type("_L", (), {"count": lambda _s: 0})()
+
+    f_react = _Field()
+    b._insert_bubble_verified(_Scope(), _Scope(), f_react, "สเปรด01")
+    assert "insert:สเปรด01" in calls
+    assert any("ClipboardEvent('paste'" in js and "execCommand('insertText'" in js for js in f_react.evals)
+    assert "type:สเปรด01:25" in calls
+
+    # When dm-new-send-btn IS active after Step A, neither paste nor keyboard.type runs.
+    calls.clear()
+    send_ready["enabled"] = True
+    f_fast = _Field()
+    b._insert_bubble_verified(_Scope(), _Scope(), f_fast, "สเปรด01")
+    assert calls == ["insert:สเปรด01"]
+    assert f_fast.evals == []
+
+    # 3. _click_send JS fallback dispatches pointer/mouse sequence on closest button/[role='button'].
+    send_evals: list[str] = []
+
+    class _SvgSend:
+        def click(self, timeout=None) -> None:
+            raise TimeoutError("svg hit-test timeout")
+
+        def evaluate(self, js: str):
+            send_evals.append(js)
+            if "getBoundingClientRect" in js:
+                return {"x": 200.0, "y": 500.0, "width": 30.0, "height": 20.0}
+            return None
+
+    b._click_send(_SvgSend())
+    assert len(send_evals) == 1
+    assert "closest('button, [role=\"button\"]')" in send_evals[0]
+    for ev in ("pointerdown", "mousedown", "pointerup", "mouseup", "click"):
+        assert ev in send_evals[0]
+    assert dm_browser.BlDmBrowser._send_target_bounding_box(_SvgSend()) == {
+        "x": 200.0,
+        "y": 500.0,
+        "width": 30.0,
+        "height": 20.0,
+    }
+
+
+def test_type_and_send_parts_baseline_placeholder_and_out_bubble_confirmation() -> None:
+    events: list[str] = []
+    state = {"text": "Type a message...", "out_count": 0}
+
+    class _Comp:
+        def __init__(self) -> None:
+            self.last = self
+
+        def count(self) -> int:
+            return 1
+
+        def click(self, timeout=None) -> None:
+            events.append("focus_click")
+
+        def inner_text(self) -> str:
+            return state["text"]
+
+        def evaluate(self, js: str, arg=None):
+            if "execCommand('delete'" in js:
+                events.append("clear")
+            return None
+
+    class _SendBtn:
+        def __init__(self) -> None:
+            self.last = self
+
+        def count(self) -> int:
+            return 1
+
+        def click(self, timeout=None) -> None:
+            events.append("send_click")
+            # Simulate placeholder returning after send -> counts as transmitted.
+            state["text"] = "Type a message..."
+
+    class _Page:
+        keyboard = type(
+            "_K",
+            (),
+            {
+                "insert_text": lambda _s, t: state.__setitem__("text", t),
+                "press": lambda _s, _k: None,
+            },
+        )()
+
+        def bring_to_front(self) -> None:
+            events.append("bring_to_front")
+
+        def wait_for_timeout(self, _ms: int) -> None:
+            return None
+
+    b = dm_browser.BlDmBrowser.__new__(dm_browser.BlDmBrowser)
+    b.page = _Page()
+    b._chat = {}
+    b.pace = 1.0
+    b.channel = type("_Ch", (), {"slug": "black_liquidity"})()
+    b.self_handle = "synth_viewer"
+    b._wait = lambda *_a, **_kw: None
+    b._last_blocked_bubbles = []
+    b._count_out_bubbles = lambda _s, _r: state["out_count"]
+
+    comp = _Comp()
+    sbtn = _SendBtn()
+
+    def _p(_root, key: str):
+        if key == "dm_composer":
+            return comp
+        if key == "dm_send":
+            return sbtn
+        return type("_Empty", (), {"count": lambda _s: 0})()
+
+    with patch.object(dm_browser, "pick", side_effect=_p):
+        sent = b._type_and_send_parts(b.page, ["สเปรด01"])
+    assert sent == 1
+    assert "bring_to_front" in events
+    assert "focus_click" in events
+
+    # Case 2: raw composer text lingers, but outgoing bubble count increased -> counts as sent!
+    state["text"] = "placeholder"
+    state["out_count"] = 1
+
+    class _SendBtnRaw(_SendBtn):
+        def click(self, timeout=None) -> None:
+            events.append("send_click_raw")
+            state["out_count"] = 2
+
+    sbtn2 = _SendBtnRaw()
+
+    def _p2(_root, key: str):
+        if key == "dm_composer":
+            return comp
+        if key == "dm_send":
+            return sbtn2
+        return type("_Empty", (), {"count": lambda _s: 0})()
+
+    b._retry_send_if_stuck = lambda *_a, **_kw: None
+    with patch.object(dm_browser, "pick", side_effect=_p2):
+        sent2 = b._type_and_send_parts(b.page, ["สเปรด01"])
+    assert sent2 == 1
+    assert "send_click_raw" in events
