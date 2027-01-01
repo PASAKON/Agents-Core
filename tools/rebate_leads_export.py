@@ -34,6 +34,8 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from lib import dm_test_account as dta  # noqa: E402
+
 DEFAULT_KEYWORDS_CONFIG = ROOT / "config" / "tiktok-keywords.yaml"
 BKK = timezone(timedelta(hours=7))
 SCHEMA_VERSION = "1.1"
@@ -331,6 +333,7 @@ def _scan_tiktok_comments(
     totals: dict[str, dict[str, Any]],
     *,
     default_channel: str = "black_liquidity",
+    excluded_viewer: str | None = None,
 ) -> dict[str, Any]:
     broker_kws = cfg.get("broker_keywords") or {}
     con, err = _open_sqlite_ro(db_path)
@@ -385,6 +388,8 @@ def _scan_tiktok_comments(
             continue
 
         ts_ev = ts_c or ts_u
+        if dta.is_excluded_test_account(d.get("author"), ts_ev, excluded_handle=excluded_viewer):
+            continue
         wins = _windows_for_ts(ts_ev, bounds)
         if not wins:
             continue
@@ -462,6 +467,7 @@ def _scan_tiktok_dms(
     totals: dict[str, dict[str, Any]],
     *,
     default_channel: str = "black_liquidity",
+    excluded_viewer: str | None = None,
 ) -> dict[str, Any]:
     broker_kws = cfg.get("broker_keywords") or {}
     con, err = _open_sqlite_ro(db_path)
@@ -472,11 +478,14 @@ def _scan_tiktok_dms(
         msg_cols = _table_columns(con, "messages")
         if "id" not in conv_cols:
             return _source_status(None, end_utc=end_utc, stale_after_h=stale_after_h, err="missing_conversations_table")
-        csel = [c for c in ("id", "intent", "broker", "stage", "needs_human", "last_user_msg_at", "created_at", "updated_at") if c in conv_cols]
+        csel = [
+            c for c in ("id", "user_handle", "intent", "broker", "stage", "needs_human", "last_user_msg_at", "created_at", "updated_at")
+            if c in conv_cols
+        ]
         conv_rows = [dict(r) for r in con.execute(f"SELECT {', '.join(csel)} FROM conversations").fetchall()]
         msg_rows: list[dict[str, Any]] = []
         if "conversation_id" in msg_cols:
-            msel = [c for c in ("conversation_id", "direction", "intent", "text", "ts", "status") if c in msg_cols]
+            msel = [c for c in ("conversation_id", "user_handle", "direction", "intent", "text", "ts", "status") if c in msg_cols]
             msg_rows = [dict(r) for r in con.execute(f"SELECT {', '.join(msel)} FROM messages").fetchall()]
     except sqlite3.Error as exc:
         return _source_status(None, end_utc=end_utc, stale_after_h=stale_after_h, err=f"sqlite_error:{type(exc).__name__}")
@@ -489,12 +498,16 @@ def _scan_tiktok_dms(
     for c in conv_rows:
         cid = c["id"]
         conv_by_id[cid] = c
-        if int(c.get("needs_human") or 0) == 1:
-            open_handoffs += 1
+        conv_latest_ts: datetime | None = None
         for k in ("last_user_msg_at", "updated_at", "created_at"):
             t = _parse_ts_utc(c.get(k))
             if t is not None and (last_ts is None or t > last_ts):
                 last_ts = t
+            if t is not None and (conv_latest_ts is None or t > conv_latest_ts):
+                conv_latest_ts = t
+        if int(c.get("needs_human") or 0) == 1:
+            if not dta.is_excluded_test_account(c.get("user_handle"), conv_latest_ts, excluded_handle=excluded_viewer):
+                open_handoffs += 1
     for m in msg_rows:
         t = _parse_ts_utc(m.get("ts"))
         if t is not None and (last_ts is None or t > last_ts):
@@ -509,11 +522,18 @@ def _scan_tiktok_dms(
         totals[w]["human_handoffs_open"] += open_handoffs
 
     msgs_by_conv: dict[Any, list[dict[str, Any]]] = defaultdict(list)
+    excluded_msg_convs: set[Any] = set()
     for m in msg_rows:
         direction = _norm_text(m.get("direction"))
         status = _norm_text(m.get("status"))
         if direction == "in" and status != "dry_run":
-            msgs_by_conv[m.get("conversation_id")].append(m)
+            cid_m = m.get("conversation_id")
+            conv_handle = (conv_by_id.get(cid_m) or {}).get("user_handle")
+            eff_handle = m.get("user_handle") or conv_handle
+            if dta.is_excluded_test_account(eff_handle, m.get("ts"), excluded_handle=excluded_viewer):
+                excluded_msg_convs.add(cid_m)
+                continue
+            msgs_by_conv[cid_m].append(m)
 
     seen: set[tuple[str, str, str]] = set()
     for cid, c in conv_by_id.items():
@@ -530,8 +550,15 @@ def _scan_tiktok_dms(
             if mt is not None:
                 msg_ts_list.append(mt)
 
-        fallback_ts = _parse_ts_utc(c.get("last_user_msg_at")) or _parse_ts_utc(c.get("created_at"))
-        all_ts = msg_ts_list if msg_ts_list else ([fallback_ts] if fallback_ts is not None else [])
+        if not msg_ts_list:
+            if cid in excluded_msg_convs:
+                continue
+            fallback_ts = _parse_ts_utc(c.get("last_user_msg_at")) or _parse_ts_utc(c.get("created_at"))
+            if dta.is_excluded_test_account(c.get("user_handle"), fallback_ts, excluded_handle=excluded_viewer):
+                continue
+            all_ts = [fallback_ts] if fallback_ts is not None else []
+        else:
+            all_ts = msg_ts_list
         if not all_ts:
             continue
 
@@ -723,7 +750,9 @@ def build_rebate_leads(
     channel: str | None = None,
     mpk_comments_db: Path | None = None,
     mpk_dm_db: Path | None = None,
+    viewer_config: Path | None = None,
 ) -> dict[str, Any]:
+    excluded_viewer, viewer_warn = dta.load_excluded_test_viewer(viewer_config, warn=True)
     eff_cfg = dict(cfg) if cfg is not None else load_keywords_config(keywords_config)
     settings = eff_cfg.get("settings") or {}
     src_cfg = eff_cfg.get("sources") or {}
@@ -775,10 +804,12 @@ def build_rebate_leads(
         mpk_c_path = comments_db or p_mpk_comments or _resolve_path(root, "state/mpk-comment-reply/ledger.sqlite3")
         mpk_d_path = dm_db or p_mpk_dm or _resolve_path(root, "/opt/MoonieXHQ/Work/mpk-dm/state/mpk_dm.sqlite3")
         mpk_c_st = _scan_tiktok_comments(
-            mpk_c_path, eff_cfg, bounds, end_utc, stale_h, clips, totals, default_channel="mypasakon"
+            mpk_c_path, eff_cfg, bounds, end_utc, stale_h, clips, totals,
+            default_channel="mypasakon", excluded_viewer=excluded_viewer,
         )
         mpk_d_st = _scan_tiktok_dms(
-            mpk_d_path, eff_cfg, bounds, end_utc, stale_h, clips, totals, default_channel="mypasakon"
+            mpk_d_path, eff_cfg, bounds, end_utc, stale_h, clips, totals,
+            default_channel="mypasakon", excluded_viewer=excluded_viewer,
         )
         line_st = _scan_line_care(p_care, p_line_counts, eff_cfg, bounds, end_utc, stale_h, clips, totals)
         sources: dict[str, Any] = {
@@ -793,10 +824,12 @@ def build_rebate_leads(
         }
     else:
         bl_c_st = _scan_tiktok_comments(
-            p_comments, eff_cfg, bounds, end_utc, stale_h, clips, totals, default_channel="black_liquidity"
+            p_comments, eff_cfg, bounds, end_utc, stale_h, clips, totals,
+            default_channel="black_liquidity", excluded_viewer=excluded_viewer,
         )
         bl_d_st = _scan_tiktok_dms(
-            p_dm, eff_cfg, bounds, end_utc, stale_h, clips, totals, default_channel="black_liquidity"
+            p_dm, eff_cfg, bounds, end_utc, stale_h, clips, totals,
+            default_channel="black_liquidity", excluded_viewer=excluded_viewer,
         )
         line_st = _scan_line_care(p_care, p_line_counts, eff_cfg, bounds, end_utc, stale_h, clips, totals)
         by_channel["black_liquidity"] = {
@@ -808,10 +841,12 @@ def build_rebate_leads(
             mpk_c_path = p_mpk_comments or _resolve_path(root, "state/mpk-comment-reply/ledger.sqlite3")
             mpk_d_path = p_mpk_dm or _resolve_path(root, "/opt/MoonieXHQ/Work/mpk-dm/state/mpk_dm.sqlite3")
             mpk_c_st = _scan_tiktok_comments(
-                mpk_c_path, eff_cfg, bounds, end_utc, stale_h, clips, totals, default_channel="mypasakon"
+                mpk_c_path, eff_cfg, bounds, end_utc, stale_h, clips, totals,
+                default_channel="mypasakon", excluded_viewer=excluded_viewer,
             )
             mpk_dm_st = _scan_tiktok_dms(
-                mpk_d_path, eff_cfg, bounds, end_utc, stale_h, clips, totals, default_channel="mypasakon"
+                mpk_d_path, eff_cfg, bounds, end_utc, stale_h, clips, totals,
+                default_channel="mypasakon", excluded_viewer=excluded_viewer,
             )
             by_channel["mypasakon"] = {
                 "sources": {"tiktok_comments": mpk_c_st, "tiktok_dm": mpk_dm_st},
@@ -888,6 +923,8 @@ def build_rebate_leads(
         generic_share_by_w[w] = round((gen_num / denom) * 100.0, 1)
 
     flags: list[str] = []
+    if viewer_warn:
+        flags.append(f"warn:{viewer_warn}")
     missing_sources = [k for k, v in sources.items() if v.get("status") in ("error", "not_wired", "manual_or_not_wired")]
     if missing_sources:
         flags.append(f"missing_sources_list:{','.join(missing_sources)}")
@@ -941,6 +978,7 @@ def export_rebate_leads(
     channel: str | None = None,
     mpk_comments_db: Path | None = None,
     mpk_dm_db: Path | None = None,
+    viewer_config: Path | None = None,
 ) -> tuple[dict[str, Any], Path]:
     payload = build_rebate_leads(
         date_str=date_str,
@@ -954,6 +992,7 @@ def export_rebate_leads(
         channel=channel,
         mpk_comments_db=mpk_comments_db,
         mpk_dm_db=mpk_dm_db,
+        viewer_config=viewer_config,
     )
     target = out_path or (root / "state" / "cgo" / "daily" / date_str / "rebate_leads.json")
     _write_json_atomic(target, payload)
@@ -967,6 +1006,7 @@ def export_cta_comment_funnel_events(
     cfg: Mapping[str, Any] | None = None,
     default_channel: str = "black_liquidity",
     env: Mapping[str, str] | None = None,
+    viewer_config: Path | None = None,
 ) -> dict[str, Any]:
     """Read-only, idempotent `cta_comment_matched` emission from comment ledger (`actions.context`).
 
@@ -979,6 +1019,8 @@ def export_cta_comment_funnel_events(
         key = cfe.load_hmac_key(env)
     except cfe.MissingHmacKeyError as exc:
         return {"ok": False, "emitted": 0, "inserted": 0, "reason": str(exc)}
+
+    excluded_viewer, viewer_warn = dta.load_excluded_test_viewer(viewer_config, warn=True)
 
     eff_cfg = dict(cfg) if cfg is not None else load_keywords_config()
     con, err = _open_sqlite_ro(comments_db)
@@ -1010,6 +1052,9 @@ def export_cta_comment_funnel_events(
             continue
         ts_ev = _parse_ts_utc(d.get("created_at")) or _parse_ts_utc(d.get("updated_at"))
         if ts_ev is None:
+            skipped += 1
+            continue
+        if dta.is_excluded_test_account(author, ts_ev, excluded_handle=excluded_viewer):
             skipped += 1
             continue
         comment_text = str(d.get("comment_text") or "")

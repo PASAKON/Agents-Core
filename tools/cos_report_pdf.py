@@ -38,6 +38,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from lib import dm_test_account as dta  # noqa: E402
 from lib import report_pdf_layout as layout  # noqa: E402
 from tools import (  # noqa: E402
     broker_revenue,
@@ -401,15 +402,25 @@ def _collect_line_oa(
     }, missing
 
 
+_UNSET: Any = object()
+
+
 def _collect_tiktok_dm(
     start: date,
     end: date,
     *,
     dm_dbs: tuple[tuple[str, Path], ...] = DEFAULT_DM_DBS,
+    viewer_config: Path | None = None,
+    excluded_handle: Any = _UNSET,
 ) -> tuple[dict[str, Any], list[dict[str, str]]]:
     missing: list[dict[str, str]] = []
     per_ch: dict[str, dict[str, int | None]] = {}
     ok_any = False
+    excl = (
+        dta.load_excluded_test_viewer(viewer_config, warn=True)[0]
+        if excluded_handle is _UNSET
+        else excluded_handle
+    )
     for channel, db_path in dm_dbs:
         if not db_path.is_file():
             missing.append({"source": f"tiktok_dm:{channel}", "reason": "db_missing"})
@@ -417,9 +428,15 @@ def _collect_tiktok_dm(
             continue
         try:
             with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)) as conn:
-                m_rows = conn.execute("SELECT direction, status, ts FROM messages").fetchall()
+                m_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+                if "user_handle" in m_cols:
+                    m_rows = conn.execute("SELECT user_handle, direction, status, ts FROM messages").fetchall()
+                else:
+                    m_rows = [(None, d, s, t) for d, s, t in conn.execute("SELECT direction, status, ts FROM messages").fetchall()]
                 in_c = out_c = 0
-                for direction, status, ts in m_rows:
+                for handle, direction, status, ts in m_rows:
+                    if dta.is_excluded_test_account(handle, ts, excluded_handle=excl):
+                        continue
                     d_obj = _parse_bkk_date(ts)
                     if d_obj is None or not (start <= d_obj <= end):
                         continue
@@ -427,11 +444,18 @@ def _collect_tiktok_dm(
                         in_c += 1
                     elif direction == "out" and str(status or "") == "sent":
                         out_c += 1
-                esc_rows = conn.execute("SELECT mode, created_at FROM escalations").fetchall()
+                e_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(escalations)").fetchall()}
+                if "user_handle" in e_cols:
+                    esc_rows = conn.execute("SELECT user_handle, mode, created_at FROM escalations").fetchall()
+                else:
+                    esc_rows = [(None, m, t) for m, t in conn.execute("SELECT mode, created_at FROM escalations").fetchall()]
                 esc_c = sum(
                     1
-                    for mode, ts in esc_rows
-                    if mode == "live" and (d_obj := _parse_bkk_date(ts)) is not None and start <= d_obj <= end
+                    for handle, mode, ts in esc_rows
+                    if mode == "live"
+                    and not dta.is_excluded_test_account(handle, ts, excluded_handle=excl)
+                    and (d_obj := _parse_bkk_date(ts)) is not None
+                    and start <= d_obj <= end
                 )
             ok_any = True
             per_ch[channel] = {"in": in_c, "out": out_c, "escalated": esc_c}
@@ -454,11 +478,18 @@ def _collect_tiktok_comments(
     end: date,
     *,
     comment_dbs: tuple[tuple[str, Path], ...] = DEFAULT_COMMENT_DBS,
+    viewer_config: Path | None = None,
+    excluded_handle: Any = _UNSET,
 ) -> tuple[dict[str, Any], list[dict[str, str]]]:
     """Count verified sent replies only (`status = 'sent'`; `retry_ok` means proved NOT sent)."""
     missing: list[dict[str, str]] = []
     per_ch: dict[str, int | None] = {}
     ok_any = False
+    excl = (
+        dta.load_excluded_test_viewer(viewer_config, warn=True)[0]
+        if excluded_handle is _UNSET
+        else excluded_handle
+    )
     for channel, db_path in comment_dbs:
         if not db_path.is_file():
             missing.append({"source": f"tiktok_comments:{channel}", "reason": "db_missing"})
@@ -466,10 +497,25 @@ def _collect_tiktok_comments(
             continue
         try:
             with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)) as conn:
-                rows = conn.execute(
-                    "SELECT updated_at FROM actions WHERE kind='reply' AND status = 'sent'"
-                ).fetchall()
-            cnt = sum(1 for (ts,) in rows if (d_obj := _parse_bkk_date(ts)) is not None and start <= d_obj <= end)
+                a_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(actions)").fetchall()}
+                if "author" in a_cols:
+                    rows = conn.execute(
+                        "SELECT author, updated_at FROM actions WHERE kind='reply' AND status = 'sent'"
+                    ).fetchall()
+                else:
+                    rows = [
+                        (None, ts)
+                        for (ts,) in conn.execute(
+                            "SELECT updated_at FROM actions WHERE kind='reply' AND status = 'sent'"
+                        ).fetchall()
+                    ]
+            cnt = sum(
+                1
+                for author, ts in rows
+                if not dta.is_excluded_test_account(author, ts, excluded_handle=excl)
+                and (d_obj := _parse_bkk_date(ts)) is not None
+                and start <= d_obj <= end
+            )
             ok_any = True
             per_ch[channel] = cnt
         except Exception:  # noqa: BLE001
@@ -617,6 +663,7 @@ def collect_cos_data(
     openchat_db: Path = line_group_post.QUEUE_DB_PATH,
     reviews_path: Path = lunar_daily_audit_card.DEFAULT_REVIEWS_JSONL,
     open_md_path: Path = DEFAULT_OPEN_MD,
+    viewer_config: Path | None = None,
 ) -> dict[str, Any]:
     start, end = layout.period_bounds(cadence, period_key)
     eff_now = datetime.now(timezone.utc) if now_utc is None else now_utc.astimezone(timezone.utc)
@@ -641,9 +688,10 @@ def collect_cos_data(
         now_utc=eff_now,
     )
     missing.extend(m_l)
-    tiktok_dm, m_d = _collect_tiktok_dm(start, end, dm_dbs=dm_dbs)
+    excluded_viewer, _viewer_warn = dta.load_excluded_test_viewer(viewer_config, warn=True)
+    tiktok_dm, m_d = _collect_tiktok_dm(start, end, dm_dbs=dm_dbs, excluded_handle=excluded_viewer)
     missing.extend(m_d)
-    tiktok_comments, m_c = _collect_tiktok_comments(start, end, comment_dbs=comment_dbs)
+    tiktok_comments, m_c = _collect_tiktok_comments(start, end, comment_dbs=comment_dbs, excluded_handle=excluded_viewer)
     missing.extend(m_c)
     openchat, m_o = _collect_openchat_posts(start, end, queue_db=openchat_db)
     missing.extend(m_o)
