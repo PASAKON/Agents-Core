@@ -74,8 +74,11 @@ def test_every_wave1_keyword_gets_the_value_text(keyword: str) -> None:
     d = _plan(_in(f"สวัสดีครับ {keyword}"), channel="mypasakon")
     assert (d.action, d.stage, d.intent) == ("reply", "clip_keyword_value_first", "value_magnet")
     assert keyword in d.bubbles[0] and "อีบุ๊ก" in d.bubbles[0]
-    assert "0.01 ล็อต" in d.bubbles[1]
-    assert "@mooniex" in d.bubbles[2]
+    # Only the indicator clip promises the indicators (CMO, 1 Jan 2027).
+    assert ("MoonRush" in d.reply_text) == (keyword == "อินดี้01")
+    assert ("0.01 ล็อต" in d.reply_text) == (keyword == "อินดี้01")
+    assert len(d.bubbles) == (3 if keyword == "อินดี้01" else 2)
+    assert "@mooniex" in d.bubbles[-1]
     assert "@484hmkqs" not in d.reply_text and ".com" not in d.reply_text
     # The text sends them to LINE, so LINE must know the same word.
     assert care_runner._resolve_mpk_ebook_trigger(keyword)["keyword"] == keyword
@@ -85,8 +88,10 @@ def test_value_text_is_sent_once_per_chat() -> None:
     first = _plan(_in("อินดี้01"), channel="mypasakon")
     again = _plan(_in("อินดี้01"), *[_out(b) for b in first.bubbles], _in("อินดี้01"), channel="mypasakon")
     assert again.stage == "mpk_sheet_gold1_handoff"
-    ebook = _plan(_in("อินดี้01"), *[_out(b) for b in first.bubbles], _in("ขอแค่อีบุ๊กครับ"), channel="mypasakon")
-    assert ebook.stage == "mpk_sheet_gold1_handoff"
+    for keyword in ("อินดี้01", "เช็กจุดW1"):
+        sent = _plan(_in(keyword), channel="mypasakon").bubbles
+        ebook = _plan(_in(keyword), *[_out(b) for b in sent], _in("ขอแค่อีบุ๊กครับ"), channel="mypasakon")
+        assert ebook.stage == "mpk_sheet_gold1_handoff"
     spread = _plan(_in("สเปรด01"), channel="black_liquidity")
     nxt = _plan(_in("สเปรด01"), *[_out(b) for b in spread.bubbles], _in("ใช้ XM ครับ"), channel="black_liquidity")
     assert nxt.action == "reply" and nxt.stage != "clip_keyword_value_first" and nxt.broker == "xm"
