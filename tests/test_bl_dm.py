@@ -126,6 +126,10 @@ def _matches(el: _El, selector: str) -> bool:
         if not any(d.all_text().strip() == has.group(2) for d in _descendants(el, has.group(1))):
             return False
         selector = selector[: has.start()]
+    for neg in re.finditer(r":not\(([^()]+)\)", selector):
+        if _matches(el, neg.group(1)):
+            return False
+    selector = re.sub(r":not\([^()]+\)", "", selector)
     match = _COMPOUND_RE.match(selector.strip())
     if not match:
         raise AssertionError(f"the fixture matcher does not support this selector: {selector!r}")

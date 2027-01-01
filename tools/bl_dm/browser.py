@@ -265,7 +265,7 @@ SEL: dict[str, tuple[str, ...]] = {
     "dm_request_group": (
         "[class*='DivRequestGroup']",
         "[class*='DivRequestInfo']",
-        "[data-e2e*='request' i]",
+        "[data-e2e*='request' i]:not([data-e2e^='nav-'])",
         # Since 24 Dec 2026 the classes are hashed (`css-4f7m1m`) and the group has no data-e2e:
         # only its role and its title are left.
         "[data-e2e='dm-new-conversation-list'] [role='button']:has(p:text-is('Message requests'))",
@@ -329,9 +329,9 @@ SEL: dict[str, tuple[str, ...]] = {
     ),
     "profile_message_btn": (
         "[data-e2e='message-button']",
-        "a[href*='/messages'][data-e2e*='message' i]",
-        "button[data-e2e*='message' i]",
-        "[class*='MessageButton']",
+        "a[href*='/messages'][data-e2e*='message' i]:not([data-e2e^='nav-'])",
+        "button[data-e2e*='message' i]:not([data-e2e^='nav-'])",
+        "[class*='MessageButton']:not([data-e2e^='nav-'])",
         "button[aria-label='Message' i]",
         "button[aria-label='ข้อความ']",
     ),

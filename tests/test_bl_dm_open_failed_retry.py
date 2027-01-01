@@ -412,3 +412,72 @@ def test_dm_test_pipe_reports_dm_refused_kind_and_unreadable_exception_type(caps
     assert body == {"error": "DmRefused", "kind": "blocked"}
     assert "secret_handle" not in json.dumps(body)
 
+
+def test_profile_message_btn_ignores_nav_messages_and_waits_for_message_button() -> None:
+    from tests.test_bl_dm import FixturePage
+
+    nav_only_html = (
+        "<html><body>"
+        "<a href='/messages' data-e2e='nav-messages' aria-label='Messages'>Messages</a>"
+        "<button data-e2e='nav-messages' class='SidebarMessageButton' aria-label='Messages'>Messages</button>"
+        "<button data-e2e='nav-requests' aria-label='Requests'>Requests</button>"
+        "</body></html>"
+    )
+    both_html = (
+        nav_only_html.replace("</body></html>", "")
+        + "<button data-e2e='message-button' aria-label='Message'>Message</button></body></html>"
+    )
+
+    class _Clock:
+        def __init__(self) -> None:
+            self.t = 0.0
+
+    # 1. nav-messages renders first (0-56s), message-button appears at 57s -> waits & clicks ONLY message-button.
+    clk1 = _Clock()
+    page1 = FixturePage({"/@synth_target": nav_only_html}, url="https://www.tiktok.com/@synth_target")
+    swapped = {"done": False}
+
+    def _wait1(ms: int) -> None:
+        clk1.t += ms / 1000.0
+        if clk1.t >= 57.0 and not swapped["done"]:
+            swapped["done"] = True
+            page1.docs["/@synth_target"] = both_html
+            page1.goto(page1.url)
+
+    page1.wait_for_timeout = _wait1  # type: ignore[method-assign]
+    page1.evaluate = lambda _js, *_a: "complete" if clk1.t >= 81.0 else "interactive"  # type: ignore[method-assign]
+    b1 = dm_browser.BlDmBrowser.__new__(dm_browser.BlDmBrowser)
+    b1.page = page1
+    b1._open_thread_handle = ""
+    b1._pumped_urls = set()
+    b1.pace = 1.0
+    b1._goto = page1.goto
+    b1._wait = lambda *_a, **_kw: None
+    b1._guard_page = lambda: None
+    b1._open_thread("synth_target", monotonic_fn=lambda: clk1.t)
+    assert swapped["done"] is True
+    assert 57.0 <= clk1.t < 75.0
+    assert page1.clicks == ["Message"]
+    assert "Messages" not in page1.clicks
+
+    # 2. Page with ONLY nav-messages (even after complete + 10s) -> raises DmRefused('blocked'), NEVER clicks nav-messages.
+    clk2 = _Clock()
+    page2 = FixturePage({"/@synth_target": nav_only_html}, url="https://www.tiktok.com/@synth_target")
+    page2.wait_for_timeout = lambda ms: clk2.__setattr__("t", clk2.t + ms / 1000.0)  # type: ignore[method-assign]
+    page2.evaluate = lambda _js, *_a: "complete"  # type: ignore[method-assign]
+    b2 = dm_browser.BlDmBrowser.__new__(dm_browser.BlDmBrowser)
+    b2.page = page2
+    b2._open_thread_handle = ""
+    b2._pumped_urls = set()
+    b2.pace = 1.0
+    b2._goto = page2.goto
+    b2._wait = lambda *_a, **_kw: None
+    b2._guard_page = lambda: None
+    with pytest.raises(dm_browser.DmRefused) as exc_nav:
+        b2._open_thread("synth_target", monotonic_fn=lambda: clk2.t)
+    assert exc_nav.value.kind == "blocked"
+    assert page2.clicks == []
+
+    # 3. SEL dm_request_group also excludes data-e2e='nav-*'.
+    assert dm_browser.pick(page2, "dm_request_group").count() == 0
+
