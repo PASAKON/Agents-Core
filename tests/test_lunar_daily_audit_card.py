@@ -816,3 +816,18 @@ def test_a_long_dm_shows_its_newest_turns_with_our_reply(tmp_path: Path) -> None
                if t["thread_id"] == "conv-3")
     assert [m["text"] for m in row["messages"]] == [f"ข้อความที่ {i}" for i in range(30, 36)]
     assert row["messages"][-1]["role"] == "lunar"
+
+
+def test_a_three_bubble_line_reply_is_shown_as_three_bubbles(tmp_path: Path) -> None:
+    now = datetime(2026, 12, 30, 8, 35, tzinfo=timezone.utc)
+    ts = (now - timedelta(hours=1)).isoformat()
+    db = tmp_path / "care_x_runtime.db"
+    with sqlite3.connect(db) as c:
+        c.execute("CREATE TABLE care_queue (customer_id TEXT, text TEXT, received_at TEXT)")
+        c.execute("CREATE TABLE care_outbox (recipient_id TEXT, payload_json TEXT, sent_at TEXT, created_at TEXT)")
+        c.execute("INSERT INTO care_queue VALUES ('U1', 'พอร์ตผูกแล้วไหม', ?)", ((now - timedelta(hours=2)).isoformat(),))
+        c.execute("INSERT INTO care_outbox VALUES ('U1', ?, ?, ?)",
+                  ('[{"type":"text","text":"หนึ่ง"},{"type":"text","text":"สอง"},{"type":"text","text":"สาม"}]', ts, ts))
+    row, = audit.load_care_threads("@x", db, since=now - timedelta(hours=24), now=now)
+    assert [m["text"] for m in row["messages"]] == ["พอร์ตผูกแล้วไหม", "หนึ่ง", "สอง", "สาม"]
+    assert row["target_turn_indices"] == [1, 2, 3]

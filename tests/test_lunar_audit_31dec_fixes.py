@@ -83,7 +83,7 @@ def test_fix1_persist_approved_reply_and_merge_in_load_care_threads(tmp_path: Pa
     assert res["customer_id"] == "Ua0b4c8c89f2"
     assert (claim_dir / "sent.json").is_file()
 
-    # Merging BOTH care_outbox AND approved/*/sent.json deduplicates cleanly to 1 lunar bubble.
+    # care_outbox AND approved/*/sent.json hold the same 2-bubble reply: it shows once, as the 2 bubbles sent.
     threads = audit.load_care_threads(
         "@484hmkqs",
         db,
@@ -94,8 +94,8 @@ def test_fix1_persist_approved_reply_and_merge_in_load_care_threads(tmp_path: Pa
     assert len(threads) == 1
     msgs = threads[0]["messages"]
     roles = [m["role"] for m in msgs]
-    assert roles == ["customer", "lunar", "customer"]
-    assert "แอดมินเช็กยอดให้แล้วนะครับ" in msgs[1]["text"]
+    assert roles == ["customer", "lunar", "lunar", "customer"]
+    assert [m["text"] for m in msgs[1:3]] == ["แอดมินเช็กยอดให้แล้วนะครับ", "โอนเข้าเรียบร้อยครับ"]
 
     # Also verify legacy sent.json alone (even without a care_outbox row) merges cleanly.
     db2 = _make_care_db(tmp_path / "care_legacy.db", now)

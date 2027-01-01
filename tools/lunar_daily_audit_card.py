@@ -572,19 +572,16 @@ def load_bl_dm_threads(channel: str, db_path: Path, *, since: datetime, now: dat
     return out
 
 
-def _extract_outbox_text(payload_json: Any) -> str:
+def _extract_outbox_texts(payload_json: Any) -> list[str]:
+    """One string per bubble the customer got: joined, a 3-bubble reply looked like one block (CEO card, 1 Jan 2027)."""
     try:
         obj = json.loads(str(payload_json or "{}"))
     except ValueError:
-        return str(payload_json or "")
-    if isinstance(obj, list):
-        return "\n".join(str(m.get("text") or "") for m in obj if isinstance(m, Mapping) and m.get("text"))
-    if isinstance(obj, Mapping):
-        if isinstance(obj.get("messages"), list):
-            return "\n".join(str(m.get("text") or "") for m in obj["messages"] if isinstance(m, Mapping) and m.get("text"))
-        if obj.get("text"):
-            return str(obj["text"])
-    return ""
+        return [str(payload_json or "")]
+    items = obj if isinstance(obj, list) else (obj.get("messages") if isinstance(obj, Mapping) else None)
+    if isinstance(items, list):
+        return [str(m["text"]) for m in items if isinstance(m, Mapping) and m.get("text")]
+    return [str(obj["text"])] if isinstance(obj, Mapping) and obj.get("text") else []
 
 
 def _extract_outbox_media(payload_json: Any, turn_index: int) -> list[dict[str, Any]]:
@@ -701,13 +698,14 @@ def load_care_threads(
                 cid_s = str(r["recipient_id"])
                 if extra_o and r["recipient_display_name"]:
                     name_to_cids[_norm_name_key(r["recipient_display_name"])].add(cid_s)
-                txt = redact_pii(_extract_outbox_text(r["payload_json"]))
-                if txt:
-                    by_cust[cid_s].append({
-                        "role": "lunar",
-                        "text": txt,
-                        "ts": str(r["sent_at"] or r["created_at"] or ""),
-                    })
+                for bubble in _extract_outbox_texts(r["payload_json"]):
+                    txt = redact_pii(bubble)
+                    if txt:
+                        by_cust[cid_s].append({
+                            "role": "lunar",
+                            "text": txt,
+                            "ts": str(r["sent_at"] or r["created_at"] or ""),
+                        })
                 media_by_cust[cid_s].extend(
                     _extract_outbox_media(r["payload_json"], max(0, len(by_cust[cid_s]) - 1))
                 )
@@ -762,9 +760,8 @@ def load_care_threads(
                 texts = [redact_pii(t) for t in (rec.get("texts") or ()) if redact_pii(t)]
                 if not texts:
                     continue
-                joined_txt = "\n".join(texts)
                 for cid_s in matched_cids:
-                    by_cust[cid_s].append({"role": "lunar", "text": joined_txt, "ts": _iso_utc(ts_dt)})
+                    by_cust[cid_s].extend({"role": "lunar", "text": t, "ts": _iso_utc(ts_dt)} for t in texts)
 
         for cust_id, msgs in by_cust.items():
             deduped = _dedupe_turn_list(msgs)

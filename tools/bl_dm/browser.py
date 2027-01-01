@@ -36,6 +36,7 @@ from typing import Any, Iterable, Sequence
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
+from lib.brand_isolation import brand_leaks
 from tools.bl_dm.channel import ChannelSettings, DEFAULT_CHANNEL
 
 def _sompong_gid() -> int | None:
@@ -2282,8 +2283,15 @@ class BlDmBrowser:
         )
 
     # ── the send ──────────────────────────────────────────────────────────────────────────────
+    def _refuse_brand_leak(self, parts: Sequence[str]) -> None:
+        """Another channel's name never leaves this one (CEO 2027-01-01, Q-20270101-0135-8467)."""
+        leaked = brand_leaks(self.channel.slug, parts)
+        if leaked:
+            raise DmRefused("brand_leak", f"{self.channel.slug} message names {', '.join(leaked)}")
+
     def _type_and_send_parts(self, root: Any, parts: list[str]) -> int:
         """Type each <=300-char part into DraftJS `dm_composer` and click `dm_send`, pausing 3-8 s."""
+        self._refuse_brand_leak(parts)
         chatbox = pick(root, "dm_chatbox")
         scope = chatbox.first if chatbox.count() else root
         box = pick(scope, "dm_composer")
@@ -2350,6 +2358,7 @@ class BlDmBrowser:
         parts = split_message(text) if isinstance(text, str) else [str(p) for p in text if str(p).strip()]
         if not parts:
             raise ValueError("nothing to send: the message is empty")
+        self._refuse_brand_leak(parts)
 
         state = self.read_thread(handle)
         if state.exists is None:
@@ -2443,6 +2452,7 @@ class BlDmBrowser:
         bubble = " ".join(str(opener_text or "").splitlines()).strip()
         if not bubble:
             raise ValueError("opener_text must be non-empty")
+        self._refuse_brand_leak([bubble])
 
         if not self.dry_run:
             ok, refusal = check_live_gate(self.state_dir, self.env)
@@ -2665,6 +2675,7 @@ class BlDmBrowser:
         parts = split_message(text) if isinstance(text, str) else [str(p) for p in text if str(p).strip()]
         if not parts:
             raise ValueError("nothing to send: the message is empty")
+        self._refuse_brand_leak(parts)
 
         state = self._open_conversation_by_id(
             conv_id,
