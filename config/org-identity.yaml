@@ -1,0 +1,64 @@
+schema_version: 1
+
+# Single source of truth for human-visible org and role display identity (#197).
+# End state (CTO decisions 2027-01-01): use_personas: false, relay_prefix: "[CEO via COS]",
+# console_name: "Console". Waves 1-4 keep today's values verbatim so runtime output is unchanged;
+# one final small PR flips those switches.
+#
+# policies/agents.yaml still owns role keys, c_level roster, models, and permissions.
+# Internal role key `coo` must stay `coo` (live Postgres RLS trigger deploy/coo-gate/org_coo_role.sql).
+# Product names (e.g. MoonieX Poster) and customer-facing brands stay out of scope.
+
+org:
+  display_name: "MoonieX"
+  short_name: "MoonieX"
+  console_name: "MoonieX Console"
+  email_from_prefix: "MoonieX"
+  relay_prefix: "[CEO via SomPong]"
+  legacy_relay_prefixes:
+    - "[CEO via SomPong]"
+  wake_label: "SomPong"
+  use_personas: true
+
+roles:
+  ceo:
+    ui_label: "CEO"
+    persona: ""
+    emoji: ""
+  cto:
+    ui_label: "CTO"
+    persona: "Kavin"
+    emoji: "👨‍💻"
+  cmo:
+    ui_label: "CMO"
+    persona: "Ging"
+    emoji: "👩🏻‍🎨"
+  cgo:
+    ui_label: "CGO"
+    persona: "Hoo Lee Sheet"
+    emoji: "👴"
+  cfo:
+    ui_label: "CFO"
+    persona: "Luca"
+    emoji: "🧮"
+  coo:
+    ui_label: "COS"
+    persona: "SomPong"
+    emoji: "👨🏽‍💼"
+  cawo:
+    ui_label: "CAWO"
+    persona: "CAWO"
+    emoji: ""
+  project_head:
+    ui_label: "PH"
+    persona: ""
+    emoji: ""
+  project_manager:
+    ui_label: "PM (Project Manager)"
+    persona: "Project Manager"
+    emoji: "📋"
+  care:
+    ui_label: "Customer Care"
+    persona: "น้องมูน"
+    emoji: ""
+    customer_facing: true
