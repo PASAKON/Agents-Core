@@ -248,3 +248,12 @@ def test_blocked_orphan_does_not_fail_tick(monkeypatch, tmp_path):
     assert ds.tick('contabo') == 0
     assert 'orphans' in json.loads((ds.STATE / 'contabo.json').read_text())
     assert run.call_count == 1
+
+
+def test_a_failed_step_keeps_its_reason(monkeypatch, tmp_path):
+    monkeypatch.setattr(ds, 'STATE', tmp_path / 'state')
+    failed = ds.subprocess.CompletedProcess(['x'], 1, stdout='', stderr='noise\n' * 200 + 'relay rc=1: timed out\n')
+    monkeypatch.setattr(ds.subprocess, 'run', Mock(return_value=failed))
+    ds.run_action(dict(name='transcripts', argv=['x']), 'contabo', 'orange')
+    row = json.loads((ds.STATE / 'steward.jsonl').read_text())
+    assert row['rc'] == 1 and row['error'].endswith('relay rc=1: timed out') and len(row['error']) <= 300
