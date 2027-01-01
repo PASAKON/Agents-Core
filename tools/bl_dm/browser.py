@@ -32,6 +32,7 @@ import re
 import stat
 import sys
 import threading
+import time as _time
 from typing import Any, Callable, Iterable, Sequence
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -178,6 +179,9 @@ NETWORK_MAX = 40               # rows recorded; past this only the matched count
 NETWORK_KEYS_MAX = 40          # top-level JSON keys kept per row
 PUMP_TOTAL_S = 30.0            # the CTO's budget: "wait up to 30 s pumping"
 PUMP_SLICE_S = 1.5
+PROFILE_MSG_BTN_MAX_WAIT_S = 75.0
+POST_OPEN_CHAT_WAIT_S = 45.0
+COMPOSER_WAIT_S = 15.0
 ROW_CLICK_TIMEOUT_MS = 2500    # bounded per-rung timeout so no click rung ever hangs for 30s
 ROW_OPEN_POLLS = 3             # short pumped polls after each rung to confirm the chat rendered
 ROW_OPEN_POLL_MS = 500
@@ -262,7 +266,7 @@ SEL: dict[str, tuple[str, ...]] = {
     "dm_request_group": (
         "[class*='DivRequestGroup']",
         "[class*='DivRequestInfo']",
-        "[data-e2e*='request' i]",
+        "[data-e2e*='request' i]:not([data-e2e^='nav-'])",
         # Since 24 Dec 2026 the classes are hashed (`css-4f7m1m`) and the group has no data-e2e:
         # only its role and its title are left.
         "[data-e2e='dm-new-conversation-list'] [role='button']:has(p:text-is('Message requests'))",
@@ -326,11 +330,17 @@ SEL: dict[str, tuple[str, ...]] = {
     ),
     "profile_message_btn": (
         "[data-e2e='message-button']",
-        "a[href*='/messages'][data-e2e*='message' i]",
-        "button[data-e2e*='message' i]",
-        "[class*='MessageButton']",
+        "a[href*='/messages'][data-e2e*='message' i]:not([data-e2e^='nav-'])",
+        "button[data-e2e*='message' i]:not([data-e2e^='nav-'])",
+        "[class*='MessageButton']:not([data-e2e^='nav-'])",
         "button[aria-label='Message' i]",
         "button[aria-label='ข้อความ']",
+    ),
+    "profile_hydrated": (
+        "[data-e2e='follow-button']",
+        "[data-e2e='follow-back']",
+        "[data-e2e='unfollow']",
+        "[data-e2e='user-title']",
     ),
     "dm_bubble": (
         "[data-e2e='dm-new-chat-item']",
@@ -480,6 +490,7 @@ class ThreadState:
     chatbox_census: dict[str, int] = field(default_factory=dict)
     click_rung: str = ""
     folder: str = "inbox"
+    refused_kind: str | None = None
 
     @property
     def has_media(self) -> bool:
@@ -1700,20 +1711,94 @@ class BlDmBrowser:
         self._inbox_loaded = True
         return items
 
-    def _open_thread(self, handle: str) -> None:
-        """Profile -> Message button. An open, never a send. 0 Follow: Follow is NEVER clicked."""
+    def _profile_header_hydrated(self) -> bool:
+        """True once React has hydrated a real profile-header hook (never raw document.readyState)."""
+        for selector in SEL["profile_hydrated"]:
+            try:
+                if self.page.locator(selector).count() > 0:
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _switch_to_new_messages_page(self, pages_before: set[Any]) -> bool:
+        ctx = getattr(self, "_ctx", None)
+        if ctx is None:
+            return False
+        try:
+            pages_after = list(getattr(ctx, "pages", None) or [])
+        except Exception:
+            return False
+        new_pages = [p for p in pages_after if p not in pages_before]
+        for np in reversed(new_pages):
+            np_url = str(getattr(np, "url", "") or "")
+            if "/messages" in np_url or np_url.startswith("about:blank"):
+                if np is not self.page:
+                    self.page = np
+                    self._chat = {}
+                    return True
+        return False
+
+    def _chat_ui_mounted(self, root: Any) -> bool:
+        chatbox = pick(root, "dm_chatbox")
+        scope = chatbox.first if chatbox.count() else root
+        for key in ("dm_composer", "dm_message_list", "dm_bubble", "dm_closed_notice"):
+            for target in (scope, root):
+                try:
+                    if pick(target, key).count() > 0:
+                        return True
+                except Exception:
+                    continue
+        return False
+
+    def _open_thread(
+        self,
+        handle: str,
+        *,
+        time_left: Callable[[], float] | None = None,
+        max_wait_s: float = PROFILE_MSG_BTN_MAX_WAIT_S,
+        chat_wait_s: float = POST_OPEN_CHAT_WAIT_S,
+        monotonic_fn: Callable[[], float] = _time.monotonic,
+    ) -> None:
+        """Profile -> Message button -> wait for chat UI. 0 Follow: Follow is NEVER clicked.
+
+        Polls for `profile_message_btn` up to 75 s (bounded by `time_left`), ignoring
+        `document.readyState == 'complete'` because React hydrates profile XHR later on TikTok SPA.
+        Raises `DmRefused('blocked')` ONLY when the full wait finishes with a hydrated profile
+        header and still no Message button; otherwise raises `StepFailed('page_slow: ...')`.
+        After clicking Message, switches to any newly opened `/messages` tab and pumps up to 45 s
+        (bounded by `time_left`) until chat UI renders, else raises `StepFailed('page_slow: ...')`.
+        """
         if self._open_thread_handle == handle.casefold():
             return
         self._goto(PROFILE_URL.format(handle=handle.lstrip("@")))
         btn = pick(self.page, "profile_message_btn")
         if not btn.count():
-            self._pump(
-                25.0,
-                stop_when=lambda: bool(pick(self.page, "profile_message_btn").count()),
-            )
-            btn = pick(self.page, "profile_message_btn")
-        if not btn.count():
-            raise DmRefused("blocked", "no Message button on the profile: DMs closed, or not allowed")
+            t_start = monotonic_fn()
+            pumped_s = 0.0
+            full_cap_s = max(0.0, float(max_wait_s))
+            cap_s = full_cap_s
+            if time_left is not None:
+                cap_s = min(cap_s, max(0.0, float(time_left())))
+            while True:
+                elapsed = max(monotonic_fn() - t_start, pumped_s)
+                caller_rem = float(time_left()) if time_left is not None else (cap_s - elapsed)
+                rem = min(cap_s - elapsed, caller_rem)
+                if rem <= 0.0:
+                    break
+                slice_s = min(PUMP_SLICE_S, rem)
+                self.page.wait_for_timeout(int(min(rem, slice_s * self.pace) * 1000))
+                pumped_s += slice_s
+                btn = pick(self.page, "profile_message_btn")
+                if btn.count():
+                    break
+            if not btn.count():
+                elapsed_end = max(monotonic_fn() - t_start, pumped_s)
+                if self._profile_header_hydrated() and elapsed_end >= full_cap_s:
+                    raise DmRefused("blocked", "no Message button on the profile: DMs closed, or not allowed")
+                raise StepFailed(
+                    "page_slow: Message button did not appear before wait cap while page still loading"
+                )
         first = btn.first
         labels = control_labels(first)
         try:
@@ -1727,8 +1812,31 @@ class BlDmBrowser:
         # an unclear control is a refusal, never a guess.
         if not any(_DM_OPEN_OK_RE.search(label or "") for label in labels):
             raise DmRefused("blocked", f"refusing to click {labels or ['?']}: not the Message control")
+        ctx = getattr(self, "_ctx", None)
+        pages_before = set(getattr(ctx, "pages", None) or []) if ctx is not None else set()
         self._click(first, "dm_open")
         self._open_thread_handle = handle.casefold()
+        self._switch_to_new_messages_page(pages_before)
+        t_chat = monotonic_fn()
+        pumped_chat_s = 0.0
+        chat_cap_s = max(0.0, float(chat_wait_s))
+        if time_left is not None:
+            chat_cap_s = min(chat_cap_s, max(0.0, float(time_left())))
+        self._chat = {}
+        root = self._resolve_chat_root()
+        while not self._chat_ui_mounted(root):
+            elapsed_c = max(monotonic_fn() - t_chat, pumped_chat_s)
+            caller_rem_c = float(time_left()) if time_left is not None else (chat_cap_s - elapsed_c)
+            rem_c = min(chat_cap_s - elapsed_c, caller_rem_c)
+            if rem_c <= 0.0:
+                self._open_thread_handle = ""
+                raise StepFailed("page_slow: chat composer did not render")
+            slice_c = min(PUMP_SLICE_S, rem_c)
+            self.page.wait_for_timeout(int(min(rem_c, slice_c * self.pace) * 1000))
+            pumped_chat_s += slice_c
+            self._switch_to_new_messages_page(pages_before)
+            self._chat = {}
+            root = self._resolve_chat_root()
         self._wait()
 
     def _chat_rendered_for(self, conv_id: str, display_name: str = "") -> bool:
@@ -2148,9 +2256,10 @@ class BlDmBrowser:
         except (SignedOut, VerificationWall):
             raise
         except DmRefused as exc:
-            return ThreadState(handle=handle, exists=False, detail=exc.detail or exc.kind)
+            return ThreadState(handle=handle, exists=False, detail=exc.detail or exc.kind, refused_kind=exc.kind)
         except Exception as exc:
-            return ThreadState(handle=handle, exists=None, detail=type(exc).__name__)
+            detail = f"{type(exc).__name__}:page_slow" if "page_slow" in str(exc) else type(exc).__name__
+            return ThreadState(handle=handle, exists=None, detail=detail)
 
         root, ready = self._chat_scope()
         if not ready:
@@ -2314,7 +2423,15 @@ class BlDmBrowser:
         if leaked:
             raise DmRefused("brand_leak", f"{self.channel.slug} message names {', '.join(leaked)}")
 
-    def _type_and_send_parts(self, root: Any, parts: list[str]) -> int:
+    def _type_and_send_parts(
+        self,
+        root: Any,
+        parts: list[str],
+        *,
+        time_left: Callable[[], float] | None = None,
+        max_composer_wait_s: float = COMPOSER_WAIT_S,
+        monotonic_fn: Callable[[], float] = _time.monotonic,
+    ) -> int:
         """Type each <=300-char part into DraftJS `dm_composer` and click `dm_send`, pausing 3-8 s."""
         self._refuse_brand_leak(parts)
         chatbox = pick(root, "dm_chatbox")
@@ -2322,8 +2439,38 @@ class BlDmBrowser:
         box = pick(scope, "dm_composer")
         if not box.count():
             box = pick(root, "dm_composer")
+        closed = pick(scope, "dm_closed_notice")
+        if not closed.count():
+            closed = pick(root, "dm_closed_notice")
+        if not box.count() and not closed.count():
+            t_wait = monotonic_fn()
+            pumped_s = 0.0
+            cap_s = max(0.0, float(max_composer_wait_s))
+            if time_left is not None:
+                cap_s = min(cap_s, max(0.0, float(time_left())))
+            while not box.count() and not closed.count():
+                elapsed = max(monotonic_fn() - t_wait, pumped_s)
+                caller_rem = float(time_left()) if time_left is not None else (cap_s - elapsed)
+                rem = min(cap_s - elapsed, caller_rem)
+                if rem <= 0.0:
+                    break
+                slice_s = min(PUMP_SLICE_S, rem)
+                self.page.wait_for_timeout(int(min(rem, slice_s * self.pace) * 1000))
+                pumped_s += slice_s
+                self._chat = {}
+                root = self._resolve_chat_root()
+                chatbox = pick(root, "dm_chatbox")
+                scope = chatbox.first if chatbox.count() else root
+                box = pick(scope, "dm_composer")
+                if not box.count():
+                    box = pick(root, "dm_composer")
+                closed = pick(scope, "dm_closed_notice")
+                if not closed.count():
+                    closed = pick(root, "dm_closed_notice")
+        if closed.count() and not box.count():
+            raise DmRefused("blocked", "DMs closed in this thread")
         if not box.count():
-            raise DmRefused("blocked", "no message box in the thread")
+            raise StepFailed("page_slow: chat composer did not render")
 
         # Live TikTok DM DraftJS findings (2026-12-18, @ai_home33):
         # 1) Pressing Shift+Enter inside the DM composer submits line 1 prematurely and drops line 2.
@@ -2386,6 +2533,8 @@ class BlDmBrowser:
         self._refuse_brand_leak(parts)
 
         state = self.read_thread(handle)
+        if state.refused_kind:
+            raise DmRefused(state.refused_kind, state.detail)
         if state.exists is None:
             raise DmRefused("unreadable", state.detail or "the thread could not be read")
         if state.exists and state.messages:
