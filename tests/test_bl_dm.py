@@ -600,6 +600,11 @@ class FixturePage:
     def inner_text(self, selector: str) -> str:
         return self.locator(selector).inner_text()
 
+    def evaluate(self, script: str, *_args: Any) -> Any:
+        if "readyState" in str(script):
+            return "complete"
+        return None
+
     def wait_for_timeout(self, ms: int) -> None:
         """One Playwright call = one pump. Queued responses are handed to their handlers HERE and
         nowhere else, which is exactly how the sync API behaves (CTO iter 3, 2026-12-17)."""
