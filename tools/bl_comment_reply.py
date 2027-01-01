@@ -5799,8 +5799,33 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"watermark: {iid} -> {new_wm} (base={clip_counts_before[iid]} + sent={newly_sent})")
                 return True
 
+            def _record_clip_video_id_safe(item_id: str, desc: str) -> None:
+                if not live or not item_id or not desc:
+                    return
+                try:
+                    from lib import clip_keywords as _ck
+
+                    res = _ck.record_clip_video_id(item_id, desc, channel=args.account)
+                    if res.get("status") == "conflict":
+                        print(
+                            f"clip-video-ids CONFLICT: video_id={item_id} channel={args.account} "
+                            f"matches={','.join(res.get('keywords') or ())}",
+                            file=sys.stderr,
+                        )
+                    elif res.get("status") == "channel_conflict":
+                        print(
+                            f"clip-video-ids CHANNEL_CONFLICT: video_id={item_id} "
+                            f"existing={res.get('existing_channel')} incoming={args.account}",
+                            file=sys.stderr,
+                        )
+                    elif res.get("status") == "matched":
+                        print(f"clip-video-ids: {item_id} -> {res.get('clip_id')} ({res.get('keyword')})")
+                except Exception as exc:  # noqa: BLE001 -- runtime map must never stop reply runs
+                    print(f"clip-video-ids error: {type(exc).__name__}", file=sys.stderr)
+
             propose_budget: int | None = remaining_slots if live else None
             for item_id, desc, group in groups:
+                _record_clip_video_id_safe(item_id, desc)
                 g_clip = match_clip(desc, reg) if desc else None
                 g_clip = g_clip or clip
                 g_title = args.clip_title or desc

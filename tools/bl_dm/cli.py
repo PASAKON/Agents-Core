@@ -4780,7 +4780,11 @@ def main(argv: list[str] | None = None) -> int:
                             "note": (
                                 f"debounced_typing_settle:{debounced_inbox_count}"
                                 if debounced_inbox_count > 0
-                                else "no target: pass --handle <handle>, --conv-id <id>, or --inbox"
+                                else (
+                                    "inbox empty: nothing new"
+                                    if args.inbox
+                                    else "no target: pass --handle <handle>, --conv-id <id>, or --inbox"
+                                )
                             ),
                         }
                     else:

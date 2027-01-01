@@ -32,7 +32,7 @@ import re
 import stat
 import sys
 import threading
-from typing import Any, Iterable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
@@ -133,6 +133,14 @@ TH_TZ = ZoneInfo("Asia/Bangkok")
 # url starts https://www.tiktok.com/messages?allow_label=true&lang=en&scene=business... — which is
 # why querying the top page read 0 conversation rows. Every dm_* selector must be resolved in that
 # frame first, and only in the page when there is no such frame (the older layout).
+
+
+def _is_goto_timeout(exc: BaseException) -> bool:
+    """True for builtin or Playwright `TimeoutError` raised by `Page.goto`."""
+    if isinstance(exc, TimeoutError) or type(exc).__name__ == "TimeoutError":
+        return True
+    msg = str(exc).lower()
+    return "timeout" in msg and "page.goto" in msg
 
 
 def is_chat_frame_url(url: str) -> bool:
@@ -1192,9 +1200,9 @@ class BlDmBrowser:
             return
         raise StepFailed("click on the dm_send control did not happen (SVG fallback exhausted)")
 
-    def _goto(self, url: str) -> None:
+    def _goto(self, url: str, *, timeout_ms: int = 25_000) -> None:
         try:
-            self.page.goto(url, wait_until="domcontentloaded", timeout=25_000)
+            self.page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
         except TypeError:
             self.page.goto(url, wait_until="domcontentloaded")
         self._wait()
@@ -1443,7 +1451,7 @@ class BlDmBrowser:
         return joined if re.search(r"limit|slow down|too (many|fast)|จำกัด|ช้า|บ่อยเกิน", joined, re.I) else None
 
     # ── reading (always allowed, in both modes) ───────────────────────────────────────────────
-    def open_inbox(self) -> float:
+    def open_inbox(self, *, time_left: Callable[[], float] | None = None) -> float:
         """Navigate to the messages page, attach the network census, and pump (up to 30 s) until
         the chat frame (resolved by URL path) renders at least one conversation row.
 
@@ -1451,10 +1459,21 @@ class BlDmBrowser:
         `defense --inbox`), and `read_conversation()` when the inbox is not yet loaded. Without the
         pumped wait, a read made ~2 s after the Business Suite redirect runs before the chat iframe
         has mounted, resolves to the top document, and returns 0 rows (CTO iter 6, 2026-12-17).
+        Retries `Page.goto` once on timeout if enough run budget remains (`#1464`).
         """
         self._ensure_page()
         self._attach_network()
-        self._goto(MESSAGES_URL)
+        try:
+            self._goto(MESSAGES_URL)
+        except Exception as exc:
+            if not _is_goto_timeout(exc):
+                raise
+            rem = float(time_left()) if time_left is not None else 25.0
+            if rem < 3.0:
+                raise
+            retry_ms = int(min(25_000, max(1_000, (rem - 1.0) * 1000)))
+            self._wait(400.0, 900.0)
+            self._goto(MESSAGES_URL, timeout_ms=retry_ms)
         self._active_folder = "inbox"
         pumped = self._pump(stop_when=lambda: self.frame_row_count() > 0)
         self._dismiss_overlays()

@@ -32,11 +32,15 @@ settings:
 # Example entry:
 #   - channel: black_liquidity
 #     clip_id: EP86
-#     video_id: null # optional TikTok item_id string for direct join to pull-YYYY-MM-DD.json
+#     video_id: null # optional TikTok item_id string (runtime caption matches live in state/clip-video-ids.json)
 #     arm: S1_utility_howto
 #     keyword: "คืนสเปรด86"
 #     intent: rebate
 #     fuzzy_aliases: ["BL86", "คืนเสปรด86"]
+#     topic: "" # optional one-line summary of what the clip is about (CMO writes)
+#     cta: "" # optional one-line description of what the clip tells viewers to do (CMO writes)
+#     expected_inputs: ["keyword"] # optional subset of: keyword, question, account_number
+#     generic_words: [] # optional generic words tied to this clip's CTA
 # `route` must be rebate, sheet_gold_1, value_magnet or mpk_wave1_stack. After an edit run
 # `python -m lib.clip_keywords`: it lists every bad value and exits 1 (the tests run it too).
 #
