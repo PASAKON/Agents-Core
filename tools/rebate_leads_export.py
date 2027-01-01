@@ -1125,10 +1125,7 @@ def export_cta_comment_funnel_events(
                 inserted += 1
         else:
             skipped += 1
-    out_res: dict[str, Any] = {"ok": True, "emitted": emitted, "inserted": inserted, "skipped": skipped}
-    if viewer_warn:
-        out_res["viewer_warning"] = viewer_warn
-    return out_res
+    return {"ok": True, "emitted": emitted, "inserted": inserted, "skipped": skipped}
 
 
 def main(argv: list[str] | None = None) -> int:
