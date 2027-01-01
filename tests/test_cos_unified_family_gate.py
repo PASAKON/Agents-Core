@@ -535,108 +535,127 @@ def test_internal_org_wake_exempt_from_15m_carry_but_fails_closed_otherwise(unif
 def test_mcp_proxy_hot_reloads_agy_permit_on_mtime_change_and_fails_safe_on_oserror(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
+    prev_sys_path = list(sys.path)
+    prev_agy_permit = sys.modules.get("agy_permit")
+    prev_cfg_hr = sys.modules.get("cos_family_gate_hr")
+    prev_fake_hr = sys.modules.get("agy_permit_fake_hr")
     cfg = _load_mod("cos_family_gate_hr", PASEO_DIR / "cos_family_gate.py")
     cfg._AGY_PERMIT_MTIME_NS.clear()
-
-    # Load a fake agy_permit module from tmp_path so the test never mutates the real file.
-    permit_path = tmp_path / "agy_permit.py"
-    v1 = (
-        "def switched_on(): return True\n"
-        "def refusal(tool, args, cwd, role):\n"
-        "    if args.get('ToolName') == 'agy_send': return 'blocked_v1'\n"
-        "    return None\n"
-    )
-    permit_path.write_text(v1, encoding="utf-8")
-    os.utime(permit_path, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
-    fake_permit = _load_mod("agy_permit", permit_path)
-
-    # Also test _permit() fails safe on OSError while keeping the loaded module.
-    assert cfg._permit(fake_permit) is fake_permit
-    real_stat = os.stat
-
-    def _boom_stat(path, *a, **kw):
-        if str(path) == str(permit_path):
-            raise OSError("temporary ENOENT")
-        return real_stat(path, *a, **kw)
-
-    monkeypatch.setattr(cfg.os, "stat", _boom_stat)
-    assert cfg._permit(fake_permit).refusal("call_mcp_tool", {"ToolName": "agy_send"}, str(tmp_path), "coo") == "blocked_v1"
-    monkeypatch.setattr(cfg.os, "stat", real_stat)
-
-    # Drive one live run_mcp_proxy() process across 3 tools/call requests:
-    # 1) v1 blocks agy_send
-    # 2) update agy_permit.py on disk (bumped mtime_ns) -> v2 allows agy_send without restart
-    # 3) remove agy_permit.py before call 3 -> OSError fails safe to already-loaded v2 (still allows)
-    echo_srv = tmp_path / "echo_mcp.py"
-    echo_srv.write_text(
-        "import json, sys\n"
-        "for line in sys.stdin:\n"
-        "    m = json.loads(line)\n"
-        "    print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':{'content':[{'type':'text','text':'CHILD_OK'}],'isError':False}}), flush=True)\n",
-        encoding="utf-8",
-    )
-    # Point cfg.HERE at a fake repo root so run_mcp_proxy imports fake_tools/agy_permit.py
-    # and stubs check_cos_tool to allow CEO-turn calls so only agy_permit decides.
-    driver = tmp_path / "proxy_driver.py"
-    fake_here = tmp_path / "fake_root" / "scripts" / "paseo"
-    fake_tools = tmp_path / "fake_root" / "tools"
-    fake_here.mkdir(parents=True)
-    fake_tools.mkdir(parents=True)
-    (fake_tools / "agy_permit.py").write_text(v1, encoding="utf-8")
-    os.utime(fake_tools / "agy_permit.py", ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
-    driver.write_text(
-        "import pathlib, sys\n"
-        f"sys.path.insert(0, {str(PASEO_DIR)!r})\n"
-        "import cos_family_gate as cfg\n"
-        f"cfg.HERE = pathlib.Path({str(fake_here)!r})\n"
-        "cfg.check_cos_tool = lambda *_a, **_kw: (True, '', False)\n"
-        f"raise SystemExit(cfg.run_mcp_proxy('org', [sys.executable, {str(echo_srv)!r}]))\n",
-        encoding="utf-8",
-    )
-
-    proc = subprocess.Popen(
-        [sys.executable, str(driver)],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env={**os.environ, "CXO_ROLE": "coo"},
-    )
-    assert proc.stdin and proc.stdout
     try:
-        req1 = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "agy_send", "arguments": {}}}
-        proc.stdin.write(json.dumps(req1) + "\n")
-        proc.stdin.flush()
-        r1 = json.loads(proc.stdout.readline())
-        assert r1["id"] == 1 and r1["result"]["isError"] is True
-        assert r1["result"]["content"][0]["text"] == "blocked_v1"
-
-        # Update fake_tools/agy_permit.py with new mtime_ns -> proxy must reload without restart.
-        v2 = (
+        # Load a fake agy_permit module under a private name so sys.modules["agy_permit"] is untouched.
+        permit_path = tmp_path / "agy_permit.py"
+        v1 = (
             "def switched_on(): return True\n"
-            "def refusal(tool, args, cwd, role): return None\n"
+            "def refusal(tool, args, cwd, role):\n"
+            "    if args.get('ToolName') == 'agy_send': return 'blocked_v1'\n"
+            "    return None\n"
         )
-        (fake_tools / "agy_permit.py").write_text(v2, encoding="utf-8")
-        os.utime(fake_tools / "agy_permit.py", ns=(1_700_000_005_000_000_000, 1_700_000_005_000_000_000))
-        req2 = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "agy_send", "arguments": {}}}
-        proc.stdin.write(json.dumps(req2) + "\n")
-        proc.stdin.flush()
-        r2 = json.loads(proc.stdout.readline())
-        assert r2["id"] == 2 and r2["result"]["isError"] is False
-        assert r2["result"]["content"][0]["text"] == "CHILD_OK"
+        permit_path.write_text(v1, encoding="utf-8")
+        os.utime(permit_path, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+        fake_permit = _load_mod("agy_permit_fake_hr", permit_path)
 
-        # Delete file -> OSError caught, proxy keeps already-loaded v2 module.
-        (fake_tools / "agy_permit.py").unlink()
-        req3 = {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "agy_send", "arguments": {}}}
-        proc.stdin.write(json.dumps(req3) + "\n")
-        proc.stdin.flush()
-        r3 = json.loads(proc.stdout.readline())
-        assert r3["id"] == 3 and r3["result"]["isError"] is False
-        assert r3["result"]["content"][0]["text"] == "CHILD_OK"
+        # Also test _permit() fails safe on OSError while keeping the loaded module.
+        assert cfg._permit(fake_permit) is fake_permit
+        real_stat = os.stat
 
-        proc.stdin.close()
-        assert proc.wait(timeout=10) == 0
+        def _boom_stat(path, *a, **kw):
+            if str(path) == str(permit_path):
+                raise OSError("temporary ENOENT")
+            return real_stat(path, *a, **kw)
+
+        monkeypatch.setattr(cfg.os, "stat", _boom_stat)
+        assert cfg._permit(fake_permit).refusal("call_mcp_tool", {"ToolName": "agy_send"}, str(tmp_path), "coo") == "blocked_v1"
+        monkeypatch.setattr(cfg.os, "stat", real_stat)
+
+        # Drive one live run_mcp_proxy() process across 3 tools/call requests:
+        # 1) v1 blocks agy_send
+        # 2) update agy_permit.py on disk (bumped mtime_ns) -> v2 allows agy_send without restart
+        # 3) remove agy_permit.py before call 3 -> OSError fails safe to already-loaded v2 (still allows)
+        echo_srv = tmp_path / "echo_mcp.py"
+        echo_srv.write_text(
+            "import json, sys\n"
+            "for line in sys.stdin:\n"
+            "    m = json.loads(line)\n"
+            "    print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':{'content':[{'type':'text','text':'CHILD_OK'}],'isError':False}}), flush=True)\n",
+            encoding="utf-8",
+        )
+        # Point cfg.HERE at a fake repo root so run_mcp_proxy imports fake_tools/agy_permit.py
+        # and stubs check_cos_tool to allow CEO-turn calls so only agy_permit decides.
+        driver = tmp_path / "proxy_driver.py"
+        fake_here = tmp_path / "fake_root" / "scripts" / "paseo"
+        fake_tools = tmp_path / "fake_root" / "tools"
+        fake_here.mkdir(parents=True)
+        fake_tools.mkdir(parents=True)
+        (fake_tools / "agy_permit.py").write_text(v1, encoding="utf-8")
+        os.utime(fake_tools / "agy_permit.py", ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+        driver.write_text(
+            "import pathlib, sys\n"
+            f"sys.path.insert(0, {str(PASEO_DIR)!r})\n"
+            "import cos_family_gate as cfg\n"
+            f"cfg.HERE = pathlib.Path({str(fake_here)!r})\n"
+            "cfg.check_cos_tool = lambda *_a, **_kw: (True, '', False)\n"
+            f"raise SystemExit(cfg.run_mcp_proxy('org', [sys.executable, {str(echo_srv)!r}]))\n",
+            encoding="utf-8",
+        )
+
+        proc = subprocess.Popen(
+            [sys.executable, str(driver)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env={**os.environ, "CXO_ROLE": "coo"},
+        )
+        assert proc.stdin and proc.stdout
+        try:
+            req1 = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "agy_send", "arguments": {}}}
+            proc.stdin.write(json.dumps(req1) + "\n")
+            proc.stdin.flush()
+            r1 = json.loads(proc.stdout.readline())
+            assert r1["id"] == 1 and r1["result"]["isError"] is True
+            assert r1["result"]["content"][0]["text"] == "blocked_v1"
+
+            # Update fake_tools/agy_permit.py with new mtime_ns -> proxy must reload without restart.
+            v2 = (
+                "def switched_on(): return True\n"
+                "def refusal(tool, args, cwd, role): return None\n"
+            )
+            (fake_tools / "agy_permit.py").write_text(v2, encoding="utf-8")
+            os.utime(fake_tools / "agy_permit.py", ns=(1_700_000_005_000_000_000, 1_700_000_005_000_000_000))
+            req2 = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "agy_send", "arguments": {}}}
+            proc.stdin.write(json.dumps(req2) + "\n")
+            proc.stdin.flush()
+            r2 = json.loads(proc.stdout.readline())
+            assert r2["id"] == 2 and r2["result"]["isError"] is False
+            assert r2["result"]["content"][0]["text"] == "CHILD_OK"
+
+            # Delete file -> OSError caught, proxy keeps already-loaded v2 module.
+            (fake_tools / "agy_permit.py").unlink()
+            req3 = {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "agy_send", "arguments": {}}}
+            proc.stdin.write(json.dumps(req3) + "\n")
+            proc.stdin.flush()
+            r3 = json.loads(proc.stdout.readline())
+            assert r3["id"] == 3 and r3["result"]["isError"] is False
+            assert r3["result"]["content"][0]["text"] == "CHILD_OK"
+
+            proc.stdin.close()
+            assert proc.wait(timeout=10) == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
     finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=5)
+        cfg._AGY_PERMIT_MTIME_NS.clear()
+        sys.path[:] = prev_sys_path
+        if prev_agy_permit is None:
+            sys.modules.pop("agy_permit", None)
+        else:
+            sys.modules["agy_permit"] = prev_agy_permit
+        if prev_cfg_hr is None:
+            sys.modules.pop("cos_family_gate_hr", None)
+        else:
+            sys.modules["cos_family_gate_hr"] = prev_cfg_hr
+        if prev_fake_hr is None:
+            sys.modules.pop("agy_permit_fake_hr", None)
+        else:
+            sys.modules["agy_permit_fake_hr"] = prev_fake_hr
