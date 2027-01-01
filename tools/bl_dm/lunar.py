@@ -1197,12 +1197,12 @@ def _clip_keyword_decision(
                 intent=entry["intent"],
                 facts=dict(facts_summary or {}),
             )
-    # The value text offers "just the E-Book": asking for it then must not start the broker questions.
+    # The value text offers the E-Book: asking for it then must not start the broker questions.
     if (
         typed_peer_text
         and len(typed_peer_text) <= 40
         and _EBOOK_WORD_RE.search(typed_peer_text)
-        and any(t.direction == "out" and "รับแค่อีบุ๊กก็ได้" in t.text for t in turns)
+        and any(t.direction == "out" and "อีบุ๊กอ่านกราฟทอง" in t.text for t in turns)
     ):
         typed_peer_text = "ชีททอง1"
     return _mpk_sheet_gold1_decision(

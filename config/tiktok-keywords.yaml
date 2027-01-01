@@ -45,7 +45,6 @@ settings:
 route_dm_replies:
   mpk_wave1_stack:
     - "ได้รับคำว่า {keyword} แล้วครับ ได้ฟรีทันที: อีบุ๊กอ่านกราฟทอง กับคอร์สบทแรก"
-    - "MoonRush V2 กับ MoonFlow SMC ใช้ได้เมื่อผูกพอร์ตกับทีมเราและเทรดครบ 0.01 ล็อต ถ้ายังไม่พร้อมเทรด รับแค่อีบุ๊กก็ได้ครับ"
     - "รับอีบุ๊กกับขั้นตอนเต็มได้ทาง LINE @mooniex ลิงก์อยู่หน้าโปรไฟล์ช่องครับ ทักไปแล้วพิมพ์ {keyword} ได้เลย"
 
 unique_clip_keywords:
@@ -173,6 +172,11 @@ unique_clip_keywords:
     route: mpk_wave1_stack
     lead_magnet_keyword: "ชีททอง1"
     ebook_confirmed: true
+    # Only this clip promises the indicators (CMO, 1 Jan 2027).
+    dm_reply:
+      - "ได้รับคำว่า {keyword} แล้วครับ ได้ฟรีทันที: อีบุ๊กอ่านกราฟทอง กับคอร์สบทแรก"
+      - "MoonRush V2 กับ MoonFlow SMC ใช้ได้เมื่อผูกพอร์ตกับทีมเราและเทรดครบ 0.01 ล็อต ถ้ายังไม่พร้อมเทรด รับแค่อีบุ๊กก็ได้ครับ"
+      - "รับอีบุ๊กกับขั้นตอนเต็มได้ทาง LINE @mooniex ลิงก์อยู่หน้าโปรไฟล์ช่องครับ ทักไปแล้วพิมพ์ {keyword} ได้เลย"
     enabled: true
   - channel: mypasakon
     clip_id: K-20261231-002-C2
