@@ -17,6 +17,7 @@ stdlib only; holds zero secrets.
 from __future__ import annotations
 
 import http.client
+import importlib
 import json
 import os
 from pathlib import Path
@@ -546,10 +547,27 @@ def _write_mcp_message(stream, obj: dict[str, Any], framing: str, lock: threadin
         stream.flush()
 
 
+_AGY_PERMIT_MTIME_NS: dict[str, int] = {}
+
+
+def _permit(mod):
+    try:
+        path = mod.__file__
+        cur = os.stat(path).st_mtime_ns
+        prev = _AGY_PERMIT_MTIME_NS.get(path)
+        if prev is not None and cur != prev:
+            importlib.reload(mod)
+        _AGY_PERMIT_MTIME_NS[path] = cur
+    except (OSError, TypeError, AttributeError):
+        pass
+    return mod
+
+
 def run_mcp_proxy(server_name: str, cmd: list[str]) -> int:
     """Argument-enforcing stdio MCP proxy for AGY and Codex COS sessions."""
     sys.path.insert(0, str(HERE.parent.parent / "tools"))
     import agy_permit  # noqa: E402
+    _permit(agy_permit)
 
     child = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     out_lock = threading.Lock()
@@ -591,15 +609,17 @@ def run_mcp_proxy(server_name: str, cmd: list[str]) -> int:
                 tool = str(params.get("name") or "")
                 arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
                 ok, reason, _is_fam = check_cos_tool(f"mcp__{server_name}__{tool}", arguments, os.getcwd())
-                if ok and agy_permit.switched_on():
-                    why = agy_permit.refusal(
-                        "call_mcp_tool",
-                        {"ServerName": server_name, "ToolName": tool, "Arguments": arguments},
-                        os.getcwd(),
-                        os.environ.get("CXO_ROLE", "coo"),
-                    )
-                    if why:
-                        ok, reason = False, why
+                if ok:
+                    permit = _permit(agy_permit)
+                    if permit.switched_on():
+                        why = permit.refusal(
+                            "call_mcp_tool",
+                            {"ServerName": server_name, "ToolName": tool, "Arguments": arguments},
+                            os.getcwd(),
+                            os.environ.get("CXO_ROLE", "coo"),
+                        )
+                        if why:
+                            ok, reason = False, why
                 if not ok:
                     err_reply = {
                         "jsonrpc": "2.0",
