@@ -1114,7 +1114,7 @@ class TestLiveReplyAndLike:
         """CEO 2027-01-01 (Q-20270101-0135-8467): a channel's name never appears in another channel's message."""
         res, drv = run(env, [prop("c1", reply="ทักไลน์ @mooniex มาได้เลยนะครับ"), prop("c2")])
         assert [c for c, _ in drv.posted] == ["c2"] and not res.stopped
-        assert "brand_leak:mypasakon" in env[1].get(ACC, "c1", "reply")["reason"]
+        assert "brand_leak:mypasakon" in env[1].get(ACC, "c1", "skip")["reason"]
 
     def test_a_step_that_failed_names_itself_in_the_log_and_the_ledger(self, env):
         """The CTO's run printed `verify_failed TimeoutError`: the class only, so nothing said which step of the
