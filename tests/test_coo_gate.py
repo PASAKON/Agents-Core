@@ -47,6 +47,8 @@ def _isolated_db(monkeypatch, tmp_path):
                      "FROM events WHERE kind IN ('coo_respawn_request', 'coo_respawn_done')")
         conn.execute("CREATE VIEW coo_letter_events AS SELECT id, kind, payload, ts "
                      "FROM events WHERE kind IN ('coo_letter_request', 'coo_letter_done')")
+        conn.execute("CREATE VIEW coo_agy_events AS SELECT id, kind, payload, ts "
+                     "FROM events WHERE kind IN ('coo_agy_request', 'coo_agy_done')")
     for var in ("CTO_SESSION_ID", "CXO_SESSION_ID", "CXO_ROLE"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("ORG_CHARTER_GATE", "off")
@@ -700,7 +702,7 @@ def test_sql_order_mirror_proof_cases_and_privilege_lists():
     assert {f"project_events.{c}:INSERT" for c in EVENT_INSERT_COLS} <= tokens
     assert not {t for t in tokens if t.startswith(("orders.", "project_events.")) and t.endswith(":REFERENCES")}
     assert ("'tasks', 'coo_respawn_events', 'c_level_sessions', 'live_hosts', 'live_sessions', 'orders', "
-            "'projects', 'milestones', 'session_heartbeats', 'project_events', 'coo_letter_events')") in flat
+            "'projects', 'milestones', 'session_heartbeats', 'project_events', 'coo_letter_events', 'coo_agy_events')") in flat
     assert "session_heartbeats and project_events, nothing destructive" in flat
     # The behavioural proof: a separate block, so the audit / field-note proof above it is untouched.
     proof = sql.split("DO $orders_proof$")[1].split("$orders_proof$;")[0]
@@ -1186,6 +1188,7 @@ def test_gate_serves_the_two_new_ops_and_no_others_were_added():
     assert set(coo_gate.OPS) == {"ping", "set_charter", "create_task", "delegate_task", "get_task",
                                  "list_tasks", "close_task", "live_sessions", "respawn_clevel",
                                  "respawn_status", "clevel_letter", "letter_status",
+                                 "agy_list", "agy_send", "agy_status",
                                  "audit_append", "field_note",
                                  "order_open", "order_close", "portfolio"}
 
@@ -2167,3 +2170,142 @@ def test_letter_mcp_gate_and_tick_roundtrip(monkeypatch):
         "letter_ok": True,
         "reason": "delivered",
     }
+
+
+# --------------------------------------------------------------------------- agy_list / agy_send (COS -> AGY)
+
+@pytest.mark.parametrize("host", ["mac", "contabo", "winbox"])
+def test_agy_list_queues_allowed_hosts(host):
+    out = coo_gate.handle({"op": "agy_list", "session_id": SID, "host": host}, 994)
+    assert out["ok"] is True and out["action"] == "list" and out["host"] == host and out["queued"] is True
+
+
+@pytest.mark.parametrize("bad_host", ["all", "MAC", "localhost", "", "mac;id"])
+def test_agy_list_refuses_bad_hosts(bad_host):
+    out = coo_gate.handle({"op": "agy_list", "session_id": SID, "host": bad_host}, 994)
+    assert out["ok"] is False
+
+
+@pytest.mark.parametrize("bad_target", [
+    "-flag", "--from", "a;id", "has space", "line\nbreak", "", "x" * 129, "../escape",
+])
+def test_agy_send_refuses_bad_targets(bad_target):
+    out = coo_gate.handle(
+        {"op": "agy_send", "session_id": SID, "host": "mac", "target": bad_target, "message": "hi"},
+        994,
+    )
+    assert out["ok"] is False
+
+
+@pytest.mark.parametrize("extra_key,extra_val", [
+    ("from", "cto-12345678"),
+    ("from_box", "cto-12345678"),
+    ("model", "opus"),
+    ("mode", "bypass"),
+    ("cwd", "/root"),
+])
+def test_agy_send_refuses_extra_keys(extra_key, extra_val):
+    out = coo_gate.handle(
+        {
+            "op": "agy_send",
+            "session_id": SID,
+            "host": "mac",
+            "target": "5e00df47-1111-2222-3333-444455556666",
+            "message": "hi",
+            extra_key: extra_val,
+        },
+        994,
+    )
+    assert out["ok"] is False
+
+
+def test_agy_send_caps_message_and_redacts_and_audits():
+    too_long = coo_gate.handle(
+        {"op": "agy_send", "session_id": SID, "host": "mac", "target": "5e00df47", "message": "a" * 4001},
+        994,
+    )
+    assert too_long["ok"] is False
+
+    secret = "ya29.a0AfH6SMBxSecretTokenValue123456"
+    ok = coo_gate.handle(
+        {"op": "agy_send", "session_id": SID, "host": "mac", "target": "project_head-bl", "message": f"check {secret}"},
+        994,
+    )
+    assert ok["ok"] is True
+    with db_mod.get_conn() as conn:
+        raw = conn.execute("SELECT payload FROM events WHERE id=?", (ok["request_id"],)).fetchone()["payload"]
+    stored = json.loads(raw) if isinstance(raw, str) else raw
+    assert secret not in stored["message"] and "<redacted>" in stored["message"]
+    assert coo_gate._audit_input("mcp__org__agy_send", json.dumps({"message": "top secret"})) == '{"message_chars": 10}'
+
+
+def test_agy_status_isolates_sessions():
+    other = "othercos"
+    db_mod.register_cxo_session("coo", other, "contabo")
+    queued = coo_gate.handle({"op": "agy_list", "session_id": SID, "host": "mac"}, 994)
+    assert coo_gate.handle({"op": "agy_status", "session_id": other, "request_id": queued["request_id"]}, 994)["ok"] is False
+
+
+def test_agy_once_forces_from_and_double_dash_and_claims_once(monkeypatch):
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append((cmd, kw))
+        assert kw.get("shell") is False
+        if "list" in cmd:
+            return type("R", (), {
+                "returncode": 0,
+                "stdout": json.dumps([{"box": "mpk", "host": "mac", "conversation_id": "5e00df47", "title": "MPK", "extra": "drop"}]),
+                "stderr": "",
+            })()
+        return type("R", (), {
+            "returncode": 0,
+            "stdout": json.dumps({"ok": True, "box": "mpk", "host": "mac", "conversation_id": "5e00df47", "woke": True, "method": "agentapi"}),
+            "stderr": "",
+        })()
+
+    monkeypatch.setattr(coo_dispatch.subprocess, "run", fake_run)
+    monkeypatch.setenv("CXO_SESSION_ID", SID)
+    monkeypatch.setattr(coo_mcp_server, "call", lambda op, **fields: coo_gate.handle({"op": op, **fields}, 994))
+
+    q_list = coo_mcp_server.agy_list("mac")
+    q_send = coo_mcp_server.agy_send("mac", "5e00df47", "- leading dash body")
+    assert q_list["ok"] and q_send["ok"]
+
+    coo_dispatch.agy_once()
+    assert len(calls) == 2
+    list_cmd = calls[0][0]
+    send_cmd = calls[1][0]
+    assert list_cmd[-4:] == ["list", "--host", "mac", "--json"]
+    assert send_cmd[-9:] == ["send", "--host", "mac", "--from", f"coo-{SID}", "--json", "--", "5e00df47", "- leading dash body"]
+
+    st_list = coo_mcp_server.agy_list(request_id=q_list["request_id"])
+    assert st_list["done"] is True and st_list["agy_ok"] is True
+    assert st_list["result"] == [{"box": "mpk", "host": "mac", "conversation_id": "5e00df47", "title": "MPK"}]
+    st_send = coo_mcp_server.agy_send(request_id=q_send["request_id"])
+    assert st_send["done"] is True and st_send["agy_ok"] is True and st_send["result"]["woke"] is True
+
+    # Simulate crash after claim: must never re-send.
+    q_crash = coo_mcp_server.agy_send("winbox", "box-1", "once only")
+    with db_mod.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO events (task_id, actor, kind, payload, ts) VALUES (NULL, 'coo_dispatch', 'coo_agy_claim', ?, ?)",
+            (json.dumps({"request_id": q_crash["request_id"]}), "2027-01-01T00:00:00Z"),
+        )
+    coo_dispatch.agy_once()
+    assert len(calls) == 2
+    st_crash = coo_mcp_server.agy_send(request_id=q_crash["request_id"])
+    assert st_crash["done"] is True and st_crash["agy_ok"] is False and "crashed" in st_crash["reason"]
+
+
+def test_agy_sql_guard_and_mcp_allowlist():
+    from tools import agy_permit
+
+    sql = (ROOT / "deploy" / "coo-gate" / "org_coo_role.sql").read_text(encoding="utf-8")
+    assert "CREATE OR REPLACE VIEW coo_agy_events WITH (security_barrier)" in sql
+    assert "WHERE kind IN ('coo_agy_request','coo_agy_done')" in sql
+    assert "GRANT SELECT ON coo_agy_events TO org_coo;" in sql
+    assert "IF NEW.kind = 'coo_agy_request' THEN" in sql
+    assert "NOT BETWEEN 1 AND 4000" in sql
+    assert {"agy_list", "agy_send"} <= set(coo_mcp_server.TOOL_NAMES)
+    assert {"agy_list", "agy_send"} <= set(agy_permit.MCP_COO["org"])

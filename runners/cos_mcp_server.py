@@ -70,7 +70,7 @@ RUNNING = ("pending", "in_progress", "rate_limited", "conflict", "queued_remote"
 TOOL_NAMES = ("set_charter", "create_task", "delegate_task", "get_task", "list_tasks",
               "wait_task", "close_task", "live_sessions", "portfolio", "ask_run", "ask_ceo",
               "ask_run_wait", "email_ceo", "quota", "field_note", "respawn_clevel",
-              "send_to_clevel", "order_open", "order_close", "mac_read")
+              "send_to_clevel", "agy_list", "agy_send", "order_open", "order_close", "mac_read")
 
 
 def session_id() -> str:
@@ -217,6 +217,27 @@ def send_to_clevel(
         subject=subject,
         message=message,
     )
+
+
+def agy_status(request_id: int) -> dict:
+    return _with_session("agy_status", request_id=request_id)
+
+
+def agy_list(host: str = "mac", request_id: int | None = None) -> dict:
+    if request_id is not None:
+        return agy_status(request_id)
+    return _with_session("agy_list", host=host)
+
+
+def agy_send(
+    host: str = "",
+    target: str = "",
+    message: str = "",
+    request_id: int | None = None,
+) -> dict:
+    if request_id is not None:
+        return agy_status(request_id)
+    return _with_session("agy_send", host=host, target=target, message=message)
 
 
 def order_open(n: int, words: str, due_at: str | None = None) -> dict:
@@ -477,6 +498,23 @@ def _serve() -> None:
             ensure_ascii=False,
         )
 
+    @mcp.tool(name="agy_list")
+    def _agy_list(host: str = "mac", request_id: int | None = None) -> str:
+        """List AGY conversations on mac, contabo, or winbox via root-side cos_dispatch (no SSH key
+        exposed to sompong). Returns {request_id, queued}; pass request_id to read the result."""
+        return json.dumps(agy_list(host=host, request_id=request_id), ensure_ascii=False)
+
+    @mcp.tool(name="agy_send")
+    def _agy_send(host: str = "", target: str = "", message: str = "",
+                  request_id: int | None = None) -> str:
+        """Send a bounded message (<= 4000 chars) to an AGY box/uuid on mac, contabo, or winbox
+        via root-side cos_dispatch with forced --from coo-<active_sid>. Returns {request_id, queued};
+        pass request_id to read the delivery status."""
+        return json.dumps(
+            agy_send(host=host, target=target, message=message, request_id=request_id),
+            ensure_ascii=False,
+        )
+
     @mcp.tool(name="order_open")
     def _order_open(n: int, words: str, due_at: str | None = None) -> str:
         """Record one CEO order you relay, once per row of your OPEN.md. n: the row number in
@@ -496,7 +534,7 @@ def _serve() -> None:
 
 
 def _cli(argv: list[str]) -> int:
-    cli_ops = TOOL_NAMES + ("ping", "respawn_status", "letter_status")
+    cli_ops = TOOL_NAMES + ("ping", "respawn_status", "letter_status", "agy_status")
     if not argv or argv[0] not in cli_ops:
         print(f"usage: --cli <{'|'.join(cli_ops)}> ['<json args>']",
               file=sys.stderr)
