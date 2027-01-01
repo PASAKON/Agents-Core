@@ -1010,13 +1010,243 @@ def letter_once(*, now=None) -> list[dict]:
     return results
 
 
+_AGY_HOSTS = ("mac", "contabo", "winbox")
+_AGY_LIST_KEYS = frozenset({"action", "by_session", "host"})
+_AGY_SEND_KEYS = frozenset({"action", "by_session", "host", "message", "target"})
+_AGY_TARGET_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+_AGY_MESSAGE_MAX = 4000
+_AGY_TIMEOUT_S = 60
+_AGY_RESULT_MAX = 16000
+
+
+def _agy_event_request_ids(kind: str) -> set[int]:
+    return _letter_event_request_ids(kind)
+
+
+def agy_requests() -> list[dict]:
+    """Unprocessed coo_agy_request events, oldest first."""
+    done_ids = _agy_event_request_ids("coo_agy_done")
+    reqs = _rows(
+        "SELECT id, payload, ts FROM events WHERE kind = ? ORDER BY id ASC",
+        ("coo_agy_request",),
+    )
+    return [r for r in reqs if int(r["id"]) not in done_ids]
+
+
+def _agy_done(
+    request_id: int,
+    *,
+    action: str | None,
+    host: str | None,
+    ok: bool,
+    reason: str,
+    result: Any = None,
+) -> dict:
+    payload: dict = {
+        "request_id": request_id,
+        "action": action,
+        "host": host,
+        "ok": bool(ok),
+        "reason": " ".join(str(reason).split())[:160],
+    }
+    if result is not None:
+        encoded = json.dumps(result, ensure_ascii=False, default=str)
+        if len(encoded) <= _AGY_RESULT_MAX:
+            payload["result"] = result
+        else:
+            payload["result"] = {"truncated": True, "count": len(result) if isinstance(result, list) else 0}
+    _event(None, "coo_agy_done", payload)
+    return payload
+
+
+def _run_send_to_agy(argv: list[str]) -> tuple[int, str, str]:
+    """Execute tools/send_to_agy.py as root using root's existing org env and SSH keys."""
+    r = subprocess.run(
+        [sys.executable, str(ROOT / "tools" / "send_to_agy.py"), *argv],
+        capture_output=True,
+        text=True,
+        timeout=_AGY_TIMEOUT_S,
+        cwd=str(ROOT),
+        env=os.environ.copy(),
+        shell=False,
+    )
+    return r.returncode, r.stdout or "", r.stderr or ""
+
+
+def _slim_agy_list(rows: Any) -> list[dict]:
+    if not isinstance(rows, list):
+        return []
+    keep = ("box", "host", "conversation_id", "app_vs_cli", "last_activity", "cwd", "title")
+    out: list[dict] = []
+    for item in rows[:50]:
+        if not isinstance(item, dict):
+            continue
+        slim = {k: item.get(k) for k in keep if item.get(k) is not None}
+        if isinstance(slim.get("title"), str):
+            slim["title"] = " ".join(slim["title"].split())[:120]
+        out.append(slim)
+    while out and len(json.dumps(out, ensure_ascii=False, default=str)) > _AGY_RESULT_MAX:
+        out.pop()
+    return out
+
+
+def agy_once() -> list[dict]:
+    """Consume unprocessed coo_agy_request events at most once via tools/send_to_agy.py."""
+    reqs = agy_requests()
+    if not reqs:
+        return []
+    claimed_ids = _agy_event_request_ids("coo_agy_claim")
+    done_ids = _agy_event_request_ids("coo_agy_done")
+    results: list[dict] = []
+    for req in reqs:
+        req_id = int(req["id"])
+        if req_id in done_ids:
+            continue
+        raw_payload = req.get("payload")
+        try:
+            payload = json.loads(raw_payload) if isinstance(raw_payload, str) else raw_payload
+        except ValueError:
+            payload = None
+        action = payload.get("action") if isinstance(payload, dict) and isinstance(payload.get("action"), str) else None
+        host = payload.get("host") if isinstance(payload, dict) and isinstance(payload.get("host"), str) else None
+        try:
+            if req_id in claimed_ids:
+                results.append(_agy_done(
+                    req_id, action=action, host=host, ok=False,
+                    reason="unknown: crashed while running",
+                ))
+                done_ids.add(req_id)
+                continue
+            if not isinstance(payload, dict) or action not in ("list", "send"):
+                results.append(_agy_done(
+                    req_id, action=action, host=host, ok=False,
+                    reason="invalid coo_agy_request payload",
+                ))
+                done_ids.add(req_id)
+                continue
+            expected_keys = _AGY_LIST_KEYS if action == "list" else _AGY_SEND_KEYS
+            if set(payload.keys()) != expected_keys or not all(
+                isinstance(payload.get(k), str) and payload[k].strip() for k in expected_keys
+            ):
+                results.append(_agy_done(
+                    req_id, action=action, host=host, ok=False,
+                    reason="invalid coo_agy_request keys or values",
+                ))
+                done_ids.add(req_id)
+                continue
+            by_session = payload["by_session"].strip()
+            host = payload["host"].strip()
+            if not _SESSION_TOKEN_RE.fullmatch(by_session) or host not in _AGY_HOSTS:
+                results.append(_agy_done(
+                    req_id, action=action, host=host, ok=False,
+                    reason="invalid session id or host",
+                ))
+                done_ids.add(req_id)
+                continue
+            if not _rows(
+                "SELECT 1 FROM c_level_sessions WHERE role = ? AND session_id = ? LIMIT 1",
+                (coo_policy.COS_ROLE, by_session),
+            ):
+                results.append(_agy_done(
+                    req_id, action=action, host=host, ok=False,
+                    reason=f"session {by_session!r} is not a coo session in the hub",
+                ))
+                done_ids.add(req_id)
+                continue
+
+            if action == "list":
+                argv = ["list", "--host", host, "--json"]
+            else:
+                target = payload["target"].strip()
+                message = payload["message"].strip()
+                if not _AGY_TARGET_RE.fullmatch(target) or len(message) > _AGY_MESSAGE_MAX:
+                    results.append(_agy_done(
+                        req_id, action=action, host=host, ok=False,
+                        reason="invalid target or message length",
+                    ))
+                    done_ids.add(req_id)
+                    continue
+                argv = [
+                    "send", "--host", host, "--from", f"{coo_policy.COS_ROLE}-{by_session}",
+                    "--json", "--", target, message,
+                ]
+
+            _event(None, "coo_agy_claim", {"request_id": req_id})
+            claimed_ids.add(req_id)
+
+            try:
+                rc, out, _err = _run_send_to_agy(argv)
+            except subprocess.TimeoutExpired:
+                results.append(_agy_done(
+                    req_id, action=action, host=host, ok=False,
+                    reason=f"send_to_agy timed out after {_AGY_TIMEOUT_S}s",
+                ))
+                done_ids.add(req_id)
+                continue
+            except Exception as exc:
+                results.append(_agy_done(
+                    req_id, action=action, host=host, ok=False,
+                    reason=f"agy_error:{type(exc).__name__}",
+                ))
+                done_ids.add(req_id)
+                continue
+
+            if rc != 0:
+                results.append(_agy_done(
+                    req_id, action=action, host=host, ok=False,
+                    reason=f"send_to_agy exited {rc}",
+                ))
+                done_ids.add(req_id)
+                continue
+
+            try:
+                parsed = json.loads(out) if out.strip() else ({} if action == "send" else [])
+            except ValueError:
+                results.append(_agy_done(
+                    req_id, action=action, host=host, ok=False,
+                    reason="send_to_agy returned invalid json",
+                ))
+                done_ids.add(req_id)
+                continue
+
+            if action == "list":
+                results.append(_agy_done(
+                    req_id, action=action, host=host, ok=True,
+                    reason="listed", result=_slim_agy_list(parsed),
+                ))
+            else:
+                ok_flag = bool(parsed.get("ok", True)) if isinstance(parsed, dict) else False
+                summary = {
+                    k: parsed.get(k)
+                    for k in ("box", "host", "conversation_id", "app_vs_cli", "woke", "method", "status")
+                    if isinstance(parsed, dict) and parsed.get(k) is not None
+                }
+                results.append(_agy_done(
+                    req_id, action=action, host=host, ok=ok_flag,
+                    reason="sent" if ok_flag else "delivery failed",
+                    result=summary,
+                ))
+            done_ids.add(req_id)
+        except Exception as exc:
+            log.warning("agy_once %s error: %s", req_id, type(exc).__name__)
+            try:
+                results.append(_agy_done(
+                    req_id, action=action, host=host, ok=False,
+                    reason=f"agy_error:{type(exc).__name__}",
+                ))
+                done_ids.add(req_id)
+            except Exception:
+                log.warning("agy_once %s done-write error", req_id)
+    return results
+
+
 def wake_retry_once() -> None:
     from tools import agent_transport
     agent_transport.process_wake_retries()
 
 
 def tick(environ=None) -> None:
-    for step in (close_once, reap_once, fit_once, respawn_once, letter_once, wake_retry_once, lambda: dispatch_once(environ)):
+    for step in (close_once, reap_once, fit_once, respawn_once, letter_once, agy_once, wake_retry_once, lambda: dispatch_once(environ)):
         try:
             step()
         except Exception:

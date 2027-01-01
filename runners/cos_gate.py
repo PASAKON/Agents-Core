@@ -65,6 +65,14 @@ RESPAWN_FIELDS = frozenset({"op", "session_id", "role", "host"})
 RESPAWN_STATUS_FIELDS = frozenset({"op", "session_id", "request_id"})
 CLEVEL_LETTER_FIELDS = frozenset({"op", "session_id", "role", "kind", "subject", "message"})
 LETTER_STATUS_FIELDS = frozenset({"op", "session_id", "request_id"})
+AGY_HOSTS = ("mac", "contabo", "winbox")
+AGY_TARGET_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")  # fullmatch: matches box names and UUIDs
+AGY_SESSION_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+AGY_MESSAGE_MAX = 4000
+AGY_MAX_PER_HOUR = 30
+AGY_LIST_FIELDS = frozenset({"op", "session_id", "host"})
+AGY_SEND_FIELDS = frozenset({"op", "session_id", "host", "target", "message"})
+AGY_STATUS_FIELDS = frozenset({"op", "session_id", "request_id"})
 PORTFOLIO_FIELDS = frozenset({"op", "session_id"})
 # Audit log (#38) and field notes (#24b). The caps here are mirrored in org_coo_role.sql, which
 # checks the same shapes again; tests/test_coo_gate.py reads both and keeps them equal.
@@ -585,13 +593,16 @@ def op_letter_status(req: dict, uid: int) -> dict:
     }
 
 
-_LETTER_AUDIT_TOOLS = frozenset({"send_to_clevel", "mcp__org__send_to_clevel", "clevel_letter"})
+_LETTER_AUDIT_TOOLS = frozenset({
+    "send_to_clevel", "mcp__org__send_to_clevel", "clevel_letter",
+    "agy_send", "mcp__org__agy_send",
+})
 
 
 def _audit_input(tool: str, raw: str) -> str:
-    """Clean, redact and cap a tool input for coo_audit, omitting a C-level letter's message body."""
+    """Clean, redact and cap a tool input for coo_audit, omitting letter/AGY message bodies."""
     cleaned = _clean(raw)
-    if tool in _LETTER_AUDIT_TOOLS or tool.endswith("__send_to_clevel"):
+    if tool in _LETTER_AUDIT_TOOLS or tool.endswith("__send_to_clevel") or tool.endswith("__agy_send"):
         try:
             parsed = json.loads(cleaned)
         except ValueError:
@@ -740,6 +751,136 @@ def op_order_close(req: dict, uid: int) -> dict:
     return {"order_id": order_id, "closed_at": portfolio.iso(now)}
 
 
+def _queue_agy_request(payload: dict, *, session_id: str, now: float | None = None) -> int:
+    now_ts = time.time() if now is None else now
+    if _over_cap("agy", session_id, AGY_MAX_PER_HOUR, now_ts):
+        raise Refused(f"agy rate cap: at most {AGY_MAX_PER_HOUR} requests per session per hour")
+    with db.get_conn() as conn:
+        db.log_event(conn, None, "coo_gate", "coo_agy_request", payload)
+        request_id = 0
+        for ev in conn.execute(
+            "SELECT id, payload FROM coo_agy_events WHERE kind=? ORDER BY id DESC LIMIT 20",
+            ("coo_agy_request",),
+        ).fetchall():
+            raw = ev["payload"]
+            p = json.loads(raw) if isinstance(raw, str) else (raw or {})
+            if isinstance(p, dict) and p == payload:
+                request_id = int(ev["id"])
+                break
+    _count_row("agy", session_id, now_ts)
+    return request_id
+
+
+def _agy_session_host(req: dict) -> tuple[str, str]:
+    session_id = _text(req, "session_id", 64)
+    if not AGY_SESSION_RE.fullmatch(session_id):
+        raise Refused("session_id must match ^[A-Za-z0-9_-]{1,64}$")
+    host = _text(req, "host", 16)
+    if host not in AGY_HOSTS:
+        raise Refused(f"host must be one of {', '.join(AGY_HOSTS)}")
+    _coo_session(session_id)
+    return session_id, host
+
+
+def op_agy_list(req: dict, uid: int, *, now: float | None = None) -> dict:
+    """Queue a read-only tools/send_to_agy.py list request for runners/cos_dispatch.py (root)."""
+    extra = sorted(set(req) - AGY_LIST_FIELDS)
+    if extra:
+        raise Refused(f"agy_list accepts only session_id, host (unexpected: {', '.join(extra)})")
+    session_id, host = _agy_session_host(req)
+    payload = {"action": "list", "by_session": session_id, "host": host}
+    request_id = _queue_agy_request(payload, session_id=session_id, now=now)
+    return {"request_id": request_id, "action": "list", "host": host, "queued": True}
+
+
+def op_agy_send(req: dict, uid: int, *, now: float | None = None) -> dict:
+    """Queue a bounded tools/send_to_agy.py send request for runners/cos_dispatch.py (root).
+
+    Accepts ONLY {op, session_id, host, target, message}: caller cannot supply --from, model, mode,
+    or cwd. Over-limit messages are Refused, never truncated silently."""
+    extra = sorted(set(req) - AGY_SEND_FIELDS)
+    if extra:
+        raise Refused(
+            "agy_send accepts only session_id, host, target, message "
+            f"(unexpected: {', '.join(extra)})"
+        )
+    session_id, host = _agy_session_host(req)
+    target = req.get("target")
+    if not isinstance(target, str) or not AGY_TARGET_RE.fullmatch(target):
+        raise Refused("target must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+    raw_message = _text(req, "message", AGY_MESSAGE_MAX)
+    message = _redact(_clean(raw_message)).strip()
+    if not message:
+        raise Refused("message is required (a non-empty string)")
+    if len(message) > AGY_MESSAGE_MAX:
+        raise Refused(f"message is longer than {AGY_MESSAGE_MAX} characters")
+    payload = {
+        "action": "send",
+        "by_session": session_id,
+        "host": host,
+        "message": message,
+        "target": target,
+    }
+    request_id = _queue_agy_request(payload, session_id=session_id, now=now)
+    return {"request_id": request_id, "action": "send", "host": host, "target": target, "queued": True}
+
+
+def op_agy_status(req: dict, uid: int) -> dict:
+    """Read the dispatcher's coo_agy_done event for a request made by this same COS session."""
+    extra = sorted(set(req) - AGY_STATUS_FIELDS)
+    if extra:
+        raise Refused(f"agy_status accepts only session_id, request_id (unexpected: {', '.join(extra)})")
+    session_id = _text(req, "session_id", 64)
+    _coo_session(session_id)
+    request_id = req.get("request_id")
+    if isinstance(request_id, bool) or not isinstance(request_id, int) or request_id < 1:
+        raise Refused("request_id must be a positive integer")
+    with db.get_conn() as conn:
+        req_row = conn.execute(
+            "SELECT id, payload, ts FROM coo_agy_events WHERE id=? AND kind=?",
+            (request_id, "coo_agy_request"),
+        ).fetchone()
+        if req_row is None:
+            raise Refused(f"agy request {request_id} not found")
+        raw_req = req_row["payload"]
+        try:
+            req_payload = json.loads(raw_req) if isinstance(raw_req, str) else (raw_req or {})
+        except ValueError:
+            req_payload = {}
+        if not isinstance(req_payload, dict) or req_payload.get("by_session") != session_id:
+            raise Refused(f"agy request {request_id} not found")
+        done_rows = conn.execute(
+            "SELECT id, payload, ts FROM coo_agy_events WHERE kind=? AND id>? ORDER BY id ASC",
+            ("coo_agy_done", request_id),
+        ).fetchall()
+    for row in done_rows:
+        raw_done = row["payload"]
+        try:
+            done_payload = json.loads(raw_done) if isinstance(raw_done, str) else (raw_done or {})
+        except ValueError:
+            continue
+        if not isinstance(done_payload, dict):
+            continue
+        if done_payload.get("request_id") == request_id:
+            out: dict[str, Any] = {
+                "request_id": request_id,
+                "done": True,
+                "agy_ok": bool(done_payload.get("ok")),
+                "action": done_payload.get("action"),
+                "host": done_payload.get("host"),
+                "reason": str(done_payload.get("reason") or ""),
+            }
+            if "result" in done_payload:
+                out["result"] = done_payload["result"]
+            return out
+    return {
+        "request_id": request_id,
+        "done": False,
+        "action": req_payload.get("action"),
+        "host": req_payload.get("host"),
+    }
+
+
 OPS: dict[str, Callable[[dict, int], dict]] = {
     "ping": op_ping,
     "set_charter": op_set_charter,
@@ -754,6 +895,9 @@ OPS: dict[str, Callable[[dict, int], dict]] = {
     "respawn_status": op_respawn_status,
     "clevel_letter": op_clevel_letter,
     "letter_status": op_letter_status,
+    "agy_list": op_agy_list,
+    "agy_send": op_agy_send,
+    "agy_status": op_agy_status,
     "audit_append": op_audit_append,
     "field_note": op_field_note,
     "order_open": op_order_open,

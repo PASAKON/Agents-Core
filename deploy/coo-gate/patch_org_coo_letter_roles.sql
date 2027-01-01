@@ -69,6 +69,41 @@ BEGIN
     END IF;
     RETURN NEW;
   END IF;
+  IF NEW.kind = 'coo_agy_request' THEN
+    IF NEW.task_id IS NOT NULL OR NEW.actor IS DISTINCT FROM 'coo_gate' THEN
+      RAISE EXCEPTION 'org_coo coo_agy_request must have task_id NULL and actor coo_gate';
+    END IF;
+    IF NEW.payload IS NULL OR jsonb_typeof(NEW.payload::jsonb) IS DISTINCT FROM 'object' THEN
+      RAISE EXCEPTION 'org_coo coo_agy_request payload must be a JSON object';
+    END IF;
+    IF (NEW.payload::jsonb ->> 'action') = 'list' THEN
+      IF ARRAY(SELECT k FROM jsonb_object_keys(NEW.payload::jsonb) AS k ORDER BY k)
+           IS DISTINCT FROM ARRAY['action', 'by_session', 'host']
+         OR jsonb_typeof(NEW.payload::jsonb -> 'by_session') IS DISTINCT FROM 'string'
+         OR COALESCE(length(NEW.payload::jsonb ->> 'by_session'), 0) NOT BETWEEN 1 AND 64
+         OR jsonb_typeof(NEW.payload::jsonb -> 'host') IS DISTINCT FROM 'string'
+         OR ((NEW.payload::jsonb ->> 'host') IN ('mac', 'contabo', 'winbox')) IS DISTINCT FROM TRUE THEN
+        RAISE EXCEPTION 'org_coo coo_agy_request list payload must have keys action, by_session (1-64 chars), host (mac/contabo/winbox)';
+      END IF;
+      RETURN NEW;
+    END IF;
+    IF (NEW.payload::jsonb ->> 'action') = 'send' THEN
+      IF ARRAY(SELECT k FROM jsonb_object_keys(NEW.payload::jsonb) AS k ORDER BY k)
+           IS DISTINCT FROM ARRAY['action', 'by_session', 'host', 'message', 'target']
+         OR jsonb_typeof(NEW.payload::jsonb -> 'by_session') IS DISTINCT FROM 'string'
+         OR COALESCE(length(NEW.payload::jsonb ->> 'by_session'), 0) NOT BETWEEN 1 AND 64
+         OR jsonb_typeof(NEW.payload::jsonb -> 'host') IS DISTINCT FROM 'string'
+         OR ((NEW.payload::jsonb ->> 'host') IN ('mac', 'contabo', 'winbox')) IS DISTINCT FROM TRUE
+         OR jsonb_typeof(NEW.payload::jsonb -> 'target') IS DISTINCT FROM 'string'
+         OR ((NEW.payload::jsonb ->> 'target') ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$') IS DISTINCT FROM TRUE
+         OR jsonb_typeof(NEW.payload::jsonb -> 'message') IS DISTINCT FROM 'string'
+         OR COALESCE(length(NEW.payload::jsonb ->> 'message'), 0) NOT BETWEEN 1 AND 4000 THEN
+        RAISE EXCEPTION 'org_coo coo_agy_request send payload must have keys action, by_session, host, target, message (1-4000 chars)';
+      END IF;
+      RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'org_coo coo_agy_request action must be list or send';
+  END IF;
   IF NEW.kind = 'coo_letter_request' THEN
     IF NEW.task_id IS NOT NULL OR NEW.actor IS DISTINCT FROM 'coo_gate' THEN
       RAISE EXCEPTION 'org_coo coo_letter_request must have task_id NULL and actor coo_gate';

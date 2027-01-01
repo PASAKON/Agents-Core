@@ -1550,7 +1550,7 @@ MCP = {"org": {"ask_ceo", "ask_run", "ask_run_wait", "send_to_cxo", "send_to_cle
                "wiki_search", "get_task", "list_projects", "check_collisions", "stats"},
        "lungnote": {"search_notes", "read_note", "list_todos", "list_recent"}}
 MCP_PM = {"org": {"send_to_cxo", "recall", "wiki_read", "wiki_list", "wiki_search", "get_task", "list_projects", "stats"}}
-MCP_COO = {"org": MCP["org"] | {"email_ceo"},
+MCP_COO = {"org": MCP["org"] | {"email_ceo", "agy_list", "agy_send"},
            "lungnote": MCP["lungnote"] | {"add_todo", "complete_todo", "create_note", "append_note"}}
 SOMPONG_TOOLS = {"ask_ceo", "partner_accounts", "partner_volume", "partner_lookup", "partner_client", "partner_summary",
                  "mail_list", "mail_read", "mail_attachment", "mail_label", "draft_create", "draft_update", "draft_list"}

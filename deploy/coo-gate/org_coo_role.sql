@@ -137,6 +137,10 @@ CREATE OR REPLACE VIEW coo_letter_events WITH (security_barrier) AS
   SELECT id, kind, payload, ts FROM events
   WHERE kind IN ('coo_letter_request','coo_letter_done');
 GRANT SELECT ON coo_letter_events TO org_coo;
+CREATE OR REPLACE VIEW coo_agy_events WITH (security_barrier) AS
+  SELECT id, kind, payload, ts FROM events
+  WHERE kind IN ('coo_agy_request','coo_agy_done');
+GRANT SELECT ON coo_agy_events TO org_coo;
 GRANT SELECT (role, session_id, status, host, charter), UPDATE (charter)
   ON c_level_sessions TO org_coo;
 -- Read-only: the live-session list SomPong checks before any SendMessage (CEO 2026-10-13,
@@ -247,6 +251,41 @@ BEGIN
       RAISE EXCEPTION 'org_coo coo_field_note payload must have keys session_id (1-64 chars), skill (A-Za-z0-9_.- 3-80 chars), tag (MISSING/WRONG/COSTLY/CONFIRMED), text (one line, 1-600 chars)';
     END IF;
     RETURN NEW;
+  END IF;
+  IF NEW.kind = 'coo_agy_request' THEN
+    IF NEW.task_id IS NOT NULL OR NEW.actor IS DISTINCT FROM 'coo_gate' THEN
+      RAISE EXCEPTION 'org_coo coo_agy_request must have task_id NULL and actor coo_gate';
+    END IF;
+    IF NEW.payload IS NULL OR jsonb_typeof(NEW.payload::jsonb) IS DISTINCT FROM 'object' THEN
+      RAISE EXCEPTION 'org_coo coo_agy_request payload must be a JSON object';
+    END IF;
+    IF (NEW.payload::jsonb ->> 'action') = 'list' THEN
+      IF ARRAY(SELECT k FROM jsonb_object_keys(NEW.payload::jsonb) AS k ORDER BY k)
+           IS DISTINCT FROM ARRAY['action', 'by_session', 'host']
+         OR jsonb_typeof(NEW.payload::jsonb -> 'by_session') IS DISTINCT FROM 'string'
+         OR COALESCE(length(NEW.payload::jsonb ->> 'by_session'), 0) NOT BETWEEN 1 AND 64
+         OR jsonb_typeof(NEW.payload::jsonb -> 'host') IS DISTINCT FROM 'string'
+         OR ((NEW.payload::jsonb ->> 'host') IN ('mac', 'contabo', 'winbox')) IS DISTINCT FROM TRUE THEN
+        RAISE EXCEPTION 'org_coo coo_agy_request list payload must have keys action, by_session (1-64 chars), host (mac/contabo/winbox)';
+      END IF;
+      RETURN NEW;
+    END IF;
+    IF (NEW.payload::jsonb ->> 'action') = 'send' THEN
+      IF ARRAY(SELECT k FROM jsonb_object_keys(NEW.payload::jsonb) AS k ORDER BY k)
+           IS DISTINCT FROM ARRAY['action', 'by_session', 'host', 'message', 'target']
+         OR jsonb_typeof(NEW.payload::jsonb -> 'by_session') IS DISTINCT FROM 'string'
+         OR COALESCE(length(NEW.payload::jsonb ->> 'by_session'), 0) NOT BETWEEN 1 AND 64
+         OR jsonb_typeof(NEW.payload::jsonb -> 'host') IS DISTINCT FROM 'string'
+         OR ((NEW.payload::jsonb ->> 'host') IN ('mac', 'contabo', 'winbox')) IS DISTINCT FROM TRUE
+         OR jsonb_typeof(NEW.payload::jsonb -> 'target') IS DISTINCT FROM 'string'
+         OR ((NEW.payload::jsonb ->> 'target') ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$') IS DISTINCT FROM TRUE
+         OR jsonb_typeof(NEW.payload::jsonb -> 'message') IS DISTINCT FROM 'string'
+         OR COALESCE(length(NEW.payload::jsonb ->> 'message'), 0) NOT BETWEEN 1 AND 4000 THEN
+        RAISE EXCEPTION 'org_coo coo_agy_request send payload must have keys action, by_session, host, target, message (1-4000 chars)';
+      END IF;
+      RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'org_coo coo_agy_request action must be list or send';
   END IF;
   IF NEW.kind = 'coo_letter_request' THEN
     IF NEW.task_id IS NOT NULL OR NEW.actor IS DISTINCT FROM 'coo_gate' THEN
@@ -518,7 +557,21 @@ BEGIN
       (NULL::text, 'coo_letter_request', 'someone_else',
        '{"by_session":"proof","role":"cto","kind":"question","subject":"proof subject","message":"proof message"}', false),
       (NULL::text, 'coo_letter_done', 'coo_gate',
-       '{"request_id":1,"role":"cto","ok":true,"reason":"delivered"}', false)
+       '{"request_id":1,"role":"cto","ok":true,"reason":"delivered"}', false),
+      (NULL::text, 'coo_agy_request', 'coo_gate',
+       '{"action":"list","by_session":"proof","host":"mac"}', true),
+      (NULL::text, 'coo_agy_request', 'coo_gate',
+       '{"action":"send","by_session":"proof","host":"mac","target":"5e00df47","message":"hello"}', true),
+      (NULL::text, 'coo_agy_request', 'coo_gate',
+       '{"action":"list","by_session":"proof","host":"laptop"}', false),
+      (NULL::text, 'coo_agy_request', 'coo_gate',
+       '{"action":"send","by_session":"proof","host":"mac","target":"-evil","message":"hello"}', false),
+      (NULL::text, 'coo_agy_request', 'coo_gate',
+       '{"action":"send","by_session":"proof","host":"mac","target":"5e00df47","message":"' || repeat('x', 4001) || '"}', false),
+      (NULL::text, 'coo_agy_request', 'coo_gate',
+       '{"action":"send","by_session":"proof","host":"mac","target":"5e00df47","message":"hello","from":"cto"}', false),
+      (NULL::text, 'coo_agy_done', 'coo_gate',
+       '{"request_id":1,"action":"list","host":"mac","ok":true,"reason":"listed"}', false)
     ) AS v(task_id, kind, actor, payload, accept) LOOP
     accepted := false;
     switched := false;
@@ -566,7 +619,7 @@ BEGIN
   IF EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
               WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
                 AND c.relname NOT IN ('tasks', 'coo_respawn_events', 'c_level_sessions', 'live_hosts', 'live_sessions', 'orders',
-                                      'projects', 'milestones', 'session_heartbeats', 'project_events', 'coo_letter_events')
+                                      'projects', 'milestones', 'session_heartbeats', 'project_events', 'coo_letter_events', 'coo_agy_events')
                 AND has_any_column_privilege('org_coo', c.oid, 'SELECT')) THEN
     RAISE EXCEPTION 'org_coo can read a table outside section 4';
   END IF;
