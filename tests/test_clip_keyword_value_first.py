@@ -69,6 +69,17 @@ def test_spread01_teaches_first_and_asks_the_broker_last() -> None:
     assert "โบรกไหน" not in "".join(d.bubbles[:2]) and "โบรกไหน" in d.bubbles[2]
 
 
+def test_w1_lists_the_three_leaks_first_and_asks_the_broker_last() -> None:
+    d = _plan(_in("แฉW1"), channel="black_liquidity")
+    assert (d.action, d.stage, d.intent) == ("reply", "clip_keyword_value_first", "rebate")
+    assert len(d.bubbles) == 4
+    for i, topic in enumerate(("1. สเปรด", "2. ค่าธรรมเนียมกับ Swap", "3. สิทธิ์คืนค่าสเปรด")):
+        assert topic in d.bubbles[i]
+    assert "โบรกไหน" not in "".join(d.bubbles[:3]) and "โบรกไหน" in d.bubbles[3]
+    nxt = _plan(_in("แฉW1"), *[_out(b) for b in d.bubbles], _in("ใช้ XM ครับ"), channel="black_liquidity")
+    assert nxt.action == "reply" and nxt.stage != "clip_keyword_value_first" and nxt.broker == "xm"
+
+
 @pytest.mark.parametrize("keyword", WAVE1)
 def test_every_wave1_keyword_gets_the_value_text(keyword: str) -> None:
     d = _plan(_in(f"สวัสดีครับ {keyword}"), channel="mypasakon")
