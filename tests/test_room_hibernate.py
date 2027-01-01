@@ -512,3 +512,71 @@ host_write_service
     plist = (base / "com.mooniex.paseo.plist").read_text(encoding="utf-8")
     assert f'export ORG_PASEO_HOME="{base}/home"' in run_sh
     assert f"<key>ORG_PASEO_HOME</key><string>{base}/home</string>" in plist
+
+
+def test_default_paseo_agents_uses_retry_and_raises_typed_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[dict] = []
+
+    def fake_retry(**kw):
+        calls.append(kw)
+        return [{"id": CTO_AID, "labels": {"org.role": "cto"}}]
+
+    monkeypatch.setattr(rh.paseo_ph, "_retry_agent_ls", fake_retry)
+    rows = rh._default_paseo_agents()
+    assert calls == [{"attempts": 2, "timeout": 30}]
+    assert rows == [{"id": CTO_AID, "labels": {"org.role": "cto"}}]
+
+    monkeypatch.setattr(rh.paseo_ph, "_retry_agent_ls", lambda **_kw: None)
+    with pytest.raises(rh.PaseoUnavailableError, match="paseo agent ls --json failed"):
+        rh._default_paseo_agents()
+
+
+def test_build_policy_keeps_fresh_last_good_file_on_paseo_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import os
+    import time
+
+    paseo_home = tmp_path / "home"
+    paseo_home.mkdir()
+    policy_path = paseo_home / "room-lifecycle.json"
+    good_text = json.dumps({"version": 1, "default_minutes": 60, "rooms": {}, "never": [COS_AID]}) + "\n"
+    policy_path.write_text(good_text, encoding="utf-8")
+    monkeypatch.setattr(rh.paseo_ph, "_retry_agent_ls", lambda **_kw: None)
+
+    rc = rh.main(["build-policy", "--paseo-home", str(paseo_home), "--state-dir", str(tmp_path)])
+    err = capsys.readouterr().err
+    assert rc == 0
+    assert err.count("WARN:") == 1
+    assert "keeping last known good" in err
+    assert policy_path.read_text(encoding="utf-8") == good_text
+
+    # Missing file -> non-zero
+    missing_home = tmp_path / "missing-home"
+    missing_home.mkdir()
+    assert rh.main(["build-policy", "--paseo-home", str(missing_home), "--state-dir", str(tmp_path)]) == 1
+
+    # Stale (>= 30 min) -> non-zero
+    old_ts = time.time() - 1805.0
+    os.utime(policy_path, (old_ts, old_ts))
+    assert rh.main(["build-policy", "--paseo-home", str(paseo_home), "--state-dir", str(tmp_path)]) == 1
+
+    # Invalid JSON / wrong schema -> non-zero even when fresh
+    policy_path.write_text("{broken", encoding="utf-8")
+    assert rh.main(["build-policy", "--paseo-home", str(paseo_home), "--state-dir", str(tmp_path)]) == 1
+    policy_path.write_text(json.dumps({"version": 1, "rooms": []}), encoding="utf-8")
+    assert rh.main(["build-policy", "--paseo-home", str(paseo_home), "--state-dir", str(tmp_path)]) == 1
+
+    # Symlink to a fresh valid file -> refused (non-zero)
+    target = tmp_path / "real-policy.json"
+    target.write_text(good_text, encoding="utf-8")
+    policy_path.unlink()
+    policy_path.symlink_to(target)
+    assert rh.main(["build-policy", "--paseo-home", str(paseo_home), "--state-dir", str(tmp_path)]) == 1
+
+
+def test_org_room_lifecycle_map_service_headroom() -> None:
+    unit = (ROOT / "deploy" / "systemd" / "org-room-lifecycle-map.service").read_text(encoding="utf-8")
+    assert "MemoryMax=256M" in unit
+    assert "MemoryMax=128M" not in unit
+    assert "TimeoutStartSec=90s" in unit

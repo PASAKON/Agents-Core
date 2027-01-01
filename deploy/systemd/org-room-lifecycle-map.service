@@ -13,6 +13,6 @@ Environment=ORG_PASEO_HOME=/opt/mooniex-paseo/home
 Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/bin
 Nice=15
 CPUQuota=25%
-MemoryMax=128M
+MemoryMax=256M
 ExecStart=/usr/bin/bash /opt/MoonieXHQ/Agents/Core/scripts/hub/org-python.sh -m tools.room_hibernate build-policy --paseo-home /opt/mooniex-paseo/home
-TimeoutStartSec=60s
+TimeoutStartSec=90s

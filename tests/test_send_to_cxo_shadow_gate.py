@@ -69,7 +69,7 @@ def test_remote_ph_refuses_background_fallback_when_paseo_enabled(
     else:
         assert "must go through a Shadow Tab" in msg
         assert "Paseo send failed" not in msg
-        assert ls_kwargs == [{"attempts": 1, "timeout": 15}]
+        assert ls_kwargs == [{"attempts": 2, "timeout": 25}]
         assert len(send_calls) == 2
     assert created == []
     assert dispatched == []
@@ -96,7 +96,7 @@ def test_remote_ph_retries_once_when_reread_list_succeeds(
 
     out = send_to_cxo._send_to_ph("9981093b", "Retry after transient list timeout", subject="Wave 2")
     assert f"delivered via shadow tab to Project Head #9981093b on {host}" in out
-    assert ls_kwargs == [{"attempts": 1, "timeout": 15}]
+    assert ls_kwargs == [{"attempts": 2, "timeout": 25}]
     assert sent == [("9981093b", "[CTO] (Wave 2): Retry after transient list timeout")]
     assert created == []
     assert dispatched == []
@@ -115,7 +115,7 @@ def test_remote_ph_reports_paseo_timeout_when_agent_ls_unreadable(
     with pytest.raises(PermissionError, match="Paseo did not answer, try again in a minute") as exc_info:
         send_to_cxo._send_to_ph("9981093b", "Should report timeout instead of missing tab")
     assert "O-20261226-2129-e042" in str(exc_info.value)
-    assert ls_kwargs == [{"attempts": 1, "timeout": 15}]
+    assert ls_kwargs == [{"attempts": 2, "timeout": 25}]
     assert created == []
     assert dispatched == []
 
