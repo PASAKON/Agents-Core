@@ -505,7 +505,7 @@ def verify_signed_in_viewer(
     except (CaptchaOrWarningStop, dm_browser.VerificationWall, dm_browser.SignedOut):
         raise
     except Exception as exc:
-        raise SignedInAccountRefused("signed_in_account_unreadable") from exc
+        raise SignedInAccountRefused(f"signed_in_account_unreadable:{type(exc).__name__}") from exc
     if not detected:
         raise SignedInAccountRefused("signed_in_account_unknown")
     if detected in FORBIDDEN_VIEWER_HANDLES:
@@ -926,7 +926,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         except PipeRefused as exc:
             print(json.dumps({"error": str(exc)}, ensure_ascii=False))
             return EXIT_REFUSED
-        except (dm_browser.LiveGateBlocked, dm_browser.DmRefused, HomeLockHeld, HomeLockHubError) as exc:
+        except dm_browser.DmRefused as exc:
+            kind = str(getattr(exc, "kind", "") or "")
+            safe_kind = kind if _SAFE_REASON_RE.fullmatch(kind) else "unknown"
+            print(json.dumps({"error": "DmRefused", "kind": safe_kind}))
+            return EXIT_REFUSED
+        except (dm_browser.LiveGateBlocked, HomeLockHeld, HomeLockHubError) as exc:
             print(json.dumps({"error": type(exc).__name__}))
             return EXIT_REFUSED
         except Exception as exc:  # noqa: BLE001 -- never emit traceback, URL, or handle

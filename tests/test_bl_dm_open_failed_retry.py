@@ -1,0 +1,316 @@
+"""Tests for run_defense StepFailed open_failed isolation, 2-in-a-row abort, 3-run escalation, and 10s goto retry.
+
+100% synthetic handles, conversation IDs, and messages (zero real customer data).
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import sys
+from unittest.mock import patch
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from tools.bl_dm import browser as dm_browser  # noqa: E402
+from tools.bl_dm import cli as dm_cli  # noqa: E402
+from tools.bl_dm.ledger import DMLedger  # noqa: E402
+
+
+class _StubBrowser:
+    def __init__(self, responses: dict[str, object]) -> None:
+        self._responses = responses
+        self.calls: list[str] = []
+        self.channel = dm_cli.DEFAULT_CHANNEL
+        self.dry_run = False
+
+    def read_conversation(self, conv_id: str, **_kw):
+        self.calls.append(conv_id)
+        item = self._responses[conv_id]
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    def read_inbox(self, *_a, **_kw):
+        return [{"conv_id": cid, "folder": "inbox", "unread": True, "preview": "hi"} for cid in self._responses]
+
+    def close(self) -> None:
+        return None
+
+
+def _ok_state(conv_id: str) -> dm_browser.ThreadState:
+    return dm_browser.ThreadState(
+        handle=f"user_{conv_id}",
+        exists=True,
+        messages=[],
+        detail="ok",
+    )
+
+
+def test_single_open_failed_continues_and_two_in_a_row_stops_nonzero(tmp_path: Path) -> None:
+    with DMLedger(tmp_path / "s1") as ledger:
+        alerts: list[str] = []
+        b1 = _StubBrowser({
+            "c1": dm_browser.StepFailed("click did not open chat"),
+            "c2": _ok_state("c2"),
+            "c3": dm_browser.StepFailed("click did not open chat"),
+        })
+        out1 = dm_cli.run_defense(
+            [],
+            ledger=ledger,
+            config={},
+            browser=b1,
+            private_vars={},
+            live=True,
+            conv_targets=["c1", "c2", "c3"],
+            coo_notifier=lambda msg: (alerts.append(msg) or {"ok": True}),
+        )
+        # Success on c2 resets consecutive failure counter -> finishes all 3 rows, exit_nonzero not set.
+        assert b1.calls == ["c1", "c2", "c3"]
+        assert not out1.get("exit_nonzero")
+        assert alerts == []
+        by_cid = {h["conv_id"]: h for h in out1["handled"]}
+        assert by_cid["c1"]["action"] == "none" and by_cid["c1"]["reason"] == "open_failed"
+        assert by_cid["c3"]["action"] == "none" and by_cid["c3"]["reason"] == "open_failed"
+
+        b2 = _StubBrowser({
+            "x1": dm_browser.StepFailed("open failed 1"),
+            "x2": dm_browser.StepFailed("open failed 2"),
+            "x3": _ok_state("x3"),
+        })
+        out2 = dm_cli.run_defense(
+            [],
+            ledger=ledger,
+            config={},
+            browser=b2,
+            private_vars={},
+            live=True,
+            conv_targets=["x1", "x2", "x3"],
+        )
+        # Two failures in a row stop cleanly BEFORE opening x3 and mark exit_nonzero=True.
+        assert b2.calls == ["x1", "x2"]
+        assert out2.get("exit_nonzero") is True
+        assert out2.get("stopped_reason") == "consecutive_open_failures"
+
+
+@pytest.mark.parametrize(
+    "fatal_exc",
+    [
+        dm_browser.LiveGateBlocked("blocked"),
+        dm_browser.SignedOut("login"),
+        dm_browser.VerificationWall("captcha"),
+        dm_browser.NeverClick("forbidden"),
+    ],
+)
+def test_fatal_exceptions_from_read_conversation_are_never_swallowed(
+    tmp_path: Path, fatal_exc: Exception
+) -> None:
+    with DMLedger(tmp_path / "fatal") as ledger:
+        b = _StubBrowser({"c1": fatal_exc, "c2": _ok_state("c2")})
+        with pytest.raises(type(fatal_exc)):
+            dm_cli.run_defense(
+                [],
+                ledger=ledger,
+                config={},
+                browser=b,
+                private_vars={},
+                live=True,
+                conv_targets=["c1", "c2"],
+            )
+        assert b.calls == ["c1"]
+
+
+def test_step_failed_after_open_inside_handler_is_never_swallowed(tmp_path: Path) -> None:
+    with DMLedger(tmp_path / "post_send") as ledger:
+        b = _StubBrowser({"c1": _ok_state("c1"), "c2": _ok_state("c2")})
+        with patch.object(
+            dm_cli,
+            "_handle_opened_defense_thread",
+            side_effect=dm_browser.StepFailed("post-send confirm failed"),
+        ):
+            with pytest.raises(dm_browser.StepFailed, match="post-send"):
+                dm_cli.run_defense(
+                    [],
+                    ledger=ledger,
+                    config={},
+                    browser=b,
+                    private_vars={},
+                    live=True,
+                    conv_targets=["c1", "c2"],
+                )
+        assert b.calls == ["c1"]
+
+
+def test_same_conv_failing_3_runs_raises_one_needs_human_and_gear2_counts_once_per_run(
+    tmp_path: Path,
+) -> None:
+    with DMLedger(tmp_path / "streak") as ledger:
+        conv = ledger.upsert_conversation("@synth_cust", external_id="cid_9", stage="replied")
+        alerts: list[str] = []
+        notify = lambda msg: (alerts.append(msg) or {"ok": True})
+
+        # Run 1: fails in Gear 1 AND Gear 2 tick with the SAME per-run seen set -> streak == 1 (NOT 2).
+        seen_run1: set[str] = set()
+        b_err = _StubBrowser({"cid_9": dm_browser.StepFailed("timeout")})
+        r1a = dm_cli.run_defense(
+            [], ledger=ledger, config={}, browser=b_err, private_vars={}, live=True,
+            conv_targets=["cid_9"], coo_notifier=notify, open_failed_counted_cids=seen_run1,
+        )
+        r1b = dm_cli.run_defense(
+            [], ledger=ledger, config={}, browser=b_err, private_vars={}, live=True,
+            conv_targets=["cid_9"], coo_notifier=notify, open_failed_counted_cids=seen_run1,
+        )
+        assert r1a["handled"][0]["open_failed_streak"] == 1
+        assert r1b["handled"][0]["open_failed_streak"] == 1
+        assert alerts == []
+
+        # Run 2: streak == 2, still no needs_human.
+        r2 = dm_cli.run_defense(
+            [], ledger=ledger, config={}, browser=b_err, private_vars={}, live=True,
+            conv_targets=["cid_9"], coo_notifier=notify, open_failed_counted_cids=set(),
+        )
+        assert r2["handled"][0]["action"] == "none" and r2["handled"][0]["open_failed_streak"] == 2
+        assert alerts == []
+
+        # Run 3: streak == 3 -> raises EXACTLY ONE needs_human.
+        r3 = dm_cli.run_defense(
+            [], ledger=ledger, config={}, browser=b_err, private_vars={}, live=True,
+            conv_targets=["cid_9"], coo_notifier=notify, open_failed_counted_cids=set(),
+        )
+        assert r3["handled"][0]["action"] == "needs_human"
+        assert r3["handled"][0]["reason"] == "open_failed_3_runs"
+        assert len(alerts) == 1
+        refreshed = ledger.get_conversation(user_handle=conv["user_handle"])
+        assert refreshed is not None and refreshed["needs_human"] == 1
+
+        # Run 4: streak == 4 -> NO duplicate needs_human alert.
+        r4 = dm_cli.run_defense(
+            [], ledger=ledger, config={}, browser=b_err, private_vars={}, live=True,
+            conv_targets=["cid_9"], coo_notifier=notify, open_failed_counted_cids=set(),
+        )
+        assert r4["handled"][0]["action"] == "none"
+        assert len(alerts) == 1
+
+        # Successful open clears streak back to empty.
+        b_ok = _StubBrowser({"cid_9": _ok_state("cid_9")})
+        dm_cli.run_defense(
+            [], ledger=ledger, config={}, browser=b_ok, private_vars={}, live=True,
+            conv_targets=["cid_9"], coo_notifier=notify, open_failed_counted_cids=set(),
+        )
+        assert ledger.get_meta("open_failed_streak:cid_9") == ""
+
+
+def test_gear2_stops_and_propagates_exit_nonzero_on_two_open_failures(tmp_path: Path) -> None:
+    with DMLedger(tmp_path / "g2") as ledger:
+        ledger.upsert_conversation("@synth_g2", external_id="g1", stage="replied")
+        ledger.mark_standby("@synth_g2", external_id="g1", duration_s=1200)
+        b_fail = _StubBrowser({
+            "g1": dm_browser.StepFailed("fail 1"),
+            "g2": dm_browser.StepFailed("fail 2"),
+        })
+        now = datetime.now(timezone.utc)
+        out = dm_cli.run_two_gear_defense_loop(
+            ledger=ledger,
+            config={},
+            browser_factory=lambda: b_fail,
+            private_vars={},
+            live=True,
+            gear2_seconds=1200,
+            gear2_interval_s=1.0,
+            max_gear2_ticks=5,
+            clock_fn=lambda: now + timedelta(seconds=1),
+            sleep_fn=lambda _s: None,
+        )
+        assert out["gear2_ticks"] == 1
+        assert out.get("exit_nonzero") is True
+        assert out.get("stopped_reason") == "consecutive_open_failures"
+
+
+def test_open_thread_polls_25s_for_message_button_and_keeps_follow_refusal() -> None:
+    class _FakeBtn:
+        def __init__(self, count_fn, label="Message", e2e="message-button") -> None:
+            self._count_fn = count_fn
+            self._label = label
+            self._e2e = e2e
+            self.first = self
+
+        def count(self) -> int:
+            return self._count_fn()
+
+        def inner_text(self, timeout=None) -> str:
+            return self._label
+
+        def text_content(self, timeout=None) -> str:
+            return self._label
+
+        def get_attribute(self, name: str) -> str:
+            if name == "data-e2e":
+                return self._e2e
+            if name == "aria-label":
+                return self._label
+            return ""
+
+    def _make_browser(btn):
+        b = dm_browser.BlDmBrowser.__new__(dm_browser.BlDmBrowser)
+        b._open_thread_handle = ""
+        b._pumped_urls = set()
+        b.pace = 0.0
+        b.clicked = 0
+        b._goto = lambda _url: None
+        b._wait = lambda *_a, **_kw: None
+        b._click = lambda *_a, **_kw: setattr(b, "clicked", b.clicked + 1)
+        b.page = type("_P", (), {"url": "https://www.tiktok.com/@x", "wait_for_timeout": lambda _s, _ms: None})()
+        return b
+
+    # 1. Button appears on the 3rd poll -> opens and clicks Message.
+    polls = {"n": 0}
+
+    def _appears_3rd():
+        polls["n"] += 1
+        return 1 if polls["n"] >= 3 else 0
+
+    btn_ok = _FakeBtn(_appears_3rd, label="Message", e2e="message-button")
+    b1 = _make_browser(btn_ok)
+    with patch.object(dm_browser, "pick", return_value=btn_ok):
+        b1._open_thread("synth_target")
+    assert b1.clicked == 1 and polls["n"] >= 3
+
+    # 2. Never appears -> DmRefused('blocked').
+    btn_none = _FakeBtn(lambda: 0)
+    b2 = _make_browser(btn_none)
+    with patch.object(dm_browser, "pick", return_value=btn_none):
+        with pytest.raises(dm_browser.DmRefused) as exc_none:
+            b2._open_thread("synth_target")
+    assert exc_none.value.kind == "blocked" and b2.clicked == 0
+
+    # 3. Follow-labelled control is still refused (0-Follow Iron Rule).
+    btn_follow = _FakeBtn(lambda: 1, label="Follow", e2e="follow-button")
+    b3 = _make_browser(btn_follow)
+    with patch.object(dm_browser, "pick", return_value=btn_follow):
+        with pytest.raises(dm_browser.DmRefused) as exc_fol:
+            b3._open_thread("synth_target")
+    assert exc_fol.value.kind == "follow_forbidden" and b3.clicked == 0
+
+
+def test_dm_test_pipe_reports_dm_refused_kind_and_unreadable_exception_type(capsys) -> None:
+    import json
+    from tools import dm_test_pipe as pipe
+
+    with pytest.raises(pipe.SignedInAccountRefused, match="signed_in_account_unreadable:RuntimeError"):
+        pipe.verify_signed_in_viewer(
+            object(),
+            "synth_viewer",
+            handle_reader=lambda _b: (_ for _ in ()).throw(RuntimeError("boom")),
+        )
+
+    with patch.object(
+        pipe, "run_send", side_effect=dm_browser.DmRefused("blocked", "https://www.tiktok.com/@secret_handle")
+    ):
+        rc = pipe.main(["send", "--channel", "black_liquidity", "--text", "hi"])
+    body = json.loads(capsys.readouterr().out)
+    assert rc == pipe.EXIT_REFUSED
+    assert body == {"error": "DmRefused", "kind": "blocked"}
+    assert "secret_handle" not in json.dumps(body)
+

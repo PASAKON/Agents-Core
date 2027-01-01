@@ -1468,11 +1468,11 @@ class BlDmBrowser:
         except Exception as exc:
             if not _is_goto_timeout(exc):
                 raise
-            rem = float(time_left()) if time_left is not None else 25.0
-            if rem < 3.0:
+            rem = float(time_left()) if time_left is not None else 35.0
+            if rem < 12.0:
                 raise
-            retry_ms = int(min(25_000, max(1_000, (rem - 1.0) * 1000)))
-            self._wait(400.0, 900.0)
+            retry_ms = int(min(25_000, max(1_000, (rem - 10.0) * 1000)))
+            self._wait(9_500.0, 10_500.0)
             self._goto(MESSAGES_URL, timeout_ms=retry_ms)
         self._active_folder = "inbox"
         pumped = self._pump(stop_when=lambda: self.frame_row_count() > 0)
@@ -1706,6 +1706,12 @@ class BlDmBrowser:
             return
         self._goto(PROFILE_URL.format(handle=handle.lstrip("@")))
         btn = pick(self.page, "profile_message_btn")
+        if not btn.count():
+            self._pump(
+                25.0,
+                stop_when=lambda: bool(pick(self.page, "profile_message_btn").count()),
+            )
+            btn = pick(self.page, "profile_message_btn")
         if not btn.count():
             raise DmRefused("blocked", "no Message button on the profile: DMs closed, or not allowed")
         first = btn.first
