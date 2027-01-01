@@ -104,21 +104,44 @@ _DM_REFUSED_STAGE_MAP: tuple[tuple[str, str], ...] = (
     ("0 follow", "follow_forbidden"),
     ("dms closed", "dm_closed"),
     ("closed_notice", "dm_closed"),
+    ("privacy_settings_block_dm", "privacy_settings_block_dm"),
+    ("dm_privacy_blocked", "dm_privacy_blocked"),
+    ("send_failure_detected", "send_failure_detected"),
+    ("chat_bottom_locked", "chat_bottom_locked"),
     ("thread_unreadable", "thread_unreadable"),
     ("signedout", "signed_out"),
     ("verificationwall", "verification_wall"),
 )
+_STEP_FAILED_STAGE_MAP: tuple[tuple[str, str], ...] = (
+    ("page_slow_chat_ui", "page_slow_chat_ui"),
+    ("page_slow_msg_btn", "page_slow_msg_btn"),
+    ("0 parts", "zero_parts_transmitted"),
+    ("zero_parts_transmitted", "zero_parts_transmitted"),
+    ("dm_open", "click_dm_open"),
+    ("dm_composer", "click_dm_composer"),
+    ("dm_send", "click_dm_send"),
+    ("frame_loading", "frame_loading"),
+)
+
+
+def _map_stage_allowlist(detail: str, table: tuple[tuple[str, str], ...]) -> str | None:
+    low = str(detail or "").strip().lower()
+    if not low:
+        return None
+    for needle, code in table:
+        if needle in low and _SAFE_STAGE_RE.fullmatch(code):
+            return code
+    return None
 
 
 def _map_dm_refused_stage(detail: str) -> str | None:
     """Map `DmRefused.detail` strictly through a closed allowlist (never echoes DOM/URL/handles)."""
-    low = str(detail or "").strip().lower()
-    if not low:
-        return None
-    for needle, code in _DM_REFUSED_STAGE_MAP:
-        if needle in low and _SAFE_STAGE_RE.fullmatch(code):
-            return code
-    return None
+    return _map_stage_allowlist(detail, _DM_REFUSED_STAGE_MAP)
+
+
+def _map_step_failed_stage(detail: str) -> str | None:
+    """Map `StepFailed` message strictly through a closed allowlist (never echoes DOM/URL/handles)."""
+    return _map_stage_allowlist(detail, _STEP_FAILED_STAGE_MAP)
 _SAFE_CASE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
 CASE_SEPARATOR_PREFIX = "===DM-TEST-CASE:"
 CASE_SEPARATOR_RE = re.compile(r"^\s*===DM-TEST-CASE:([A-Za-z0-9_.-]{1,40})===\s*$")
@@ -1043,12 +1066,21 @@ def run_send(
                     allow_after_out=True,
                 )
             except Exception as exc:
+                err_status = f"error:{type(exc).__name__}"
+                if isinstance(exc, dm_browser.StepFailed):
+                    st_code = _map_step_failed_stage(str(exc))
+                    if st_code:
+                        err_status = f"error:StepFailed:{st_code}"
+                elif isinstance(exc, dm_browser.DmRefused):
+                    st_code = _map_dm_refused_stage(str(getattr(exc, "detail", "") or ""))
+                    if st_code:
+                        err_status = f"error:DmRefused:{st_code}"
                 record_result(
                     eff_state_dir,
                     attempt_id=attempt_id,
                     target_channel=target.slug,
                     text=msg,
-                    status=f"error:{type(exc).__name__}",
+                    status=err_status,
                     now_ts=now_fn(),
                 )
                 raise
@@ -1373,6 +1405,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 err_body["stage"] = stage
             print(json.dumps(err_body))
             return EXIT_REFUSED
+        except dm_browser.StepFailed as exc:
+            err_body = {"error": "StepFailed"}
+            stage = _map_step_failed_stage(str(exc))
+            if stage:
+                err_body["stage"] = stage
+            print(json.dumps(err_body))
+            return EXIT_FAILED
         except (dm_browser.LiveGateBlocked, HomeLockHeld, HomeLockHubError) as exc:
             print(json.dumps({"error": type(exc).__name__}))
             return EXIT_REFUSED

@@ -470,3 +470,87 @@ def test_run_send_fast_fails_before_recording_attempt_and_sanitizes_stage(tmp_pa
     assert rc == pipe.EXIT_REFUSED
     assert body_clean == {"error": "DmRefused", "kind": "blocked"}
     assert "secret_handle" not in json.dumps(body_clean)
+
+
+def test_step_failed_and_dm_refused_stage_allowlist_and_send_log_status(tmp_path: Path, capsys) -> None:
+    cfg = _make_viewer_cfg(tmp_path)
+    sd = _make_state_dir(tmp_path)
+    kw = _make_keywords_yaml(tmp_path)
+    clk = _FakeClock()
+
+    # StepFailed inside send_dm logs allowlisted stage into send_log.jsonl!
+    with pytest.raises(dm_browser.StepFailed):
+        pipe.run_send(
+            channel="mypasakon",
+            text="อินดี้01",
+            live=True,
+            viewer_config=cfg,
+            state_dir=sd,
+            keywords_yaml=kw,
+            env={"BL_DM_LIVE": "1"},
+            viewer_handle_reader=lambda _b: "synth_test_viewer",
+            now_fn=clk.now,
+            monotonic_fn=clk.now,
+            browser_factory=lambda **kw_args: _FakeBrowser(
+                polls=[_ThreadState(True, [])],
+                send_exc=dm_browser.StepFailed("page_slow_chat_ui: @secret_handle https://example.com"),
+                **kw_args,
+            ),
+        )
+    rows = [json.loads(ln) for ln in (sd / "send_log.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert rows[-1]["status"] == "error:StepFailed:page_slow_chat_ui"
+    assert "secret_handle" not in rows[-1]["status"]
+
+    for raw_exc, want_body, want_rc in (
+        (
+            dm_browser.StepFailed("page_slow_chat_ui: chat composer did not render @secret"),
+            {"error": "StepFailed", "stage": "page_slow_chat_ui"},
+            pipe.EXIT_FAILED,
+        ),
+        (
+            dm_browser.StepFailed("dm_send transmitted 0 parts"),
+            {"error": "StepFailed", "stage": "zero_parts_transmitted"},
+            pipe.EXIT_FAILED,
+        ),
+        (
+            dm_browser.StepFailed("click dm_open timed out"),
+            {"error": "StepFailed", "stage": "click_dm_open"},
+            pipe.EXIT_FAILED,
+        ),
+        (
+            dm_browser.StepFailed("click dm_composer failed"),
+            {"error": "StepFailed", "stage": "click_dm_composer"},
+            pipe.EXIT_FAILED,
+        ),
+        (
+            dm_browser.StepFailed("click dm_send failed"),
+            {"error": "StepFailed", "stage": "click_dm_send"},
+            pipe.EXIT_FAILED,
+        ),
+        (
+            dm_browser.StepFailed("frame_loading"),
+            {"error": "StepFailed", "stage": "frame_loading"},
+            pipe.EXIT_FAILED,
+        ),
+        (
+            dm_browser.DmRefused("dm_privacy_blocked", "privacy_settings_block_dm"),
+            {"error": "DmRefused", "kind": "dm_privacy_blocked", "stage": "privacy_settings_block_dm"},
+            pipe.EXIT_REFUSED,
+        ),
+        (
+            dm_browser.DmRefused("send_blocked_by_tiktok", "send_failure_detected"),
+            {"error": "DmRefused", "kind": "send_blocked_by_tiktok", "stage": "send_failure_detected"},
+            pipe.EXIT_REFUSED,
+        ),
+        (
+            dm_browser.DmRefused("dm_privacy_blocked", "chat_bottom_locked"),
+            {"error": "DmRefused", "kind": "dm_privacy_blocked", "stage": "chat_bottom_locked"},
+            pipe.EXIT_REFUSED,
+        ),
+    ):
+        with patch.object(pipe, "run_send", side_effect=raw_exc):
+            rc = pipe.main(["send", "--channel", "mypasakon", "--text", "hi"])
+        body = json.loads(capsys.readouterr().out)
+        assert rc == want_rc
+        assert body == want_body
+        assert "@secret" not in json.dumps(body)

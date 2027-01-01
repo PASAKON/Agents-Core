@@ -272,7 +272,7 @@ def test_cgo_daily_digest_exp_due_and_latest_yaml_video_arms(tmp_path: Path):
 
 def test_script_preflight_blocks_k_exp_id_in_caption(tmp_path: Path):
     cfg = yaml.safe_load((ROOT / "config" / "creative" / "script-preflight.yaml").read_text(encoding="utf-8"))
-    assert r"\bK-\d{8}-\d+\b" in cfg["caption_banned_internal_patterns"]
+    assert r"(?<![A-Za-z0-9])K-\d{8}-\d+(?![A-Za-z0-9])" in cfg["caption_banned_internal_patterns"]
 
     script = tmp_path / "s.txt"
     script.write_text("เปิดโปงโบรกสายมืดครับ อย่าให้ใครกินเงียบ", encoding="utf-8")
