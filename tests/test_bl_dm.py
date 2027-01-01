@@ -2338,7 +2338,13 @@ def test_fix3_dismiss_overlays_js_click_rung_draftjs_focus_and_svg_send(tmp_path
     assert res["status"] == "sent" and res["sent_parts"] == 2
     assert page.typed == ["สวัสดีครับ", "ส่งขั้นตอนให้ครับ"]
     assert any("el.focus(); el.click();" in script for script, _ in page.evaluated)
-    assert any("MouseEvent('click'" in script for script, _ in page.evaluated)
+    assert any(
+        "closest('button, [role=\"button\"]')" in script
+        and "pointerdown" in script
+        and "MouseEvent" in script
+        and "'click'" in script
+        for script, _ in page.evaluated
+    )
 
     # Without .evaluate, SVG send timeout falls back cleanly to pressing Enter
     page_no_eval = FixturePage(

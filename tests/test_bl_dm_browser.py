@@ -200,3 +200,430 @@ def test_open_thread_dismisses_overlays_timeouts_fallback_js_click_and_same_orig
     with patch.object(b3, "_open_thread", side_effect=dm_browser.StepFailed("page_slow_chat_ui: cap")):
         st2 = b3.read_thread("synth_target")
     assert st2.exists is None and st2.detail == "StepFailed:page_slow_chat_ui"
+
+
+def test_open_thread_waits_past_message_list_for_composer_and_handles_bare_messages() -> None:
+    assert dm_browser.COMPOSER_WAIT_S == 35.0
+    assert (
+        dm_browser.BlDmBrowser._normalize_same_origin_messages_url("/messages?lang=en&u=123456")
+        == "https://www.tiktok.com/messages?lang=en&u=123456"
+    )
+    assert (
+        dm_browser.BlDmBrowser._normalize_same_origin_messages_url("https://www.tiktok.com/messages?lang=en&u=99")
+        == "https://www.tiktok.com/messages?lang=en&u=99"
+    )
+
+    class _Loc:
+        def __init__(self, n: int, text: str = "") -> None:
+            self._n = n
+            self._text = text
+            self.first = self
+
+        def count(self) -> int:
+            return self._n
+
+        def inner_text(self, timeout=None) -> str:
+            return self._text
+
+    # 1. Message list mounted at 0s, composer delayed until 9.0s -> keeps pumping past 4.5s until composer mounts!
+    class _Clk:
+        t = 0.0
+
+    clk = _Clk()
+
+    def _pick_delayed(_root, key: str):
+        if key == "dm_message_list":
+            return _Loc(1)
+        if key == "dm_composer":
+            return _Loc(1 if clk.t >= 9.0 else 0)
+        return _Loc(0)
+
+    class _MsgBtn:
+        first = None
+
+        def __init__(self) -> None:
+            self.first = self
+
+        def count(self) -> int:
+            return 1
+
+        def inner_text(self, timeout=None) -> str:
+            return "Message"
+
+        def get_attribute(self, name: str) -> str:
+            if name == "data-e2e":
+                return "message-button"
+            if name == "href":
+                return "/messages?lang=en&u=424242"
+            return ""
+
+        def evaluate(self, js: str):
+            if "closest('a" in js and "getAttribute" in js:
+                return "/messages?lang=en&u=424242"
+            return None
+
+    page1 = type(
+        "_P",
+        (),
+        {
+            "url": "https://www.tiktok.com/messages?lang=en&u=424242",
+            "wait_for_timeout": lambda _s, ms: clk.__setattr__("t", clk.t + ms / 1000.0),
+        },
+    )()
+    b1 = dm_browser.BlDmBrowser.__new__(dm_browser.BlDmBrowser)
+    b1.page = page1
+    b1._ctx = None
+    b1._open_thread_handle = ""
+    b1._pumped_urls = set()
+    b1._chat = {}
+    b1.pace = 1.0
+    b1._goto = lambda _u: None
+    b1._wait = lambda *_a, **_kw: None
+    b1._dismiss_overlays = lambda: False
+    b1._resolve_chat_root = lambda: page1
+    b1._click = lambda *_a, **_kw: None
+
+    def _pick1(root, key: str):
+        if key == "profile_message_btn":
+            return _MsgBtn()
+        return _pick_delayed(root, key)
+
+    with patch.object(dm_browser, "pick", side_effect=_pick1):
+        b1._open_thread("synth_target", monotonic_fn=lambda: clk.t)
+    assert clk.t >= 9.0
+
+    # 2. Bare /messages (no ?u=, dm_conv_list visible, dm_composer absent) navigates to fallback_href with ?u=.
+    clk2 = _Clk()
+    navs: list[str] = []
+    page2 = type(
+        "_P",
+        (),
+        {
+            "url": "https://www.tiktok.com/messages",
+            "wait_for_timeout": lambda _s, ms: clk2.__setattr__("t", clk2.t + ms / 1000.0),
+        },
+    )()
+    b2 = dm_browser.BlDmBrowser.__new__(dm_browser.BlDmBrowser)
+    b2.page = page2
+    b2._ctx = None
+    b2._open_thread_handle = ""
+    b2._pumped_urls = set()
+    b2._chat = {}
+    b2.pace = 1.0
+    b2._goto = lambda u: (navs.append(u), setattr(page2, "url", u))
+    b2._wait = lambda *_a, **_kw: None
+    b2._dismiss_overlays = lambda: False
+    b2._resolve_chat_root = lambda: page2
+    b2._click = lambda *_a, **_kw: None
+
+    def _pick2(_root, key: str):
+        if key == "profile_message_btn":
+            return _MsgBtn()
+        if key == "dm_conv_list":
+            return _Loc(1)
+        if key == "dm_composer":
+            return _Loc(1 if "u=424242" in page2.url else 0)
+        return _Loc(0)
+
+    with patch.object(dm_browser, "pick", side_effect=_pick2):
+        b2._open_thread("synth_target", monotonic_fn=lambda: clk2.t)
+    assert "https://www.tiktok.com/messages?lang=en&u=424242" in navs
+
+
+def test_privacy_block_detection_and_zero_parts_classification() -> None:
+    for phrase in (
+        "Follow each other to send messages",
+        "Only mutual followers can message",
+        "Cannot send due to this account's privacy settings",
+        "Receiver’s privacy settings",
+        "Who can send you direct messages",
+        "อนุญาตเฉพาะเพื่อน",
+        "ต้องติดตามกันและกันก่อน",
+        "ส่งข้อความไม่ได้",
+    ):
+        assert dm_browser._PRIVACY_BLOCK_RE.search(phrase), phrase
+
+    class _Loc:
+        def __init__(self, n: int, text: str = "") -> None:
+            self._n = n
+            self._text = text
+            self.first = self
+
+        def count(self) -> int:
+            return self._n
+
+        def inner_text(self, timeout=None) -> str:
+            return self._text
+
+    # 1. Hashed-class locked dm-new-chat-bottom with no composer -> dm_privacy_blocked in read_thread and _type_and_send_parts.
+    def _make_locked_pick(bottom_text: str, *, has_composer: bool):
+        def _p(_root, key: str):
+            if key == "dm_chat_bottom":
+                return _Loc(1, bottom_text)
+            if key == "dm_composer":
+                return _Loc(1 if has_composer else 0)
+            return _Loc(0)
+        return _p
+
+    root = type("_R", (), {"inner_text": lambda _s: "Follow each other to chat"})()
+    b = dm_browser.BlDmBrowser.__new__(dm_browser.BlDmBrowser)
+    b.page = type("_P", (), {"wait_for_timeout": lambda _s, _ms: None})()
+    b._chat = {}
+    b.pace = 1.0
+    b.channel = type("_Ch", (), {"slug": "mypasakon"})()
+    b._ensure_page = lambda: None
+    b._open_thread = lambda _h: None
+    b._chat_scope = lambda **_kw: (root, True)
+    b._resolve_chat_root = lambda: root
+    b._last_blocked_bubbles = []
+
+    with patch.object(dm_browser, "pick", side_effect=_make_locked_pick("You can message once connected", has_composer=False)):
+        st = b.read_thread("synth_target")
+        assert st.exists is False and st.refused_kind == "dm_privacy_blocked"
+        assert st.detail == "privacy_settings_block_dm"
+        with pytest.raises(dm_browser.DmRefused) as exc_p:
+            b._type_and_send_parts(root, ["สวัสดี"], max_composer_wait_s=0.0)
+        assert exc_p.value.kind == "dm_privacy_blocked"
+
+    # 2. When dm_composer IS mounted, text mentioning privacy settings never false-positives.
+    with patch.object(dm_browser, "pick", side_effect=_make_locked_pick("privacy settings", has_composer=True)):
+        assert b._detect_privacy_or_closed_dm(root, allow_locked_bottom=True) is None
+
+    # 3. _ensure_parts_transmitted classifies send failure and privacy block instead of generic StepFailed.
+    b.detect_send_failure = lambda _r=None: "red_bang_send_failed_icon"
+    with pytest.raises(dm_browser.DmRefused) as exc_sf:
+        b._ensure_parts_transmitted(0, 1, root=root)
+    assert exc_sf.value.kind == "send_blocked_by_tiktok"
+    assert exc_sf.value.detail == "send_failure_detected"
+
+    b.detect_send_failure = lambda _r=None: None
+    with patch.object(dm_browser, "pick", side_effect=_make_locked_pick("Follow each other", has_composer=False)):
+        with pytest.raises(dm_browser.DmRefused) as exc_pb:
+            b._ensure_parts_transmitted(0, 1, root=root)
+        assert exc_pb.value.kind == "dm_privacy_blocked"
+
+
+def test_trusted_focus_react_insert_fallback_and_send_ancestor_click() -> None:
+    # 1. _focus_composer tries trusted click first, then bounding-box mouse.click, then JS focus+Selection.
+    calls: list[str] = []
+
+    class _Field:
+        def __init__(self, *, fail_click: bool = False, rect: dict | None = None) -> None:
+            self.fail_click = fail_click
+            self._rect = rect
+            self.evals: list[str] = []
+
+        def click(self, timeout=None) -> None:
+            calls.append(f"click:{timeout}")
+            if self.fail_click:
+                raise TimeoutError("blocked")
+
+        def bounding_box(self):
+            return self._rect
+
+        def inner_text(self) -> str:
+            return ""
+
+        def evaluate(self, js: str, arg=None):
+            self.evals.append(js)
+            calls.append("js_eval")
+
+    b = dm_browser.BlDmBrowser.__new__(dm_browser.BlDmBrowser)
+    b.pace = 1.0
+    mouse_clicks: list[tuple[float, float]] = []
+    b.page = type(
+        "_P",
+        (),
+        {
+            "mouse": type("_M", (), {"click": lambda _s, x, y: mouse_clicks.append((x, y))})(),
+            "keyboard": type(
+                "_K",
+                (),
+                {
+                    "insert_text": lambda _s, t: calls.append(f"insert:{t}"),
+                    "type": lambda _s, t, delay=0: calls.append(f"type:{t}:{delay}"),
+                    "press": lambda _s, k: calls.append(f"press:{k}"),
+                },
+            )(),
+            "wait_for_timeout": lambda _s, _ms: None,
+        },
+    )()
+
+    f_ok = _Field()
+    b._focus_composer(f_ok)
+    assert calls == [f"click:{dm_browser.ROW_CLICK_TIMEOUT_MS}"]
+    assert f_ok.evals == []
+
+    calls.clear()
+    f_bbox = _Field(fail_click=True, rect={"x": 10.0, "y": 20.0, "width": 100.0, "height": 40.0})
+    b._focus_composer(f_bbox)
+    assert mouse_clicks == [(60.0, 40.0)]
+    assert f_bbox.evals == []
+
+    calls.clear()
+    f_js = _Field(fail_click=True, rect=None)
+    b._focus_composer(f_js)
+    assert any("createRange" in js and "getSelection" in js for js in f_js.evals)
+
+    # 2. _insert_bubble_verified runs ClipboardEvent paste then keyboard.type(delay=25) when
+    #    dm-new-input-editor is mounted and dm-new-send-btn stays 0.
+    calls.clear()
+    send_ready = {"enabled": False}
+
+    class _FakeSendLoc:
+        def __init__(self) -> None:
+            self.last = self
+
+        def count(self) -> int:
+            return 1 if send_ready["enabled"] else 0
+
+        def evaluate(self, _js: str):
+            return send_ready["enabled"]
+
+    class _Scope:
+        def locator(self, sel: str):
+            if sel == "[data-e2e='dm-new-input-editor']":
+                return type("_L", (), {"count": lambda _s: 1})()
+            if sel == "[data-e2e='dm-new-send-btn']":
+                return _FakeSendLoc()
+            return type("_L", (), {"count": lambda _s: 0})()
+
+    f_react = _Field()
+    b._insert_bubble_verified(_Scope(), _Scope(), f_react, "สเปรด01")
+    assert "insert:สเปรด01" in calls
+    assert any("ClipboardEvent('paste'" in js and "execCommand('insertText'" in js for js in f_react.evals)
+    assert "type:สเปรด01:25" in calls
+
+    # When dm-new-send-btn IS active after Step A, neither paste nor keyboard.type runs.
+    calls.clear()
+    send_ready["enabled"] = True
+    f_fast = _Field()
+    b._insert_bubble_verified(_Scope(), _Scope(), f_fast, "สเปรด01")
+    assert calls == ["insert:สเปรด01"]
+    assert f_fast.evals == []
+
+    # 3. _click_send JS fallback dispatches pointer/mouse sequence on closest button/[role='button'].
+    send_evals: list[str] = []
+
+    class _SvgSend:
+        def click(self, timeout=None) -> None:
+            raise TimeoutError("svg hit-test timeout")
+
+        def evaluate(self, js: str):
+            send_evals.append(js)
+            if "getBoundingClientRect" in js:
+                return {"x": 200.0, "y": 500.0, "width": 30.0, "height": 20.0}
+            return None
+
+    b._click_send(_SvgSend())
+    assert len(send_evals) == 1
+    assert "closest('button, [role=\"button\"]')" in send_evals[0]
+    for ev in ("pointerdown", "mousedown", "pointerup", "mouseup", "click"):
+        assert ev in send_evals[0]
+    assert dm_browser.BlDmBrowser._send_target_bounding_box(_SvgSend()) == {
+        "x": 200.0,
+        "y": 500.0,
+        "width": 30.0,
+        "height": 20.0,
+    }
+
+
+def test_type_and_send_parts_baseline_placeholder_and_out_bubble_confirmation() -> None:
+    events: list[str] = []
+    state = {"text": "Type a message...", "out_count": 0}
+
+    class _Comp:
+        def __init__(self) -> None:
+            self.last = self
+
+        def count(self) -> int:
+            return 1
+
+        def click(self, timeout=None) -> None:
+            events.append("focus_click")
+
+        def inner_text(self) -> str:
+            return state["text"]
+
+        def evaluate(self, js: str, arg=None):
+            if "execCommand('delete'" in js:
+                events.append("clear")
+            return None
+
+    class _SendBtn:
+        def __init__(self) -> None:
+            self.last = self
+
+        def count(self) -> int:
+            return 1
+
+        def click(self, timeout=None) -> None:
+            events.append("send_click")
+            # Simulate placeholder returning after send -> counts as transmitted.
+            state["text"] = "Type a message..."
+
+    class _Page:
+        keyboard = type(
+            "_K",
+            (),
+            {
+                "insert_text": lambda _s, t: state.__setitem__("text", t),
+                "press": lambda _s, _k: None,
+            },
+        )()
+
+        def bring_to_front(self) -> None:
+            events.append("bring_to_front")
+
+        def wait_for_timeout(self, _ms: int) -> None:
+            return None
+
+    b = dm_browser.BlDmBrowser.__new__(dm_browser.BlDmBrowser)
+    b.page = _Page()
+    b._chat = {}
+    b.pace = 1.0
+    b.channel = type("_Ch", (), {"slug": "black_liquidity"})()
+    b.self_handle = "synth_viewer"
+    b._wait = lambda *_a, **_kw: None
+    b._last_blocked_bubbles = []
+    b._count_out_bubbles = lambda _s, _r: state["out_count"]
+
+    comp = _Comp()
+    sbtn = _SendBtn()
+
+    def _p(_root, key: str):
+        if key == "dm_composer":
+            return comp
+        if key == "dm_send":
+            return sbtn
+        return type("_Empty", (), {"count": lambda _s: 0})()
+
+    with patch.object(dm_browser, "pick", side_effect=_p):
+        sent = b._type_and_send_parts(b.page, ["สเปรด01"])
+    assert sent == 1
+    assert "bring_to_front" in events
+    assert "focus_click" in events
+
+    # Case 2: raw composer text lingers, but outgoing bubble count increased -> counts as sent!
+    state["text"] = "placeholder"
+    state["out_count"] = 1
+
+    class _SendBtnRaw(_SendBtn):
+        def click(self, timeout=None) -> None:
+            events.append("send_click_raw")
+            state["out_count"] = 2
+
+    sbtn2 = _SendBtnRaw()
+
+    def _p2(_root, key: str):
+        if key == "dm_composer":
+            return comp
+        if key == "dm_send":
+            return sbtn2
+        return type("_Empty", (), {"count": lambda _s: 0})()
+
+    b._retry_send_if_stuck = lambda *_a, **_kw: None
+    with patch.object(dm_browser, "pick", side_effect=_p2):
+        sent2 = b._type_and_send_parts(b.page, ["สเปรด01"])
+    assert sent2 == 1
+    assert "send_click_raw" in events

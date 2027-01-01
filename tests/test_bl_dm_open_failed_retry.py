@@ -562,7 +562,7 @@ def test_open_thread_switches_tab_pumps_chat_ui_and_type_waits_for_composer() ->
     assert abs(clk2.t - 60.0) <= 0.1
     assert b2._open_thread_handle == ""
 
-    # 3. _type_and_send_parts pumps up to 15s when composer=0 and closed=0 -> page_slow_chat_ui at 15s, blocked if closed.
+    # 3. _type_and_send_parts pumps up to 35s when composer=0 and closed=0 -> page_slow_chat_ui at 35s, blocked if closed.
     clk3 = _Clock()
     slow_comp = FixturePage({"/messages": loading_msg_html}, url="https://www.tiktok.com/messages")
     slow_comp.goto("https://www.tiktok.com/messages")
@@ -574,7 +574,7 @@ def test_open_thread_switches_tab_pumps_chat_ui_and_type_waits_for_composer() ->
     b3.channel = dm_cli.DEFAULT_CHANNEL
     with pytest.raises(dm_browser.StepFailed, match="page_slow_chat_ui: chat composer did not render"):
         b3._type_and_send_parts(slow_comp, ["สวัสดี"], monotonic_fn=lambda: clk3.t)
-    assert abs(clk3.t - 15.0) <= 0.1
+    assert abs(clk3.t - 35.0) <= 0.1
 
     clk4 = _Clock()
     closed_page = FixturePage({"/messages": loading_msg_html}, url="https://www.tiktok.com/messages")
