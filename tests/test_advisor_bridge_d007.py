@@ -524,3 +524,156 @@ def test_latency_jsonl_cold_vs_warm_and_stats_percentiles(tmp_path: Path, monkey
     os.symlink(target, link)
     with pytest.raises(ab.BridgeError, match="symlink"):
         ab._append_latency_record(link, {"direction": "inbound"})
+
+
+def test_d007_breaker_allows_high_rounds_notifies_once_and_resets_on_outbox_reply(
+    tmp_path: Path, monkeypatch
+) -> None:
+    t0 = 1_800_000_000.0
+    inbox = tmp_path / "inbox"
+    outbox = tmp_path / "outbox"
+    sent = tmp_path / "sent"
+    state = tmp_path / "state.json"
+    outbox.mkdir()
+
+    # _TOPIC_ID_RE matches both T-codes and D-codes.
+    assert ab._extract_topic_code({"topic": "D007-latency-ping"}, "WAKE_x.md") == "D007"
+    assert ab._extract_topic_code({}, "FACTS_20270101_D008-note.md") == "D008"
+    assert ab._extract_topic_code({"topic": "T007"}, "WAKE_x.md") == "T007"
+
+    sent_letters: list[tuple[str, str, str, bool]] = []
+    wakes: list[int] = []
+    monkeypatch.setattr(
+        ab,
+        "default_coo_sender",
+        lambda subj, body, lid, *, do_wake=True: (sent_letters.append((subj, body, lid, do_wake)), True)[1],
+    )
+    monkeypatch.setattr(ab, "default_coo_waker", lambda: (wakes.append(1), True)[1])
+
+    def _poll_docs(docs: list[tuple[str, str, bytes]], now_ts: float):
+        metas = _base_metas()
+        items = []
+        blobs = {}
+        for fid, name, blob in docs:
+            m = _owner_meta(fid, name=name, mime=ab.GDOC_MIME, modified="2027-01-01T18:30:00Z")
+            metas[fid] = m
+            items.append(m)
+            blobs[fid] = blob
+        drv = FakeDrive(metas, listings={ab.TO_COS_FOLDER_ID: items}, blobs=blobs)
+        return ab.cmd_poll(drive=drv, inbox_dir=inbox, state_path=state, now_ts=now_ts)
+
+    # Seed unrelated topics in state to prove outbox reset is scoped to D007 only.
+    ab.save_state(
+        {
+            "processed_ids": {},
+            "org_brief_doc_id": ab.DEFAULT_ORG_BRIEF_DOC_ID,
+            "topic_wake_history": {"T001": [t0], "D008": [t0], "D007-latency-ping": [t0]},
+            "topic_breaker_notified": {"D008": t0},
+        },
+        state,
+    )
+
+    # Existing 1 wake on D007 + round: 3 -> still wakes (not falsely downgraded).
+    ok1, s1 = _poll_docs(
+        [("ping3", "WAKE_20270101_D007-ping.md", b"---\ntopic: D007-latency-ping\nround: 3\n---\nping 3")],
+        t0 + 10.0,
+    )
+    assert ok1 is True
+    assert s1["ingested"][0]["mode"] == "WAKE"
+    assert s1["ingested"][0]["round"] == 3
+    assert len(wakes) == 1
+    assert len(sent_letters) == 1 and sent_letters[0][2] == "advisor-ping3"
+
+    # 3rd and 4th unanswered wakes on D007 -> downgrade to silent/, ONE non-waking breaker notice only.
+    ok2, s2 = _poll_docs(
+        [
+            ("ping4", "WAKE_20270101_D007-extra4.md", b"---\ntopic: D007\nround: 4\n---\nping 4"),
+            ("ping5", "WAKE_20270101_D007-extra5.md", b"---\ntopic: D007\nround: 5\n---\nping 5"),
+        ],
+        t0 + 20.0,
+    )
+    assert ok2 is True
+    by_id = {r["id"]: r for r in s2["ingested"]}
+    assert by_id["ping4"]["mode"] == "SILENT"
+    assert by_id["ping4"]["circuit_breaker"] == "downgraded_max_auto_rounds_2"
+    assert by_id["ping4"]["breaker_notice_queued"] is True
+    assert by_id["ping5"]["mode"] == "SILENT"
+    assert by_id["ping5"]["breaker_notice_queued"] is False
+    assert len(wakes) == 1  # no wake for downgraded docs
+    cb_letters = [x for x in sent_letters if x[2].startswith("advisor-cb-")]
+    assert len(cb_letters) == 1
+    assert cb_letters[0][0].startswith("[Advisor CIRCUIT-BREAKER]")
+    assert cb_letters[0][3] is False  # do_wake=False
+
+    # Outbound COS reply on D007 clears D007* history & breaker_notified, keeps T001 and D008.
+    (outbox / "FACTS_20270101_D007-reply.md").write_text("---\ntopic: D007\n---\nCOS replied\n", encoding="utf-8")
+    ok_push, _ = ab.cmd_push_outbox(
+        drive=FakeDrive(_base_metas()), outbox_dir=outbox, outbox_sent_dir=sent, state_path=state
+    )
+    assert ok_push is True
+    st_after = ab.load_state(state)
+    assert "D007" not in st_after["topic_wake_history"]
+    assert "D007-latency-ping" not in st_after["topic_wake_history"]
+    assert "D007" not in st_after["topic_breaker_notified"]
+    assert st_after["topic_wake_history"] == {"T001": [t0], "D008": [t0]}
+    assert st_after["topic_breaker_notified"] == {"D008": t0}
+
+    # Next inbound WAKE on D007 (even with round: 6) wakes cleanly again!
+    ok3, s3 = _poll_docs(
+        [("ping6", "WAKE_20270101_D007-after-reply.md", b"---\ntopic: D007\nround: 6\n---\nping 6")],
+        t0 + 30.0,
+    )
+    assert ok3 is True and s3["ingested"][0]["mode"] == "WAKE" and s3["ingested"][0]["round"] == 6
+    assert len(wakes) == 2
+
+
+def test_poll_loop_releases_tick_lock_before_running_waker(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(ab, "_WARM_TICK_DONE", False)
+    doc = _owner_meta("wlock01", name="WAKE_20270101_D007-lock.md", mime=ab.GDOC_MIME, modified="2027-01-01T18:39:43Z")
+    metas = _base_metas()
+    metas["wlock01"] = doc
+    drv = FakeDrive(
+        metas,
+        listings={ab.TO_COS_FOLDER_ID: [doc]},
+        blobs={"wlock01": b"---\ntopic: D007\nround: 1\n---\nhello lock"},
+    )
+    tick_lock = tmp_path / "bridge.lock"
+    loop_lock = tmp_path / "loop.lock"
+    lat_log = tmp_path / "latency.jsonl"
+    lock_free_in_waker: list[bool] = []
+    sent: list[str] = []
+
+    def _waker() -> bool:
+        fd = os.open(str(tick_lock), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_free_in_waker.append(True)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except BlockingIOError:
+                lock_free_in_waker.append(False)
+        finally:
+            os.close(fd)
+        return True
+
+    ok, rep = ab.cmd_poll_loop(
+        drive=drv,
+        interval_s=0.05,
+        max_iterations=1,
+        inbox_dir=tmp_path / "inbox",
+        state_path=tmp_path / "state.json",
+        latency_log_path=lat_log,
+        tick_lock_path=tick_lock,
+        loop_lock_path=loop_lock,
+        sender=lambda _subj, _body, lid: (sent.append(lid), True)[1],
+        waker=_waker,
+        install_signals=False,
+    )
+    assert ok is True and rep["ingested_total"] == 1
+    assert sent == ["advisor-wlock01"]
+    assert lock_free_in_waker == [True]
+    rows = [json.loads(ln) for ln in lat_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(rows) == 1
+    assert rows[0]["mode"] == "WAKE"
+    assert rows[0]["t2_wake_done_utc"] is not None
+    assert rows[0]["wake_ms"] is not None

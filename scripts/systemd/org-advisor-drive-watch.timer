@@ -1,0 +1,10 @@
+[Unit]
+Description=Run org-advisor-drive-watch.service twice daily (03:17 and 15:17 UTC)
+
+[Timer]
+OnCalendar=*-*-* 03,15:17:00
+Persistent=true
+Unit=org-advisor-drive-watch.service
+
+[Install]
+WantedBy=timers.target

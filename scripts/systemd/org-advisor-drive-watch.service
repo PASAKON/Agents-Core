@@ -1,0 +1,11 @@
+[Unit]
+Description=Renew MoonieX-Advisor-Bridge Google Drive changes.watch channel (D007 Wave 2)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/MoonieXHQ/Agents/Core
+ExecStart=/bin/bash /opt/MoonieXHQ/Agents/Core/scripts/hub/with-org-db-env.sh /opt/MoonieXHQ/Agents/Core/.venv/bin/python /opt/MoonieXHQ/Agents/Core/tools/advisor_bridge.py watch-renew
+TimeoutStartSec=90s

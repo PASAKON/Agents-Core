@@ -35,6 +35,7 @@ import json
 import os
 import pwd
 import re
+import secrets
 import signal
 import stat
 import sys
@@ -55,6 +56,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from lib import advisor_d008  # noqa: E402
 from tools import drive_privacy  # noqa: E402
 
 # Live-verified canonical Google Drive IDs (resolved 2026-12-30 00:38 TH).
@@ -97,6 +99,26 @@ LATENCY_LOG_PATH = Path(
 )
 BRIDGE_LOCK_PATH = Path(os.environ.get("ADVISOR_BRIDGE_LOCK_PATH", "/run/org-advisor-bridge.lock"))
 BRIDGE_LOOP_LOCK_PATH = Path(os.environ.get("ADVISOR_BRIDGE_LOOP_LOCK_PATH", "/run/org-advisor-bridge-loop.lock"))
+WEBHOOK_SECRET_PATH = Path(
+    os.environ.get("ADVISOR_WEBHOOK_SECRET_FILE", "/var/lib/org-advisor-bridge/webhook-secret.json")
+)
+WAKE_STAMP_PATH = Path(os.environ.get("ADVISOR_WAKE_STAMP_FILE", "/run/org-advisor-webhook/wake.stamp"))
+RUNCARD_STAMP_PATH = Path(os.environ.get("ADVISOR_RUNCARD_STAMP_FILE", "/run/org-advisor-webhook/runcard.stamp"))
+DEFAULT_WEBHOOK_URL = os.environ.get("ADVISOR_WEBHOOK_URL", "https://terminal.mooniex.com/webhooks/advisor-drive")
+DEFAULT_FALLBACK_POLL_S = float(os.environ.get("ADVISOR_FALLBACK_POLL_S", "300.0"))
+DEFAULT_EA_BOARD_DOC_ID = os.environ.get("ADVISOR_EA_BOARD_DOC_ID", "")
+LOCAL_EA_BOARD_PATH = Path(
+    os.environ.get(
+        "ADVISOR_LOCAL_EA_BOARD_PATH",
+        "/opt/MoonieXHQ/Projects/MoonieX/SomPong/docs/coo/EA_RUNCARD_BOARD.md",
+    )
+)
+D008_AUDIT_LOG_PATH = Path(
+    os.environ.get("ADVISOR_D008_AUDIT_PATH", str(ROOT / "state" / "advisor-bridge" / "d008_routing_audit.jsonl"))
+)
+DRIVE_CHANGES_START_TOKEN_URL = "https://www.googleapis.com/drive/v3/changes/startPageToken"
+DRIVE_CHANGES_WATCH_URL = "https://www.googleapis.com/drive/v3/changes/watch"
+DRIVE_CHANNELS_STOP_URL = "https://www.googleapis.com/drive/v3/channels/stop"
 
 DEFAULT_POLL_INTERVAL_S = 10.0
 DEFAULT_POLL_MAX_BACKOFF_S = 60.0
@@ -121,7 +143,7 @@ FOLDER_META_FIELDS = "id,name,mimeType,shared,owners(me),permissions(type,role)"
 
 _CLOSE_TAG_RE = re.compile(r"</\s*external-advisor-data", re.IGNORECASE)
 _FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
-_TOPIC_ID_RE = re.compile(r"(?<![A-Za-z0-9])(T\d{3,4})(?![A-Za-z0-9])", re.IGNORECASE)
+_TOPIC_ID_RE = re.compile(r"(?<![A-Za-z0-9])([TD]\d{3,4})(?![A-Za-z0-9])", re.IGNORECASE)
 _ROUND_INT_RE = re.compile(r"\A\d+\Z")
 _SLUG_BAD_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _SOMPONG_USER = "sompong"
@@ -326,10 +348,11 @@ def _default_advisor_gmail_insert(
     clean_file = re.sub(r"[\r\n]+", " ", filename).strip()
     clean_doc = re.sub(r"[\r\n]+", " ", doc_id).strip()
 
+    mail_prefix = (environ.get("ADVISOR_MAIL_PREFIX") or "[COS-TO-DOT]").strip() or "[COS-TO-DOT]"
     msg = EmailMessage()
     msg["From"] = _ADVISOR_MAIL_FROM
     msg["To"] = _ADVISOR_MAIL_TO
-    msg["Subject"] = f"[COS-TO-JORJOR] {clean_topic} — {clean_file}"
+    msg["Subject"] = f"{mail_prefix} {clean_topic} — {clean_file}"
     msg.set_content(
         f"MoonieX-Advisor-Bridge/to_advisor/{clean_file}\n"
         f"Drive Doc ID: {clean_doc}\n"
@@ -442,17 +465,34 @@ def _atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o640, sompong_o
 
 def load_state(state_path: Path = STATE_PATH) -> dict[str, Any]:
     if not state_path.is_file():
-        return {"processed_ids": {}, "org_brief_doc_id": DEFAULT_ORG_BRIEF_DOC_ID, "topic_wake_history": {}}
+        return {
+            "processed_ids": {},
+            "org_brief_doc_id": DEFAULT_ORG_BRIEF_DOC_ID,
+            "topic_wake_history": {},
+            "topic_breaker_notified": {},
+            "d008_idempotency": {},
+            "d008_rate_history": [],
+        }
     try:
         raw = json.loads(state_path.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
             raw.setdefault("processed_ids", {})
             raw.setdefault("org_brief_doc_id", DEFAULT_ORG_BRIEF_DOC_ID)
             raw.setdefault("topic_wake_history", {})
+            raw.setdefault("topic_breaker_notified", {})
+            raw.setdefault("d008_idempotency", {})
+            raw.setdefault("d008_rate_history", [])
             return raw
     except (OSError, ValueError):
         pass
-    return {"processed_ids": {}, "org_brief_doc_id": DEFAULT_ORG_BRIEF_DOC_ID, "topic_wake_history": {}}
+    return {
+        "processed_ids": {},
+        "org_brief_doc_id": DEFAULT_ORG_BRIEF_DOC_ID,
+        "topic_wake_history": {},
+        "topic_breaker_notified": {},
+        "d008_idempotency": {},
+        "d008_rate_history": [],
+    }
 
 
 def save_state(state: dict[str, Any], state_path: Path = STATE_PATH) -> None:
@@ -822,6 +862,108 @@ def cmd_latency_stats(
     }
 
 
+def _resolve_d008_audit_path(state_path: Path, audit_log_path: Path | None) -> Path:
+    if audit_log_path is not None:
+        return audit_log_path
+    env_override = os.environ.get("ADVISOR_D008_AUDIT_PATH", "").strip()
+    if env_override:
+        return Path(env_override)
+    if state_path != STATE_PATH:
+        return state_path.parent / "d008_routing_audit.jsonl"
+    return D008_AUDIT_LOG_PATH
+
+
+def _safe_append_d008_audit(audit_path: Path, record: dict[str, Any]) -> None:
+    try:
+        advisor_d008.append_d008_audit(audit_path, record)
+    except Exception as exc:  # noqa: BLE001 -- never break bridge delivery on audit write failure
+        print(f"advisor_bridge: d008 audit log skipped: {type(exc).__name__}", file=sys.stderr)
+
+
+def _read_stamp_ns(path: Path | None) -> int | None:
+    if path is None:
+        return None
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return int(st.st_mtime_ns)
+
+
+def _default_lane_sender(lane: str, subject: str, body: str, letter_id: str, *, kind: str = "report") -> str | None:
+    from lib import mailbox  # noqa: PLC0415
+    from tools import agent_transport  # noqa: PLC0415
+
+    sid = agent_transport._active_session_id(lane)
+    if not sid:
+        return None
+    mailbox.send(
+        lane,
+        sid,
+        body,
+        "system",
+        "advisor-bridge",
+        kind=kind,
+        quiet=True,
+        subject=subject,
+        letter_id=letter_id,
+    )
+    return sid
+
+
+def _default_target_waker(lane: str, sid: str, label: str = "ADVISOR-EA") -> bool:
+    from tools import mail_wake  # noqa: PLC0415
+
+    mail_wake.wake(f"{lane}-{sid}", label)
+    return True
+
+
+def _dispatch_wake_batch(
+    wake_items: list[tuple[str, str, Path, str, dict[str, Any]]],
+    *,
+    log_path: Path,
+    sender=None,
+    waker=None,
+    target_waker=None,
+) -> None:
+    cos_wake_needed = False
+    target_wakes: list[tuple[str, str, str]] = []
+    seen_targets: set[tuple[str, str, str]] = set()
+    for _fid, _name, _local_path, _text, lat_rec in wake_items:
+        wt = lat_rec.pop("_wake_target", None)
+        if wt is None:
+            cos_wake_needed = True
+        elif wt not in seen_targets:
+            seen_targets.add(wt)
+            target_wakes.append(wt)
+
+    if cos_wake_needed:
+        try:
+            if sender is not None:
+                if waker is not None:
+                    waker()
+            else:
+                (waker or default_coo_waker)()
+        except Exception as exc:  # noqa: BLE001 -- letters already durable on disk
+            print(f"advisor_bridge: deferred wake error: {type(exc).__name__}", file=sys.stderr)
+
+    tw = target_waker or _default_target_waker
+    for lane, sid, label in target_wakes:
+        try:
+            tw(lane, sid, label)
+        except Exception as exc:  # noqa: BLE001 -- letters already durable on disk
+            print(f"advisor_bridge: target wake error ({lane}): {type(exc).__name__}", file=sys.stderr)
+
+    t2_done = time.time()
+    for _fid, _name, _local_path, _text, lat_rec in wake_items:
+        t1_arch = float(lat_rec.pop("_t1_archived_ts"))
+        lat_rec["t2_wake_done_utc"] = _iso_utc_ts(t2_done)
+        lat_rec["wake_ms"] = round(max(0.0, (t2_done - t1_arch) * 1000.0), 1)
+        _safe_append_latency(log_path, lat_rec)
+
+
 def cmd_poll(
     *,
     drive: DriveTransport | None = None,
@@ -831,11 +973,15 @@ def cmd_poll(
     inbox_dir: Path = INBOX_DIR,
     state_path: Path = STATE_PATH,
     latency_log_path: Path | None = None,
+    d008_audit_log_path: Path | None = None,
     folder_privacy_cache: FolderPrivacyCache | None = None,
     monotonic_fn: Callable[[], float] | None = None,
     cold_start: bool | None = None,
     sender=None,
     waker=None,
+    lane_sender=None,
+    target_waker=None,
+    defer_wakes: list[tuple[str, str, Path, str, dict[str, Any]]] | None = None,
     now_ts: float | None = None,
     dry_run: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
@@ -845,6 +991,7 @@ def cmd_poll(
     ts_now = time.time() if now_ts is None else float(now_ts)
     is_cold = (not _WARM_TICK_DONE) if cold_start is None else bool(cold_start)
     log_path = _resolve_latency_log_path(state_path, latency_log_path)
+    audit_path = _resolve_d008_audit_path(state_path, d008_audit_log_path)
     _assert_not_symlink(inbox_dir, "INBOX_DIR")
     _assert_not_symlink(inbox_dir / "wake", "INBOX_DIR/wake")
     _assert_not_symlink(inbox_dir / "silent", "INBOX_DIR/silent")
@@ -890,8 +1037,20 @@ def cmd_poll(
                 if isinstance(t, (int, float)) and not isinstance(t, bool) and float(t) >= cutoff
             ]
             if kept:
-                topic_wakes[str(tkey)] = kept
+                m_code = _TOPIC_ID_RE.search(str(tkey))
+                norm_key = m_code.group(1).upper() if m_code else str(tkey)
+                topic_wakes.setdefault(norm_key, []).extend(kept)
     state["topic_wake_history"] = topic_wakes
+    raw_notified = state.setdefault("topic_breaker_notified", {})
+    breaker_notified: dict[str, float] = {}
+    if isinstance(raw_notified, dict):
+        for tkey, stamp in raw_notified.items():
+            if isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and float(stamp) >= cutoff:
+                m_code = _TOPIC_ID_RE.search(str(tkey))
+                norm_key = m_code.group(1).upper() if m_code else str(tkey)
+                breaker_notified[norm_key] = max(breaker_notified.get(norm_key, float(stamp)), float(stamp))
+    state["topic_breaker_notified"] = breaker_notified
+    d008_idempotency, d008_rate_history = advisor_d008.prune_d008_state(state, ts_now)
     if not dry_run:
         _ensure_dir_safe(inbox_dir, "INBOX_DIR")
         _ensure_dir_safe(inbox_dir / "wake", "INBOX_DIR/wake")
@@ -905,6 +1064,7 @@ def cmd_poll(
         raise
 
     pending_wakes: list[tuple[str, str, Path, str, dict[str, Any]]] = []
+    pending_d008: list[tuple[str, str, Path, str, dict[str, Any], dict[str, Any]]] = []
     for item in items:
         if item.get("mimeType") == GFOLDER_MIME:
             continue
@@ -959,21 +1119,106 @@ def cmd_poll(
             continue
 
         fm = parse_frontmatter(text)
+        raw_target_lane = fm.get("target_lane")
+        is_d008 = isinstance(raw_target_lane, str) and bool(raw_target_lane.strip())
+        if is_d008:
+            mode, subdir = route_mode(name)
+            d008_verdict = advisor_d008.validate_d008_request(
+                fm, idempotency=d008_idempotency, rate_history=d008_rate_history
+            )
+            if not d008_verdict["ok"]:
+                mode = "SILENT"
+                subdir = "silent"
+            local_name = safe_local_filename(name, fid)
+            local_path = inbox_dir / subdir / local_name
+            if not dry_run:
+                _atomic_write_bytes(local_path, text.encode("utf-8"), mode=0o640, sompong_owned=True)
+                processed[fid] = modified
+                if d008_verdict["ok"]:
+                    d008_idempotency[d008_verdict["idempotency_key"]] = ts_now
+                    d008_rate_history.append({"ts": ts_now, "lane": d008_verdict["canon_lane"]})
+                save_state(state, state_path)
+                drv.api(
+                    f"{drv.DRIVE_FILES}/{fid}",
+                    method="PATCH",
+                    params={"addParents": archive_id, "removeParents": to_cos_id},
+                    timeout=30,
+                )
+                t1_archived = time.time()
+                t0_dt = _parse_iso_utc(modified)
+                lat_rec = {
+                    "direction": "inbound",
+                    "doc_id_prefix": fid[:8],
+                    "mode": mode,
+                    "cold_start": is_cold,
+                    "t0_drive_modified_utc": modified,
+                    "t1_ingest_start_utc": _iso_utc_ts(t1_start),
+                    "t1_archived_utc": _iso_utc_ts(t1_archived),
+                    "t2_wake_done_utc": None,
+                    "poll_lag_s": round(max(0.0, t1_start - t0_dt.timestamp()), 3) if t0_dt is not None else None,
+                    "ingest_ms": round(max(0.0, (t1_archived - t1_start) * 1000.0), 1),
+                    "wake_ms": None,
+                    "_t1_archived_ts": t1_archived,
+                }
+                if d008_verdict["ok"]:
+                    pending_d008.append((fid, name, local_path, text, d008_verdict, lat_rec))
+                else:
+                    outcome = str(d008_verdict["outcome"])
+                    if outcome != "deduped_idempotency_key" and sender is None:
+                        clean_title = re.sub(r"[\r\n]+", " ", name).strip()
+                        try:
+                            default_coo_sender(
+                                f"[D008 REFUSED] {clean_title[:64]}",
+                                f"D008 Mode B refused {name} ({fid}): {outcome} — {d008_verdict.get('reason')}",
+                                f"d008-ref-{fid[:16]}",
+                                do_wake=False,
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            print(f"advisor_bridge: d008 refusal notice skipped: {type(exc).__name__}", file=sys.stderr)
+                    _safe_append_d008_audit(audit_path, {
+                        "ts_utc": _iso_utc_ts(t1_archived),
+                        "doc_id_prefix": fid[:8],
+                        "idempotency_key": d008_verdict.get("idempotency_key"),
+                        "target_lane": d008_verdict.get("target_lane"),
+                        "intent": d008_verdict.get("intent"),
+                        "mode": mode,
+                        "outcome": outcome,
+                        "cos_cc": False,
+                    })
+                    lat_rec.pop("_t1_archived_ts", None)
+                    _safe_append_latency(log_path, lat_rec)
+            rec = {
+                "id": fid,
+                "name": name,
+                "mode": mode,
+                "local_path": str(local_path),
+                "d008_outcome": "pending_route" if d008_verdict["ok"] else d008_verdict["outcome"],
+            }
+            if d008_verdict.get("target_lane") or d008_verdict.get("canon_lane"):
+                rec["target_lane"] = d008_verdict.get("canon_lane") or d008_verdict.get("target_lane")
+            if d008_verdict.get("idempotency_key"):
+                rec["idempotency_key"] = d008_verdict["idempotency_key"]
+            summary["ingested"].append(rec)
+            continue
+
         topic_key = extract_topic_key(fm, name)
         round_num = extract_round_num(fm)
         mode, subdir = route_mode(name)
         circuit_breaker: str | None = None
+        send_breaker_notice = False
         if mode == "WAKE":
-            over_round = round_num is not None and round_num > MAX_AUTO_ROUNDS
             over_window = topic_key is not None and len(topic_wakes.get(topic_key, [])) >= MAX_AUTO_ROUNDS
-            if over_round or over_window:
+            if over_window:
                 mode = "SILENT"
                 subdir = "silent"
                 circuit_breaker = "downgraded_max_auto_rounds_2"
+                if topic_key is not None and topic_key not in breaker_notified:
+                    send_breaker_notice = True
 
         local_name = safe_local_filename(name, fid)
         local_path = inbox_dir / subdir / local_name
 
+        breaker_notice_queued = False
         if not dry_run:
             # Persist locally, record state, and archive on Drive BEFORE waking
             # so a timeout/crash during wake never re-delivers the same doc.
@@ -981,6 +1226,8 @@ def cmd_poll(
             processed[fid] = modified
             if mode == "WAKE" and topic_key is not None:
                 topic_wakes.setdefault(topic_key, []).append(ts_now)
+            if send_breaker_notice and topic_key is not None:
+                breaker_notified[topic_key] = ts_now
             save_state(state, state_path)
             drv.api(
                 f"{drv.DRIVE_FILES}/{fid}",
@@ -1007,6 +1254,20 @@ def cmd_poll(
             if mode == "WAKE":
                 pending_wakes.append((fid, name, local_path, text, lat_rec))
             else:
+                if send_breaker_notice and sender is None:
+                    clean_title = re.sub(r"[\r\n]+", " ", name).strip()
+                    try:
+                        breaker_notice_queued = bool(
+                            default_coo_sender(
+                                f"[Advisor CIRCUIT-BREAKER] {clean_title[:64]}",
+                                f"Circuit breaker ({MAX_AUTO_ROUNDS} unanswered wakes in 6h on {topic_key}) "
+                                f"routed {name} ({fid}) to silent/: {local_path}",
+                                f"advisor-cb-{fid[:20]}",
+                                do_wake=False,
+                            )
+                        )
+                    except Exception as exc:  # noqa: BLE001 -- never break poll on breaker notice
+                        print(f"advisor_bridge: breaker notice skipped: {type(exc).__name__}", file=sys.stderr)
                 lat_rec.pop("_t1_archived_ts", None)
                 _safe_append_latency(log_path, lat_rec)
 
@@ -1017,32 +1278,122 @@ def cmd_poll(
             rec["round"] = round_num
         if circuit_breaker is not None:
             rec["circuit_breaker"] = circuit_breaker
+            rec["breaker_notice_queued"] = breaker_notice_queued
         summary["ingested"].append(rec)
 
+    if not dry_run and pending_d008:
+        ls = lane_sender or _default_lane_sender
+        for fid, name, local_path, text, verdict, lat_rec in pending_d008:
+            clean_title = re.sub(r"[\r\n]+", " ", name).strip()
+            canon_lane = verdict["canon_lane"]
+            ui_lane = verdict["ui_lane"]
+            idem_key = verdict["idempotency_key"]
+            intent = verdict["intent"]
+            body = advisor_d008.build_d008_delivery_body(
+                fid=fid,
+                name=name,
+                ui_lane=ui_lane,
+                canon_lane=canon_lane,
+                idempotency_key=idem_key,
+                intent=intent,
+                local_path=local_path,
+                text=text,
+                escape_text_fn=escape_advisor_text,
+                escape_attr_fn=escape_xml_attr,
+            )
+            kind = "blocker" if lat_rec["mode"] == "WAKE" else "report"
+            target_sid = ls(
+                canon_lane,
+                f"[EA note · {idem_key}] {clean_title[:56]}",
+                body,
+                f"d008-{fid[:16]}-{canon_lane}",
+                kind=kind,
+            )
+            cos_cc = False
+            if not target_sid:
+                outcome = "target_offline_cos_notified"
+                coo_sid = ls(
+                    "coo",
+                    f"[EA->{canon_lane.upper()} OFFLINE · {idem_key}] {clean_title[:48]}",
+                    body,
+                    f"d008-off-{fid[:16]}",
+                    kind=kind,
+                )
+                cos_cc = bool(coo_sid)
+                if lat_rec["mode"] == "WAKE" and coo_sid:
+                    lat_rec["_wake_target"] = ("coo", coo_sid, "ADVISOR-EA")
+                    pending_wakes.append((fid, name, local_path, text, lat_rec))
+                else:
+                    lat_rec.pop("_t1_archived_ts", None)
+                    _safe_append_latency(log_path, lat_rec)
+            else:
+                outcome = "routed"
+                if canon_lane != "coo":
+                    coo_sid = ls(
+                        "coo",
+                        f"[EA->{canon_lane.upper()} CC · {idem_key}] {clean_title[:48]}",
+                        body,
+                        f"d008-cc-{fid[:16]}",
+                        kind="report",
+                    )
+                    cos_cc = True if coo_sid else False
+                else:
+                    cos_cc = True
+                if lat_rec["mode"] == "WAKE":
+                    lat_rec["_wake_target"] = (canon_lane, target_sid, "ADVISOR-EA")
+                    pending_wakes.append((fid, name, local_path, text, lat_rec))
+                else:
+                    lat_rec.pop("_t1_archived_ts", None)
+                    _safe_append_latency(log_path, lat_rec)
+            _safe_append_d008_audit(audit_path, {
+                "ts_utc": _iso_utc_ts(time.time()),
+                "doc_id_prefix": fid[:8],
+                "idempotency_key": idem_key,
+                "target_lane": canon_lane,
+                "intent": intent,
+                "mode": lat_rec["mode"],
+                "outcome": outcome,
+                "cos_cc": cos_cc,
+            })
+
     if not dry_run and pending_wakes:
-        for fid, name, local_path, text, _lat_rec in pending_wakes:
+        for fid, name, local_path, text, lat_rec in pending_wakes:
+            if "_wake_target" in lat_rec:
+                continue
             clean_title = re.sub(r"[\r\n]+", " ", name).strip()
             body = build_wake_body(fid, name, local_path, text)
             if sender is not None:
                 sender(f"[Advisor WAKE] {clean_title[:72]}", body, f"advisor-{fid[:20]}")
             else:
                 default_coo_sender(f"[Advisor WAKE] {clean_title[:72]}", body, f"advisor-{fid[:20]}", do_wake=False)
-        if sender is not None:
-            if waker is not None:
-                waker()
+        if defer_wakes is not None:
+            defer_wakes.extend(pending_wakes)
         else:
-            (waker or default_coo_waker)()
-        t2_done = time.time()
-        for _fid, _name, _local_path, _text, lat_rec in pending_wakes:
-            t1_arch = float(lat_rec.pop("_t1_archived_ts"))
-            lat_rec["t2_wake_done_utc"] = _iso_utc_ts(t2_done)
-            lat_rec["wake_ms"] = round(max(0.0, (t2_done - t1_arch) * 1000.0), 1)
-            _safe_append_latency(log_path, lat_rec)
+            _dispatch_wake_batch(
+                pending_wakes,
+                log_path=log_path,
+                sender=sender,
+                waker=waker,
+                target_waker=target_waker,
+            )
 
     if not dry_run and cold_start is None:
         _WARM_TICK_DONE = True
 
     return bool(summary["ok"]), summary
+
+
+def _default_runcard_sync(
+    drv: DriveTransport,
+    *,
+    state_path: Path = STATE_PATH,
+    latency_log_path: Path | None = None,
+) -> None:
+    cmd_sync_voice_snapshot(
+        drive=drv,
+        state_path=state_path,
+        latency_log_path=latency_log_path if latency_log_path is not None else LATENCY_LOG_PATH,
+    )
 
 
 def cmd_poll_loop(
@@ -1058,19 +1409,29 @@ def cmd_poll_loop(
     inbox_dir: Path = INBOX_DIR,
     state_path: Path = STATE_PATH,
     latency_log_path: Path | None = None,
+    d008_audit_log_path: Path | None = None,
     tick_lock_path: Path | None = BRIDGE_LOCK_PATH,
     loop_lock_path: Path | None = BRIDGE_LOOP_LOCK_PATH,
+    wake_stamp_path: Path | None = WAKE_STAMP_PATH,
+    runcard_stamp_path: Path | None = RUNCARD_STAMP_PATH,
+    stamp_poll_s: float = 0.5,
+    runcard_debounce_s: float = 10.0,
+    on_runcard_change: Callable[..., Any] | None = None,
     tick_lock_timeout_s: float = 0.5,
     sleep_fn: Callable[[float], None] | None = None,
     monotonic_fn: Callable[[], float] | None = None,
     sender=None,
     waker=None,
+    lane_sender=None,
+    target_waker=None,
     install_signals: bool = True,
 ) -> tuple[bool, dict[str, Any]]:
-    """Run persistent inbound polling without holding the shared bridge flock while sleeping."""
+    """Run persistent inbound polling without holding the shared bridge flock while sleeping or waking."""
     global _WARM_TICK_DONE
     interval = max(0.01, float(interval_s))
     max_backoff = max(interval, float(max_backoff_s))
+    step_poll = max(0.02, float(stamp_poll_s))
+    rc_debounce = max(0.0, float(runcard_debounce_s))
     mono = monotonic_fn or time.monotonic
     stop_event = threading.Event()
     stopped_by_signal = False
@@ -1080,12 +1441,6 @@ def cmd_poll_loop(
         nonlocal stopped_by_signal
         stopped_by_signal = True
         stop_event.set()
-
-    def _sleep(dur: float) -> None:
-        if sleep_fn is not None:
-            sleep_fn(dur)
-        else:
-            stop_event.wait(dur)
 
     with _try_flock(loop_lock_path, timeout_s=0.0) as loop_acquired:
         if not loop_acquired:
@@ -1102,7 +1457,62 @@ def cmd_poll_loop(
         ingested_total = 0
         errors_total = 0
         skipped_lock_busy = 0
+        wake_stamp_triggers = 0
+        runcard_syncs = 0
         backoff_s = interval
+        last_wake_ns = _read_stamp_ns(wake_stamp_path)
+        last_runcard_ns = _read_stamp_ns(runcard_stamp_path)
+        runcard_pending_ns: int | None = None
+        runcard_dirty_since = 0.0
+
+        def _maybe_sync_runcard(now_m: float) -> None:
+            nonlocal last_runcard_ns, runcard_pending_ns, runcard_syncs
+            if runcard_pending_ns is None:
+                return
+            if (now_m - runcard_dirty_since) < rc_debounce:
+                return
+            target_ns = runcard_pending_ns
+            try:
+                with _try_flock(tick_lock_path, timeout_s=tick_lock_timeout_s) as rc_locked:
+                    if not rc_locked:
+                        return
+                    cb = on_runcard_change or (
+                        lambda d: _default_runcard_sync(
+                            d, state_path=state_path, latency_log_path=latency_log_path
+                        )
+                    )
+                    cb(drv)
+                    runcard_syncs += 1
+                    last_runcard_ns = target_ns
+                    runcard_pending_ns = None
+            except Exception as exc:  # noqa: BLE001 -- keep poll-loop alive on snapshot error
+                print(f"advisor_bridge: runcard stamp sync error: {type(exc).__name__}", file=sys.stderr)
+                last_runcard_ns = target_ns
+                runcard_pending_ns = None
+
+        def _wait_with_stamps(dur: float) -> None:
+            nonlocal last_wake_ns, runcard_pending_ns, runcard_dirty_since, wake_stamp_triggers
+            if sleep_fn is not None:
+                sleep_fn(dur)
+                return
+            deadline = mono() + dur
+            while not stop_event.is_set():
+                now_m = mono()
+                cur_wake_ns = _read_stamp_ns(wake_stamp_path)
+                if cur_wake_ns is not None and (last_wake_ns is None or cur_wake_ns > last_wake_ns):
+                    last_wake_ns = cur_wake_ns
+                    wake_stamp_triggers += 1
+                    return
+                cur_rc_ns = _read_stamp_ns(runcard_stamp_path)
+                if cur_rc_ns is not None and (last_runcard_ns is None or cur_rc_ns > last_runcard_ns):
+                    if runcard_pending_ns is None:
+                        runcard_dirty_since = now_m
+                    runcard_pending_ns = cur_rc_ns
+                _maybe_sync_runcard(now_m)
+                rem = deadline - mono()
+                if rem <= 0:
+                    return
+                stop_event.wait(min(step_poll, rem))
 
         try:
             while not stop_event.is_set():
@@ -1111,6 +1521,8 @@ def cmd_poll_loop(
                 iterations += 1
                 is_cold = not _WARM_TICK_DONE
                 had_transient_error = False
+                deferred_wakes: list[tuple[str, str, Path, str, dict[str, Any]]] = []
+                log_path = _resolve_latency_log_path(state_path, latency_log_path)
                 try:
                     with _try_flock(tick_lock_path, timeout_s=tick_lock_timeout_s) as tick_locked:
                         if not tick_locked:
@@ -1124,11 +1536,15 @@ def cmd_poll_loop(
                                 inbox_dir=inbox_dir,
                                 state_path=state_path,
                                 latency_log_path=latency_log_path,
+                                d008_audit_log_path=d008_audit_log_path,
                                 folder_privacy_cache=cache,
                                 monotonic_fn=mono,
                                 cold_start=is_cold,
                                 sender=sender,
                                 waker=waker,
+                                lane_sender=lane_sender,
+                                target_waker=target_waker,
+                                defer_wakes=deferred_wakes,
                                 dry_run=False,
                             )
                             _WARM_TICK_DONE = True
@@ -1146,6 +1562,16 @@ def cmd_poll_loop(
                     cache.invalidate()
                     print(f"advisor_bridge: poll-loop tick error: {type(exc).__name__}", file=sys.stderr)
 
+                if deferred_wakes:
+                    # Release tick_lock_path BEFORE running Paseo wake so outbox pushes never starve.
+                    _dispatch_wake_batch(
+                        deferred_wakes,
+                        log_path=log_path,
+                        sender=sender,
+                        waker=waker,
+                        target_waker=target_waker,
+                    )
+
                 if had_transient_error:
                     sleep_dur = backoff_s
                     backoff_s = min(max_backoff, backoff_s * 2.0)
@@ -1157,7 +1583,7 @@ def cmd_poll_loop(
                     break
                 if stop_event.is_set():
                     break
-                _sleep(sleep_dur)
+                _wait_with_stamps(sleep_dur)
         finally:
             for sig, handler in prev_handlers.items():
                 signal.signal(sig, handler)
@@ -1168,6 +1594,8 @@ def cmd_poll_loop(
         "ingested_total": ingested_total,
         "errors_total": errors_total,
         "skipped_lock_busy": skipped_lock_busy,
+        "wake_stamp_triggers": wake_stamp_triggers,
+        "runcard_syncs": runcard_syncs,
         "stopped_by_signal": stopped_by_signal,
     }
 
@@ -1271,6 +1699,28 @@ def cmd_push_outbox(
                         "audience": aud,
                     }
                     fm = parse_frontmatter(raw.decode("utf-8", errors="replace").lstrip("\ufeff"))
+                    out_topic = extract_topic_key(fm, entry.name)
+                    out_code = _extract_topic_code(fm, entry.name)
+                    if out_topic or out_code:
+                        def _matches_topic(k: str) -> bool:
+                            if out_topic and k == out_topic:
+                                return True
+                            if out_code:
+                                m = _TOPIC_ID_RE.search(k)
+                                if m and m.group(1).upper() == out_code:
+                                    return True
+                            return False
+
+                        cleared = False
+                        for bucket_name in ("topic_wake_history", "topic_breaker_notified"):
+                            bucket = state.get(bucket_name)
+                            if not isinstance(bucket, dict):
+                                continue
+                            for k in [k for k in list(bucket.keys()) if _matches_topic(str(k))]:
+                                bucket.pop(k, None)
+                                cleared = True
+                        if cleared:
+                            save_state(state, state_path)
                     if _is_truthy_bool(fm.get("wake_advisor")):
                         topic_code = _extract_topic_code(fm, entry.name) or "UPDATE"
                         try:
@@ -1576,6 +2026,240 @@ def build_voice_snapshot(
     return doc
 
 
+def cmd_watch_renew(
+    *,
+    drive: DriveTransport | None = None,
+    webhook_url: str = DEFAULT_WEBHOOK_URL,
+    secret_path: Path = WEBHOOK_SECRET_PATH,
+    ttl_hours: float = 144.0,
+    min_remaining_hours: float = 24.0,
+    force: bool = False,
+    dry_run: bool = False,
+    now_ts: float | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    """Ensure a valid Google Drive changes.watch webhook channel exists (never prints token)."""
+    url = (webhook_url or "").strip()
+    if not url.startswith("https://"):
+        return False, {"ok": False, "error": "webhook_url must start with https://"}
+    eff_ttl_h = min(168.0, max(1.0, float(ttl_hours)))
+    eff_min_rem_ms = max(0.0, float(min_remaining_hours)) * 3600.0 * 1000.0
+    now_s = time.time() if now_ts is None else float(now_ts)
+    now_ms = int(now_s * 1000.0)
+
+    _assert_not_symlink(secret_path.parent, "webhook_secret_dir")
+    _assert_not_symlink(secret_path, "webhook_secret_file")
+
+    cfg_file = secret_path
+    prev_raw: bytes | None = None
+    prev_doc: dict[str, Any] = {}
+    if cfg_file.exists():
+        try:
+            prev_raw = _read_regular_file_nofollow(cfg_file, max_bytes=65536)
+            parsed = json.loads(prev_raw.decode("utf-8"))
+            if isinstance(parsed, dict):
+                prev_doc = parsed
+        except (BridgeError, ValueError):
+            prev_raw = None
+            prev_doc = {}
+
+    prev_cid = str(prev_doc.get("channel_id") or "").strip()
+    prev_rid = str(prev_doc.get("resource_id") or "").strip()
+    prev_tok = str(prev_doc.get("token") or "").strip()
+    try:
+        prev_exp = int(prev_doc.get("expiration_ms") or 0)
+    except (TypeError, ValueError):
+        prev_exp = 0
+
+    if not force and prev_cid and prev_tok and prev_exp > 0 and (prev_exp - now_ms) > eff_min_rem_ms:
+        return True, {
+            "ok": True,
+            "action": "kept_valid",
+            "channel_id": prev_cid,
+            "expiration_ms": prev_exp,
+        }
+
+    if dry_run:
+        return True, {
+            "ok": True,
+            "action": "would_renew",
+            "webhook_url": url,
+            "ttl_hours": eff_ttl_h,
+        }
+
+    drv = drive or DriveTransport()
+    token_res = drv.api(DRIVE_CHANGES_START_TOKEN_URL, params={"supportsAllDrives": "false"}, timeout=30)
+    start_token = str((token_res or {}).get("startPageToken") or "").strip()
+    if not start_token:
+        return False, {"ok": False, "error": "missing_start_page_token"}
+
+    channel_id = str(uuid.uuid4())
+    token = secrets.token_urlsafe(32)
+    expiration_ms = int((now_s + eff_ttl_h * 3600.0) * 1000.0)
+
+    secret_path.parent.mkdir(parents=True, exist_ok=True)
+    _assert_not_symlink(secret_path.parent, "webhook_secret_dir")
+    os.chmod(secret_path.parent, 0o700)
+
+    new_doc: dict[str, Any] = {
+        "channel_id": channel_id,
+        "token": token,
+        "page_token": start_token,
+        "expiration_ms": expiration_ms,
+        "updated_at": _iso_utc_ts(now_s),
+    }
+    _atomic_write_bytes(
+        secret_path,
+        (json.dumps(new_doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+        mode=0o600,
+        sompong_owned=False,
+    )
+
+    try:
+        watch_body = json.dumps({
+            "id": channel_id,
+            "type": "web_hook",
+            "address": url,
+            "token": token,
+            "expiration": expiration_ms,
+        }).encode("utf-8")
+        watch_res = drv.api(
+            DRIVE_CHANGES_WATCH_URL,
+            method="POST",
+            params={"pageToken": start_token},
+            data=watch_body,
+            headers={"Content-Type": "application/json"},
+            timeout=30,
+        )
+    except Exception as exc:  # noqa: BLE001 -- restore previous valid secret on watch failure
+        if prev_raw is not None:
+            _atomic_write_bytes(secret_path, prev_raw, mode=0o600, sompong_owned=False)
+        else:
+            try:
+                secret_path.unlink()
+            except OSError:
+                pass
+        return False, {"ok": False, "error": f"watch_failed:{type(exc).__name__}"}
+
+    resource_id = str((watch_res or {}).get("resourceId") or "").strip()
+    try:
+        confirmed_exp = int((watch_res or {}).get("expiration") or expiration_ms)
+    except (TypeError, ValueError):
+        confirmed_exp = expiration_ms
+    if resource_id:
+        new_doc["resource_id"] = resource_id
+    new_doc["expiration_ms"] = confirmed_exp
+    new_doc["updated_at"] = _iso_utc_ts(time.time())
+    _atomic_write_bytes(
+        secret_path,
+        (json.dumps(new_doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+        mode=0o600,
+        sompong_owned=False,
+    )
+
+    if prev_cid and prev_rid and (prev_cid != channel_id or prev_rid != resource_id):
+        try:
+            drv.api(
+                DRIVE_CHANNELS_STOP_URL,
+                method="POST",
+                data=json.dumps({"id": prev_cid, "resourceId": prev_rid}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                timeout=15,
+            )
+        except Exception:  # noqa: BLE001 -- best-effort stop of superseded channel
+            pass
+
+    return True, {
+        "ok": True,
+        "action": "renewed",
+        "channel_id": channel_id,
+        "resource_id": resource_id,
+        "expiration_ms": confirmed_exp,
+    }
+
+
+def cmd_sync_ea_board(
+    *,
+    drive: DriveTransport | None = None,
+    doc_id: str | None = None,
+    org_knowledge_id: str = ORG_KNOWLEDGE_FOLDER_ID,
+    out_path: Path = LOCAL_EA_BOARD_PATH,
+    console_db_path: Path = advisor_d008.DEFAULT_CONSOLE_DB_PATH,
+    state_path: Path = STATE_PATH,
+    cards_reader: Callable[..., list[dict[str, Any]]] | None = None,
+    now_dt: datetime | None = None,
+    dry_run: bool = False,
+) -> tuple[bool, dict[str, Any]]:
+    """Build and sync sanitized closed-schema EA_RUNCARD_BOARD.md (owner_only fail-closed)."""
+    drv = drive or DriveTransport()
+    try:
+        cards = (cards_reader or advisor_d008.read_console_runcard_rows)(console_db_path)
+        board_md = advisor_d008.build_ea_runcard_board(
+            cards,
+            sanitizer=sanitize_voice_snapshot_text,
+            now_dt=now_dt,
+        )
+        raw = board_md.encode("utf-8")
+        state = load_state(state_path)
+        target_doc = (
+            (doc_id or "").strip()
+            or os.environ.get("ADVISOR_EA_BOARD_DOC_ID", "").strip()
+            or str(state.get("ea_runcard_board_doc_id") or "").strip()
+        )
+        if not target_doc:
+            if dry_run:
+                return True, {
+                    "ok": True,
+                    "action": "would_create",
+                    "chars": len(board_md),
+                    "bytes": len(raw),
+                    "dry_run": True,
+                    "markdown": board_md,
+                }
+            ok_dir, reason_dir, _ = _check_owner_only(drv, org_knowledge_id, require_owner_me=False)
+            if not ok_dir:
+                raise BridgeError(f"org_knowledge privacy check failed ({org_knowledge_id}): {reason_dir}")
+            created = drv.upload_gdoc_multipart("EA_RUNCARD_BOARD.md", org_knowledge_id, raw)
+            new_id = str((created or {}).get("id") or "").strip()
+            if not new_id:
+                raise BridgeError("EA_RUNCARD_BOARD.md creation returned no doc id")
+            if drive_privacy.audience(created) != drive_privacy.OWNER:
+                raise BridgeError(f"created EA_RUNCARD_BOARD.md ({new_id}) is not owner_only")
+            ok_post, reason_post, _ = _check_owner_only(drv, new_id, require_owner_me=True)
+            if not ok_post:
+                raise BridgeError(f"EA_RUNCARD_BOARD.md post-create check failed ({new_id}): {reason_post}")
+            state["ea_runcard_board_doc_id"] = new_id
+            save_state(state, state_path)
+            _atomic_write_bytes(out_path, raw, mode=0o640, sompong_owned=True)
+            return True, {
+                "ok": True,
+                "doc_id": new_id,
+                "created": True,
+                "chars": len(board_md),
+                "bytes": len(raw),
+                "out_path": str(out_path),
+            }
+
+        if dry_run:
+            ok_pre, reason_pre, _ = _check_owner_only(drv, target_doc, require_owner_me=True)
+            if not ok_pre:
+                raise BridgeError(f"ea_board pre-check failed ({target_doc}): {reason_pre}")
+            return True, {
+                "ok": True,
+                "doc_id": target_doc,
+                "created": False,
+                "chars": len(board_md),
+                "bytes": len(raw),
+                "dry_run": True,
+                "out_path": str(out_path),
+                "markdown": board_md,
+            }
+        _atomic_write_bytes(out_path, raw, mode=0o640, sompong_owned=True)
+        res = _sync_org_brief_file(drv, out_path, target_doc, dry_run=False)
+        return True, {"ok": True, "created": False, "chars": len(board_md), "out_path": str(out_path), **res}
+    except Exception as exc:  # noqa: BLE001 -- fail closed
+        return False, {"ok": False, "error": str(exc)}
+
+
 def cmd_sync_voice_snapshot(
     *,
     drive: DriveTransport | None = None,
@@ -1584,6 +2268,11 @@ def cmd_sync_voice_snapshot(
     notes_path: Path = LOCAL_VOICE_NOTES_PATH,
     latency_log_path: Path = LATENCY_LOG_PATH,
     outbox_dir: Path = OUTBOX_DIR,
+    state_path: Path = STATE_PATH,
+    ea_board_doc_id: str | None = None,
+    ea_board_out_path: Path = LOCAL_EA_BOARD_PATH,
+    console_db_path: Path = advisor_d008.DEFAULT_CONSOLE_DB_PATH,
+    cards_reader: Callable[..., list[dict[str, Any]]] | None = None,
     host_collector: Callable[[], list[dict[str, Any]]] | None = None,
     portfolio_loader: Callable[[], dict[str, Any]] | None = None,
     active_session_fn: Callable[[str], str | None] | None = None,
@@ -1619,7 +2308,27 @@ def cmd_sync_voice_snapshot(
             }
         _atomic_write_bytes(out_path, raw, mode=0o640, sompong_owned=True)
         res = _sync_org_brief_file(drv, out_path, doc_id, dry_run=False)
-        return True, {"ok": True, "chars": len(snapshot), "out_path": str(out_path), **res}
+        out: dict[str, Any] = {"ok": True, "chars": len(snapshot), "out_path": str(out_path), **res}
+        eff_ea_doc = (
+            (ea_board_doc_id or "").strip()
+            or os.environ.get("ADVISOR_EA_BOARD_DOC_ID", "").strip()
+            or str(load_state(state_path).get("ea_runcard_board_doc_id") or "").strip()
+        )
+        if eff_ea_doc:
+            ea_ok, ea_res = cmd_sync_ea_board(
+                drive=drv,
+                doc_id=eff_ea_doc,
+                out_path=ea_board_out_path,
+                console_db_path=console_db_path,
+                state_path=state_path,
+                cards_reader=cards_reader,
+                now_dt=now_dt,
+                dry_run=False,
+            )
+            out["ea_board"] = ea_res
+            if not ea_ok:
+                print(f"advisor_bridge: ea_board sync warning: {ea_res.get('error')}", file=sys.stderr)
+        return True, out
     except Exception as exc:  # noqa: BLE001 -- fail closed
         return False, {"ok": False, "error": str(exc)}
 
@@ -1679,6 +2388,21 @@ def build_parser() -> argparse.ArgumentParser:
     pls.add_argument("--last", type=int, default=50)
     pls.add_argument("--path", default=None)
     pls.add_argument("--json", action="store_true")
+
+    pw = sub.add_parser("watch-renew", help="renew Drive changes.watch webhook channel (D007 Wave 2)")
+    pw.add_argument("--webhook-url", default=DEFAULT_WEBHOOK_URL)
+    pw.add_argument("--ttl-hours", type=float, default=144.0)
+    pw.add_argument("--min-remaining-hours", type=float, default=24.0)
+    pw.add_argument("--force", action="store_true")
+    pw.add_argument("--dry-run", action="store_true")
+    pw.add_argument("--json", action="store_true")
+
+    pea = sub.add_parser("sync-ea-board", help="sync sanitized EA_RUNCARD_BOARD.md (D008 Mode B)")
+    pea.add_argument("--doc-id", default=None)
+    pea.add_argument("--out-path", default=str(LOCAL_EA_BOARD_PATH))
+    pea.add_argument("--console-db", default=str(advisor_d008.DEFAULT_CONSOLE_DB_PATH))
+    pea.add_argument("--dry-run", action="store_true")
+    pea.add_argument("--json", action="store_true")
     return p
 
 
@@ -1709,6 +2433,21 @@ def main(argv: list[str] | None = None) -> int:
         ok, res = cmd_latency_stats(
             latency_log_path=Path(args.path) if args.path else None,
             last=args.last,
+        )
+    elif args.cmd == "watch-renew":
+        ok, res = cmd_watch_renew(
+            webhook_url=args.webhook_url,
+            ttl_hours=args.ttl_hours,
+            min_remaining_hours=args.min_remaining_hours,
+            force=args.force,
+            dry_run=args.dry_run,
+        )
+    elif args.cmd == "sync-ea-board":
+        ok, res = cmd_sync_ea_board(
+            doc_id=args.doc_id,
+            out_path=Path(args.out_path),
+            console_db_path=Path(args.console_db),
+            dry_run=args.dry_run,
         )
     else:
         return 1
