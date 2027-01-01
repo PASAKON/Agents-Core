@@ -16,6 +16,8 @@ set -uo pipefail
 
 MODE="social"
 WARN_MODE="warn"   # warn | strict | off
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 FILES=()
 
 usage() {
@@ -115,18 +117,34 @@ scan() {          # $1=label  $2=path
     [ "$n" -gt 5 ] && echo "      ... อีก $((n-5)) บรรทัด"
   done <<< "$banned_list"
 
-  # Formal en-dash range check + bilingual TH/EN AI-slop phrase warnings (portable Python stdlib)
+  # Formal en-dash range check + social internal-tag gate + bilingual TH/EN AI-slop phrase warnings (portable Python stdlib)
   local py_rc=0
-  python3 - "$path" "$MODE" "$WARN_MODE" <<'PY' || py_rc=$?
+  python3 - "$path" "$MODE" "$WARN_MODE" "$REPO_ROOT" <<'PY' || py_rc=$?
+import os
 import re
 import sys
 
-path, mode, warn_mode = sys.argv[1], sys.argv[2], sys.argv[3]
+path, mode, warn_mode, repo_root = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 with open(path, "r", encoding="utf-8", errors="replace") as fh:
     lines = [ln.rstrip("\r\n") for ln in fh]
 
 hard_fail = False
 warn_hit = False
+
+if mode == "social":
+    tools_dir = os.path.join(repo_root, "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import ask_run  # stdlib-only reader for config/creative/script-preflight.yaml
+
+    tag_hits = ask_run.find_caption_internal_tag_leaks("\n".join(lines))
+    if tag_hits:
+        hard_fail = True
+        print("\033[31m  ✗ internal_tag_leak\033[0m  (พบป้ายเวอร์ชัน/การทดลองภายใน)  ใช้แทน: ลบแท็กภายใน (เช่น Arm A, Grid Cover, V2, Draft, K-YYYYMMDD-NNN) ออกจากข้อความสาธารณะ")
+        for lineno, pat, matched in tag_hits[:5]:
+            print(f"      {lineno}:{matched!r} (/{pat}/)")
+        if len(tag_hits) > 5:
+            print(f"      ... อีก {len(tag_hits) - 5} บรรทัด")
 
 if mode == "formal":
     bad_endash = []

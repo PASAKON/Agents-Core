@@ -2221,12 +2221,46 @@ def close_already_delivered_row(qcon: sqlite3.Connection, con_ro: sqlite3.Connec
     return True
 
 
+def _assert_no_internal_caption_tags(fields: dict[str, str]) -> None:
+    cfg_path = AGENTS_CORE / 'config' / 'creative' / 'script-preflight.yaml'
+    try:
+        from tools import script_preflight  # noqa: PLC0415
+        for fname, val in fields.items():
+            if not val:
+                continue
+            hits = script_preflight.validate_caption_internal_tags(val, config_path=cfg_path)
+            if hits:
+                v = hits[0]
+                raise ValueError(
+                    f'internal_tag_leak: {fname} line {v.line} matched {v.match!r} ({v.message})'
+                )
+    except ImportError:
+        from tools import ask_run  # noqa: PLC0415
+        for fname, val in fields.items():
+            if not val:
+                continue
+            hits = ask_run.find_caption_internal_tag_leaks(val, config_path=cfg_path)
+            if hits:
+                lineno, pat, matched = hits[0]
+                raise ValueError(
+                    f'internal_tag_leak: {fname} line {lineno} matched {matched!r} (/{pat}/)'
+                )
+
+
 def enqueue_episode_dict(spec: dict) -> dict:
     account = str(spec.get('account') or 'black_liquidity').strip().lower()
     ep = str(spec['ep']).strip()
     project = str(spec.get('project') or CHANNEL_LABELS.get(account, account)).replace(' ', '')
     channel_label = str(spec.get('channel_label') or CHANNEL_LABELS.get(account, project)).strip()
     description = str(spec['description']).strip()
+    title = str(spec['title']).strip()
+    tiktok_caption = str(spec.get('tiktok_caption') or (description.splitlines()[0] if description else '')).strip()
+
+    _assert_no_internal_caption_tags({
+        'title': title,
+        'description': description,
+        'tiktok_caption': tiktok_caption,
+    })
 
     ok_tags, tag_msg = validate_hashtags(account, description)
     if not ok_tags:
@@ -2253,10 +2287,10 @@ def enqueue_episode_dict(spec: dict) -> dict:
         'content_hash': chash,
         'date_label': str(spec['date_label']).strip(),
         'short_date': str(spec['short_date']).strip(),
-        'title': str(spec['title']).strip(),
+        'title': title,
         'video_file': vfile,
         'cover_file': cfile,
-        'tiktok_caption': str(spec.get('tiktok_caption') or description.splitlines()[0]).strip(),
+        'tiktok_caption': tiktok_caption,
         'description': description,
         'tiktok_only': tt_only,
         'stamped_date': stamped_iso,

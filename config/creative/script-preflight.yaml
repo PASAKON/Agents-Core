@@ -86,14 +86,15 @@ public_banned_link_patterns:
   - '\bCodeXM\b'
   - '(?:รหัสพาร์ทเนอร์|partner\s*code)\s*[:=]?\s*[A-Za-z0-9_-]{3,}'
 
-# Public caption / description internal-tag leak guard (BL EP84 leaked "(Arm A + BL Grid Cover)").
+# Public caption / description internal-tag leak guard (Q-20261226-0206-ca69).
+# Single source of truth loaded by script_preflight.py, ask_run.py (stdlib), check-post-text.sh, and bl_flow_manager.py.
 caption_banned_internal_patterns:
-  - '\bArm\s+[A-Z]\b'
-  - '\bGrid\s+Cover\b'
-  - '\(\s*(?:Draft|Final|Review|V\d+)\b'
+  - '(?<![A-Za-z0-9])Arm\s+[A-Z](?![A-Za-z0-9])'
+  - '(?<![A-Za-z0-9])Grid\s+Cover(?![A-Za-z0-9])'
+  - '[\(\[\{]\s*(?:Draft|Final|Review|Rev\.?\s*\d+|V\d+)(?![A-Za-z0-9])'
   - '\[INTERNAL\]'
-  - '\bEXP-\d+\b'
-  - '\bK-\d{8}-\d+\b'
+  - '(?<![A-Za-z0-9])EXP-\d+(?![A-Za-z0-9])'
+  - '(?<![A-Za-z0-9])K-\d{8}-\d+(?![A-Za-z0-9])'
 
 # Per-channel BrandMatrix voice, pronoun, compliance & 7-DBA rules (v2.1 §7).
 channels:

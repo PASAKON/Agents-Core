@@ -62,8 +62,7 @@ Turns external tips, reference clips, and repos into source-verified facts and r
    **Why hard:** money — unapproved trial calls drain shared production pools (`ALL_Rules_Approvals`, `CFO_Rules_Finance`).
 2. **HARD — Never copy `CC BY-NC` or `AGPL` files into commercial channels/repos, never use synthetic viewer panels, and never promote an untested external claim into an org `SKILL.md`.**
    **Why hard:** safety-and-irreversible-direction — non-commercial licenses create legal exposure on monetized channels, and synthetic LLM raters (`0.814` AI-to-AI vs `0.189` human) corrupt production formulas (`CXO_Gate_NewProduct`, ADR 0026).
-3. **HARD — Never place experiment IDs (`K-YYYYMMDD-NNN`) or `Arm A/B` labels in public video plates, covers, titles, captions, or hashtags.**
-   **Why hard:** scope-and-brand — leaked internal labels depress cold FYP `3s` hold (`BL EP84` `3s=35%`) and expose internal testing.
+3. **Code gate enforced (`Q-20261226-0206-ca69`):** Internal experiment/version tags (`K-YYYYMMDD-NNN`, `EXP-N`, `Arm A/B`, `Grid Cover`, `[INTERNAL]`, `(V2 ...)`, `(Draft/Final/Review/Rev N)`) in public titles, captions, pinned comments, and descriptions are blocked deterministically by `config/creative/script-preflight.yaml` (`caption_banned_internal_patterns`) across `scripts/check-post-text.sh --mode social`, `tools/mooniex_poster.py`, `tools/bl_flow_manager.py` (`/api/v1/poster/enqueue`), and `tools/ask_run.py` (`copy_post` / `post`). Video plates, covers, and hashtags remain reviewed before publish (`BL EP84` `3s=35%`).
 4. Keep cost fields non-blended (`real_cash_usd`, `free_credit_used`, `sub_quota_note`) so CFO unit metrics (`cost_per_verified_insight`, `cost_per_winning_ab`) reconcile cleanly with daily spend digests.
 
 ## Verify
