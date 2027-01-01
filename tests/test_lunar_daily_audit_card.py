@@ -256,13 +256,14 @@ def _make_actions_db(path: Path, now: datetime) -> Path:
             author TEXT NOT NULL DEFAULT '',
             context TEXT NOT NULL DEFAULT '',
             text TEXT NOT NULL DEFAULT '',
+            comment_text TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
         """
     )
     conn.executemany(
-        "INSERT INTO actions (account, subject, kind, status, author, context, text, created_at, updated_at) "
+        "INSERT INTO actions (account, subject, kind, status, author, comment_text, text, created_at, updated_at) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
             ("bl", "cmt-101", "reply", "sent", "viewer01", "สนใจคืนสเปรดครับ โทร 089-999-1111", "ทักแชทได้เลยครับ", t1, t1),
@@ -777,3 +778,41 @@ def test_thai_font_guard_bkk_timestamp_and_header_clipping(tmp_path: Path) -> No
         708,
     )
     assert all(not (ln and 0x0E40 <= ord(ln[-1]) <= 0x0E44) for ln in wrapped), f"orphaned leading vowel: {wrapped}"
+
+
+def test_a_clip_id_is_never_shown_as_the_customers_comment(tmp_path: Path) -> None:
+    """1 Jan 2027: the CEO judged a card whose "comment" was the clip's own id. Uses the real ledger, old schema first."""
+    from tools.desktop_ops.ledger import STATUS_SENT, Ledger
+
+    now = datetime.now(timezone.utc)
+    db = tmp_path / "ledger.sqlite3"
+    Ledger(db)
+    with sqlite3.connect(db) as c:                                # a ledger from before the two columns existed
+        c.execute("ALTER TABLE actions DROP COLUMN comment_text")
+        c.execute("ALTER TABLE actions DROP COLUMN post_title")
+    led = Ledger(db)
+    led.begin("bl", "old", "reply", text="ทักมาได้เลยครับ", context="7000000000000000001")
+    led.mark("bl", "old", "reply", STATUS_SENT)
+    led.begin("bl", "new", "reply", text="ทำได้ครับ", context="7000000000000000001",
+              comment_text="พอร์ตเซนทำได้ไหม", post_title="สอนตั้งค่า")
+    led.mark("bl", "new", "reply", STATUS_SENT)
+
+    rows = audit.load_comment_ledger_replies("@black_liquidity", db, since=now - timedelta(hours=1), now=now)
+    assert [(r["comment_text"], r["post_title"]) for r in rows] == [("พอร์ตเซนทำได้ไหม", "สอนตั้งค่า")]
+
+
+def test_a_long_dm_shows_its_newest_turns_with_our_reply(tmp_path: Path) -> None:
+    """A 36-message thread was cut at message 24, so the card hid the answer the customer had got."""
+    now = datetime(2026, 12, 30, 8, 35, tzinfo=timezone.utc)
+    db = _make_bl_dm_db(tmp_path / "bl_dm.sqlite3", now)
+    base = now - timedelta(hours=3)
+    with sqlite3.connect(db) as c:
+        c.execute("DELETE FROM messages WHERE conversation_id = 3")
+        for i in range(36):
+            c.execute("INSERT INTO messages VALUES (?,?,?,?,?,?)",
+                      (100 + i, 3, "out" if i % 2 else "in", f"ข้อความที่ {i}",
+                       (base + timedelta(minutes=i)).isoformat().replace("+00:00", "Z"), 0))
+    row = next(t for t in audit.load_bl_dm_threads("@black_liquidity", db, since=now - timedelta(hours=24), now=now)
+               if t["thread_id"] == "conv-3")
+    assert [m["text"] for m in row["messages"]] == [f"ข้อความที่ {i}" for i in range(30, 36)]
+    assert row["messages"][-1]["role"] == "lunar"

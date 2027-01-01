@@ -22,6 +22,8 @@ import unicodedata
 
 import yaml
 
+from lib.thai_fuzzy import keyword_edits, normalize_th
+
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_KEYWORDS_YAML = ROOT / "config" / "tiktok-keywords.yaml"
 
@@ -253,15 +255,39 @@ def match_clip_dm_reply(
 ) -> dict[str, Any] | None:
     """The clip keyword a short message carries, when that keyword has a ready DM reply.
 
-    The keyword must appear as typed (only spaces are ignored), so "สเปรด 0.1" is not สเปรด01. A longer
-    message is a real question and goes to the normal planner.
+    First the keyword as typed (only spaces are ignored). Then the comment bot's own matcher: a typing mistake in
+    the letters is fine, another number is another keyword, and "สเปรด 0.1" is not สเปรด01. Last the entry's
+    `fuzzy_aliases`, tone marks ignored. Two keywords that fit equally well = None: nobody guesses which clip it was.
+    A longer message is a real question and goes to the normal planner.
     """
     typed = re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(text or "")).casefold())
-    for entry in load_unique_clip_keywords(config_path, channel=channel, enabled_only=True):
+    entries = [e for e in load_unique_clip_keywords(config_path, channel=channel, enabled_only=True) if e["dm_reply"]]
+    fits = [e for e in entries if len(typed) <= len(re.sub(r"\s+", "", e["keyword"])) + max_extra_chars]
+    for entry in fits:
         kw = re.sub(r"\s+", "", unicodedata.normalize("NFKC", entry["keyword"]).casefold())
-        if entry["dm_reply"] and re.search(re.escape(kw) + r"(?!\d)", typed) and len(typed) <= len(kw) + max_extra_chars:
+        if re.search(re.escape(kw) + r"(?!\d)", typed):
             return entry
-    return None
+
+    def only_best(scored: list[tuple[int, dict[str, Any]]]) -> dict[str, Any] | None:
+        if not scored:
+            return None
+        low = min(d for d, _ in scored)
+        best = [e for d, e in scored if d == low]
+        return best[0] if len({e["keyword"] for e in best}) == 1 else None
+
+    near = [(d, e) for e in fits if (d := keyword_edits(text, e["keyword"])) is not None]
+    if near:
+        return only_best(near)
+    norm = normalize_th(text)
+
+    def says(alias: str) -> bool:
+        if len(typed) > len(re.sub(r"\s+", "", alias)) + max_extra_chars:
+            return False
+        if alias[-1:].isdigit():
+            return keyword_edits(text, alias) is not None
+        return bool(normalize_th(alias)) and normalize_th(alias) in norm
+
+    return only_best([(0, e) for e in entries if any(says(a) for a in e["fuzzy_aliases"])])
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -58,6 +58,9 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from lib.thai_fuzzy import (  # noqa: E402,F401  (re-exported: other tools import them from here)
+    allowed_edits, fuzzy_contains, keyword_edits, normalize_th, osa_distance,
+)
 from tools.bl_dm.lunar import (  # noqa: E402
     PEER_QUESTION_RE, _detect_broker_in_text, exness_kb_applies, kb_asks_something_else, match_exness_kb,
 )
@@ -192,78 +195,8 @@ TH_TZ = pacing.TH_TZ
 # ═════════════════════════════════════════════════════════════════════════════════════════
 # 1. Thai text: normalise, fuzzy-match
 # ═════════════════════════════════════════════════════════════════════════════════════════
-_STRIP_MARKS = {"่", "้", "๊", "๋",   # tone marks  ่ ้ ๊ ๋
-                "็", "์", "ํ"}              # ็ (maitaikhu) ์ (thanthakhat) ํ
-_KEEP_RE = re.compile(r"[a-z0-9ก-ฺเ-ๆ]")
-_REPEAT_RE = re.compile(r"(.)\1+")
 _EMOJI_RE = re.compile("[\U0001F000-\U0001FAFF☀-➿⭐❤️‍]")
 _URL_RE = re.compile(r"https?://|www\.|\b[a-z0-9-]+\.(?:com|net|co|th|me|io|ly|link)\b|line\.me|bit\.ly|t\.me", re.I)
-
-
-def normalize_th(text: str) -> str:
-    """Strip tone marks, punctuation, emoji, spaces and repeated characters, lower-case Latin.
-    "คืนสเปรดดดด" and ":คืน สเปรด" and "คืนส่เปรด" all become "คืนสเปรด"."""
-    t = unicodedata.normalize("NFKC", text or "").casefold()
-    t = "".join(ch for ch in t if ch not in _STRIP_MARKS)
-    t = "".join(ch for ch in t if _KEEP_RE.match(ch))
-    return _REPEAT_RE.sub(r"\1", t)
-
-
-def osa_distance(a: str, b: str) -> int:
-    """Damerau-Levenshtein (optimal string alignment): a swap of two neighbours costs 1, so
-    "เสปรด" vs "สเปรด" is one edit."""
-    la, lb = len(a), len(b)
-    if not la:
-        return lb
-    if not lb:
-        return la
-    d = [[0] * (lb + 1) for _ in range(la + 1)]
-    for i in range(la + 1):
-        d[i][0] = i
-    for j in range(lb + 1):
-        d[0][j] = j
-    for i in range(1, la + 1):
-        for j in range(1, lb + 1):
-            cost = 0 if a[i - 1] == b[j - 1] else 1
-            d[i][j] = min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost)
-            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
-                d[i][j] = min(d[i][j], d[i - 2][j - 2] + 1)
-    return d[la][lb]
-
-
-def allowed_edits(kw_len: int) -> int:
-    """How many edits a keyword of this normalised length tolerates."""
-    if kw_len <= 3:
-        return 0
-    if kw_len <= 6:
-        return 1
-    return 2
-
-
-def fuzzy_contains(text_norm: str, kw_norm: str) -> int | None:
-    """Smallest edit distance of `kw_norm` to any window of `text_norm`, or None if over the
-    tolerance. Windows run from len-1 to len+1, so a dropped or doubled letter still matches."""
-    if not kw_norm or not text_norm:
-        return None
-    if kw_norm in text_norm:
-        return 0
-    tol = allowed_edits(len(kw_norm))
-    if tol == 0:
-        return None
-    best: int | None = None
-    n = len(kw_norm)
-    for size in (n - 1, n, n + 1):
-        if size <= 0 or size > len(text_norm):
-            continue
-        for i in range(0, len(text_norm) - size + 1):
-            dist = osa_distance(kw_norm, text_norm[i:i + size])
-            if dist <= tol and (best is None or dist < best):
-                best = dist
-                if best == 1:
-                    break
-        if best == 1:
-            break
-    return best
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════
@@ -661,12 +594,10 @@ class Decision:
 
 
 def match_keywords(text: str, intents: list[Intent]) -> tuple[Intent, str, int] | None:
-    t = normalize_th(text)
     best: tuple[Intent, str, int] | None = None
     for it in intents:
         for term in it.terms:
-            k = normalize_th(term)
-            d = fuzzy_contains(t, k)
+            d = keyword_edits(text, term)
             if d is not None and (best is None or d < best[2]):
                 best = (it, term, d)
                 if d == 0:
@@ -801,6 +732,13 @@ def clip_total_comment_count(comments: list[Comment]) -> int | None:
     return max(counts) if counts else None
 
 
+def is_bare_number(text: str) -> bool:
+    """A comment that is only a number says nothing about what the viewer wants (an account, a clip id, a phone
+    number), so nobody guesses an answer (CEO 2027-01-01, Q-20270101-0135-9e7d). "555" is Thai laughter, not a number."""
+    chars = [ch for ch in unicodedata.normalize("NFKC", text or "") if ch.isalnum()]
+    return bool(chars) and all(ch.isdigit() for ch in chars) and not re.fullmatch(r"5{2,}", "".join(chars))
+
+
 def classify(
     c: Comment,
     *,
@@ -842,6 +780,8 @@ def classify(
     if ABUSE_RE.search(c.text):
         return skip("abuse")
     hit = match_keywords(c.text, intents_in_scope(reg, clip, approved, live=False))
+    if not hit and is_bare_number(c.text):
+        return skip("bare_number")
     # A REPLY UNDER SOMEONE ELSE'S COMMENT is normally not touched: the thread belongs to that exchange. The one
     # exception is the CEO's (17 Dec): when the reply's own author writes a keyword, they are asking us directly,
     # so it is treated exactly like a top-level keyword comment.
@@ -2791,7 +2731,8 @@ def run_live(
             break
 
         # 3. write-ahead: "sending" is committed BEFORE the click
-        if not ledger.begin(account, c.comment_id, "reply", text=reply_to_post, author=c.author, context=context):
+        if not ledger.begin(account, c.comment_id, "reply", text=reply_to_post, author=c.author, context=context,
+                            comment_text=c.text, post_title=c.item_desc):
             res.skipped += 1
             continue
         sleep(pacing.typing_pause_sec(len(reply_to_post), rng=r))

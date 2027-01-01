@@ -841,6 +841,7 @@ MIGRATION_FAILED_RE = re.compile(
 
 MT5_ID_RE = re.compile(r"(?<!\d)(\d{6,10})(?!\d)")
 KNOWN_NON_ACCOUNT_NUMBERS = {"769658"}
+UNKNOWN_LONG_NUMBER_RE = re.compile(r"\s*\d{11,}\s*")      # longer than any MT4/MT5 account: a clip id, a slip ref, ...
 SHEET_GOLD_1_RE = re.compile(r"ชีททอง\s*1", re.IGNORECASE)
 VISION_READ_PREFIX_RE = re.compile(r"^\s*\[GEMINI_VISION_SCREEN_READ\]", re.IGNORECASE)
 THIRD_PARTY_MT5_SERVER_RE = re.compile(
@@ -2344,6 +2345,19 @@ def _plan_lunar_turn_inner(
                 "blocker_code": "exness_pending_3d_approval",
                 "exness_approval_status": "pending_3d",
             },
+        )
+
+    if UNKNOWN_LONG_NUMBER_RE.fullmatch(peer_text) and peer_text.strip() not in {
+        *channel_exness_ids, *KNOWN_NON_ACCOUNT_NUMBERS
+    }:
+        # CEO 2027-01-01 (Q-20270101-0135-9e7d): a number we cannot identify is never guessed at; a person looks.
+        return LunarDecision(
+            action="needs_human",
+            stage="escalate_unknown_number",
+            reason="unknown_long_number",
+            broker=facts.broker or "",
+            intent=facts.intent or "",
+            facts=facts_summary,
         )
 
     latest_mt5 = _extract_mt5_id(peer_text) or (facts.mt5_id if facts.broker and not facts.verified_already else None)

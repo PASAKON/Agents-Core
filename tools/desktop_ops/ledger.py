@@ -54,6 +54,8 @@ CREATE TABLE IF NOT EXISTS actions (
     text_sha    TEXT NOT NULL DEFAULT '',
     attempts    INTEGER NOT NULL DEFAULT 1,
     card_sent_on TEXT NOT NULL DEFAULT '',
+    comment_text TEXT NOT NULL DEFAULT '',
+    post_title  TEXT NOT NULL DEFAULT '',
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL,
     UNIQUE(account, subject, kind)
@@ -152,6 +154,15 @@ class Ledger:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         with self._conn() as c:
             c.executescript(_SCHEMA)
+            have = {str(r[1]) for r in c.execute("PRAGMA table_info(actions)").fetchall()}
+            for col in ("comment_text", "post_title"):      # ledgers made before 2027-01-01 lack both
+                if col in have:
+                    continue
+                try:
+                    c.execute(f"ALTER TABLE actions ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
+                except sqlite3.OperationalError as exc:     # another runner added it first
+                    if "duplicate column" not in str(exc).lower():
+                        raise
 
     @contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
@@ -175,8 +186,12 @@ class Ledger:
         text: str = "",
         author: str = "",
         context: str = "",
+        comment_text: str = "",
+        post_title: str = "",
     ) -> bool:
-        """Write status=sending BEFORE the public action. False = do not act (a row exists)."""
+        """Write status=sending BEFORE the public action. False = do not act (a row exists).
+        `comment_text` is what the viewer wrote and `post_title` the clip's caption: the daily audit shows them,
+        because `context` is only the clip's id."""
         norm, sha = fingerprint(text) if text.strip() else ("", "")
         now = self._now()
         with self._conn() as c:
@@ -189,15 +204,17 @@ class Ledger:
                 if row is None:
                     c.execute(
                         "INSERT INTO actions (account, subject, kind, status, author, context, text,"
-                        " text_norm, text_sha, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                        (account, subject, kind, STATUS_SENDING, author, context, text, norm, sha, now, now),
+                        " text_norm, text_sha, comment_text, post_title, created_at, updated_at)"
+                        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (account, subject, kind, STATUS_SENDING, author, context, text, norm, sha,
+                         comment_text, post_title, now, now),
                     )
                     ok = True
                 elif row[1] == STATUS_RETRY_OK:
                     c.execute(
                         "UPDATE actions SET status=?, text=?, text_norm=?, text_sha=?, author=?, context=?,"
-                        " attempts=attempts+1, updated_at=? WHERE id=?",
-                        (STATUS_SENDING, text, norm, sha, author, context, now, row[0]),
+                        " comment_text=?, post_title=?, attempts=attempts+1, updated_at=? WHERE id=?",
+                        (STATUS_SENDING, text, norm, sha, author, context, comment_text, post_title, now, row[0]),
                     )
                     ok = True
                 else:

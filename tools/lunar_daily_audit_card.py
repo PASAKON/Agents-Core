@@ -497,7 +497,7 @@ def load_bl_dm_threads(channel: str, db_path: Path, *, since: datetime, now: dat
                 extra_sel.append(col)
         sel_sql = "SELECT direction, text, ts, first_message" + (
             (", " + ", ".join(extra_sel)) if extra_sel else ""
-        ) + " FROM messages WHERE conversation_id = ? ORDER BY ts ASC LIMIT 24"
+        ) + " FROM messages WHERE conversation_id = ? ORDER BY ts DESC, id DESC LIMIT 24"
         esc_users: set[str] = set()
         if "escalations" in tables:
             for er in conn.execute("SELECT DISTINCT user_handle FROM escalations").fetchall():
@@ -510,7 +510,7 @@ def load_bl_dm_threads(channel: str, db_path: Path, *, since: datetime, now: dat
         for c in convs:
             cid = int(c["id"])
             handle = str(c["user_handle"] or "")
-            msgs = conn.execute(sel_sql, (cid,)).fetchall()
+            msgs = conn.execute(sel_sql, (cid,)).fetchall()[::-1]      # the NEWEST 24, oldest first
             if not msgs:
                 continue
             bubbles: list[dict[str, Any]] = []
@@ -675,9 +675,9 @@ def load_care_threads(
             q_sql = (
                 "SELECT customer_id, text, received_at"
                 + (", " + ", ".join(extra_q) if extra_q else "")
-                + " FROM care_queue WHERE received_at >= ? ORDER BY received_at ASC LIMIT 200"
+                + " FROM care_queue WHERE received_at >= ? ORDER BY received_at DESC LIMIT 200"
             )
-            for r in conn.execute(q_sql, (_iso_utc(since),)).fetchall():
+            for r in conn.execute(q_sql, (_iso_utc(since),)).fetchall()[::-1]:
                 cid_s = str(r["customer_id"])
                 txt = redact_pii(r["text"])
                 if txt:
@@ -695,9 +695,9 @@ def load_care_threads(
             extra_o = ", recipient_display_name" if "recipient_display_name" in o_cols else ""
             for r in conn.execute(
                 f"SELECT recipient_id, payload_json, sent_at, created_at{extra_o} FROM care_outbox "
-                "WHERE created_at >= ? ORDER BY created_at ASC LIMIT 200",
+                "WHERE created_at >= ? ORDER BY created_at DESC LIMIT 200",
                 (_iso_utc(since),),
-            ).fetchall():
+            ).fetchall()[::-1]:
                 cid_s = str(r["recipient_id"])
                 if extra_o and r["recipient_display_name"]:
                     name_to_cids[_norm_name_key(r["recipient_display_name"])].add(cid_s)
@@ -724,9 +724,9 @@ def load_care_threads(
                 continue
             sel = [cid_col, role_col, txt_col, ts_col] + ([name_col] if name_col else [])
             for mr in conn.execute(
-                f"SELECT {', '.join(sel)} FROM {tbl_name} WHERE {ts_col} >= ? ORDER BY {ts_col} ASC LIMIT 300",
+                f"SELECT {', '.join(sel)} FROM {tbl_name} WHERE {ts_col} >= ? ORDER BY {ts_col} DESC LIMIT 300",
                 (_iso_utc(since),),
-            ).fetchall():
+            ).fetchall()[::-1]:
                 cid_s = str(mr[cid_col] or "").strip()
                 if not cid_s:
                     continue
@@ -844,7 +844,9 @@ def load_comment_ledger_replies(
         ).fetchall()
         for r in rows:
             rd = dict(r)
-            viewer_raw = str(rd.get("comment_text") or rd.get("context") or "").strip()
+            # `context` is the clip's id, never the viewer's words: on 2027-01-01 a card showed the CEO a clip id as
+            # the customer's comment. A row without comment_text cannot be judged, so it is not sampled.
+            viewer_raw = str(rd.get("comment_text") or "").strip()
             reply_raw = str(rd.get("text") or "").strip()
             if not viewer_raw or not reply_raw:
                 continue
@@ -852,7 +854,7 @@ def load_comment_ledger_replies(
             ts_iso = _iso_utc(ts_dt)
             viewer_txt = redact_pii(viewer_raw)
             reply_txt = redact_pii(reply_raw)
-            post_title = redact_pii(rd.get("post_title") or (rd.get("context") if rd.get("comment_text") else "") or "")[:120]
+            post_title = redact_pii(rd.get("post_title") or rd.get("context") or "")[:120]
             author = redact_pii(rd.get("author") or "")[:60]
             subj = str(rd.get("subject") or "").strip()
             if not subj:
