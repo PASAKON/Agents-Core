@@ -29,7 +29,10 @@ from urllib.parse import parse_qs, urlsplit
 
 from lib.roles import c_level_roles  # noqa: E402
 from tools.g2_transcribe import (  # noqa: E402
+    SLIDES_MODES,
+    is_youtube_url,
     load_config as load_transcribe_config,
+    normalize_slides_mode,
     validate_transcribe_clip,
     validate_transcribe_url,
 )
@@ -111,6 +114,7 @@ def check(job: dict) -> dict:
     if job.get("by") not in ROLES:
         raise ValueError(f"by must be one of {ROLES}")
     jtype = str(job.get("type") or ("transcribe" if job.get("url") else "breakdown"))
+    slides = normalize_slides_mode(job.get("slides"))
     if jtype == "transcribe":
         has_url = bool(str(job.get("url") or "").strip())
         has_clip = bool(str(job.get("clip") or "").strip())
@@ -119,6 +123,8 @@ def check(job: dict) -> dict:
         if not has_url and not has_clip:
             raise ValueError("transcribe jobs require --url or --clip")
         if has_clip:
+            if slides != "off":
+                raise ValueError("--slides is only supported for YouTube URLs (youtube.com / youtu.be)")
             safe_clip = validate_transcribe_clip(str(job.get("clip") or ""))
             name = str(job.get("name") or re.sub(r"[^A-Za-z0-9._-]+", "-", safe_clip.stem).strip("-._")[:60])
             if not NAME.fullmatch(name):
@@ -126,12 +132,19 @@ def check(job: dict) -> dict:
             return {"type": "transcribe", "clip": str(safe_clip), "name": name, "by": job["by"]}
         cfg = load_transcribe_config()
         safe_url = validate_transcribe_url(str(job.get("url") or ""), cfg["allowed_domains"])
+        if slides != "off" and not is_youtube_url(safe_url):
+            raise ValueError("--slides is only supported for YouTube URLs (youtube.com / youtu.be)")
         name = str(job.get("name") or _name_from_url(safe_url))
         if not NAME.fullmatch(name):
             raise ValueError(f"bad name {name!r}: use letters, digits, '-', '_' or '.'")
-        return {"type": "transcribe", "url": safe_url, "name": name, "by": job["by"]}
+        result = {"type": "transcribe", "url": safe_url, "name": name, "by": job["by"]}
+        if slides != "off":
+            result["slides"] = slides
+        return result
     if jtype != "breakdown":
         raise ValueError(f"unknown job type {jtype!r}")
+    if slides != "off":
+        raise ValueError("--slides is only supported for YouTube URLs (youtube.com / youtu.be)")
     if job.get("url"):
         raise ValueError("breakdown jobs take --clip, not --url")
 
@@ -169,8 +182,12 @@ def command(job: dict) -> list[str]:
         if job.get("clip"):
             return [sys.executable, str(REPO / "tools" / "g2_transcribe.py"),
                     "--clip", job["clip"], "--out", out, "--name", job["name"]]
-        return [sys.executable, str(REPO / "tools" / "g2_transcribe.py"),
-                "--url", job["url"], "--out", out, "--name", job["name"]]
+        cmd = [sys.executable, str(REPO / "tools" / "g2_transcribe.py"),
+               "--url", job["url"], "--out", out, "--name", job["name"]]
+        slides_mode = normalize_slides_mode(job.get("slides"))
+        if slides_mode != "off":
+            cmd += ["--slides", slides_mode]
+        return cmd
     cmd = [sys.executable, str(REPO / "tools" / "video_breakdown_g2.py"), job["clip"], "--out", str(WORK / job["name"]),
            "--clip-id", job["name"], "--channel", job["channel"], "--local"]
     pull = find_pull(job["video_id"])
@@ -275,6 +292,14 @@ def main(argv: list[str] | None = None) -> int:
     a.add_argument("--video-id", default="")
     a.add_argument("--speech", action="store_true", help="also write down the speech (very slow on Contabo)")
     a.add_argument("--text", action="store_true", help="also read on-screen text (slow, about half right; the sheets are better)")
+    a.add_argument(
+        "--slides",
+        nargs="?",
+        const="auto",
+        default="off",
+        choices=SLIDES_MODES,
+        help="YouTube-only 2-stage slide extraction: auto (4-frame probe -> conditional slide extract) or force (YouTube-only, bypass probe)",
+    )
     sub.add_parser("status")
     r = sub.add_parser("run")
     r.add_argument("--loop", action="store_true")

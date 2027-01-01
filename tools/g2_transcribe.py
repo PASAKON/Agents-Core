@@ -30,7 +30,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 from urllib.parse import urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -42,6 +42,8 @@ DEFAULT_TRIGGERS_CONFIG_PATH = Path(
     os.environ.get("KNOWLEDGE_VISUAL_TRIGGERS_CONFIG", str(REPO_ROOT / "config" / "knowledge-visual-triggers.yaml"))
 )
 DEFAULT_ALLOWED_DOMAINS = ("youtube.com", "youtu.be", "tiktok.com")
+DEFAULT_YOUTUBE_SLIDE_HOSTS = ("youtube.com", "youtu.be")
+SLIDES_MODES = ("off", "auto", "force")
 ALLOWED_VIDEO_EXTENSIONS = (".mp4", ".mov", ".webm", ".mkv")
 DEFAULT_CLIP_ROOTS = (
     Path("/opt/MoonieXHQ/Work"),
@@ -62,6 +64,109 @@ def default_clip_roots() -> list[Path]:
     return list(DEFAULT_CLIP_ROOTS)
 
 
+def _default_youtube_slides_config() -> dict[str, Any]:
+    return {
+        "allowed_hosts": list(DEFAULT_YOUTUBE_SLIDE_HOSTS),
+        "probe_fractions": [0.15, 0.40, 0.65, 0.85],
+        "min_duration_s": 20.0,
+        "probe_width": 320,
+        "probe_min_flat_block_ratio": 0.40,
+        "probe_min_sharp_edge_ratio": 0.022,
+        "probe_min_matching_frames": 2,
+        "sample_fps": 0.5,
+        "scene_threshold": 0.08,
+        "min_slide_gap_s": 4.0,
+        "dhash_roi_x_frac": [0.04, 0.78],
+        "dhash_roi_y_frac": [0.04, 0.88],
+        "dhash_min_hamming": 7,
+        "dhash_history_window": 3,
+        "max_slides_per_video": 20,
+    }
+
+
+def _parse_frac_pair(raw: Any, default: list[float]) -> list[float]:
+    if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+        return list(default)
+    lo = max(0.0, min(1.0, float(raw[0])))
+    hi = max(0.0, min(1.0, float(raw[1])))
+    if hi <= lo:
+        return list(default)
+    return [lo, hi]
+
+
+def _parse_youtube_slides_config(raw: Any) -> dict[str, Any]:
+    cfg = _default_youtube_slides_config()
+    if not isinstance(raw, dict):
+        return cfg
+    hosts = [str(h).strip().lower().lstrip(".").rstrip(".") for h in (raw.get("allowed_hosts") or []) if str(h).strip()]
+    if hosts:
+        cfg["allowed_hosts"] = hosts
+    fracs = [max(0.0, min(0.99, float(x))) for x in (raw.get("probe_fractions") or [])]
+    if fracs:
+        cfg["probe_fractions"] = fracs
+    if raw.get("min_duration_s") is not None:
+        cfg["min_duration_s"] = max(0.0, float(raw["min_duration_s"]))
+    if raw.get("probe_width") is not None:
+        cfg["probe_width"] = max(64, int(raw["probe_width"]))
+    if raw.get("probe_min_flat_block_ratio") is not None:
+        cfg["probe_min_flat_block_ratio"] = max(0.0, min(1.0, float(raw["probe_min_flat_block_ratio"])))
+    if raw.get("probe_min_sharp_edge_ratio") is not None:
+        cfg["probe_min_sharp_edge_ratio"] = max(0.0, min(1.0, float(raw["probe_min_sharp_edge_ratio"])))
+    if raw.get("probe_min_matching_frames") is not None:
+        cfg["probe_min_matching_frames"] = max(1, int(raw["probe_min_matching_frames"]))
+    if raw.get("sample_fps") is not None:
+        cfg["sample_fps"] = max(0.01, float(raw["sample_fps"]))
+    if raw.get("scene_threshold") is not None:
+        cfg["scene_threshold"] = max(0.0, min(1.0, float(raw["scene_threshold"])))
+    if raw.get("min_slide_gap_s") is not None:
+        cfg["min_slide_gap_s"] = max(0.0, float(raw["min_slide_gap_s"]))
+    cfg["dhash_roi_x_frac"] = _parse_frac_pair(raw.get("dhash_roi_x_frac"), cfg["dhash_roi_x_frac"])
+    cfg["dhash_roi_y_frac"] = _parse_frac_pair(raw.get("dhash_roi_y_frac"), cfg["dhash_roi_y_frac"])
+    if raw.get("dhash_min_hamming") is not None:
+        cfg["dhash_min_hamming"] = max(0, min(64, int(raw["dhash_min_hamming"])))
+    if raw.get("dhash_history_window") is not None:
+        cfg["dhash_history_window"] = max(1, int(raw["dhash_history_window"]))
+    if raw.get("max_slides_per_video") is not None:
+        cfg["max_slides_per_video"] = max(1, int(raw["max_slides_per_video"]))
+    return cfg
+
+
+def normalize_slides_mode(value: Any) -> str:
+    """Normalize --slides flag to one of: 'off', 'auto', 'force'."""
+    if value is True:
+        return "auto"
+    if value is False or value is None:
+        return "off"
+    text = str(value).strip().lower()
+    if text == "":
+        return "off"
+    if text == "true":
+        return "auto"
+    if text == "false":
+        return "off"
+    if text not in SLIDES_MODES:
+        raise ValueError(f"invalid --slides mode {value!r}; expected one of {', '.join(SLIDES_MODES)}")
+    return text
+
+
+def is_youtube_url(url: str, allowed_hosts: Sequence[str] = DEFAULT_YOUTUBE_SLIDE_HOSTS) -> bool:
+    """Return True only when url's hostname matches an allowed YouTube host (exact or subdomain)."""
+    u = (url or "").strip()
+    if not u or any(ch.isspace() or ord(ch) < 32 for ch in u):
+        return False
+    try:
+        parsed = urlsplit(u)
+    except ValueError:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    norm_hosts = tuple(str(h).strip().lower().lstrip(".").rstrip(".") for h in allowed_hosts if str(h).strip())
+    return any(host == h or host.endswith("." + h) for h in norm_hosts)
+
+
 def load_visual_triggers_config(path: Path | None = None) -> dict[str, Any]:
     """Load config/knowledge-visual-triggers.yaml (phrases and caps live in YAML only)."""
     cfg_path = path or DEFAULT_TRIGGERS_CONFIG_PATH
@@ -73,6 +178,7 @@ def load_visual_triggers_config(path: Path | None = None) -> dict[str, Any]:
             "frame_offsets_s": [0.5, 2.0],
             "merge_window_s": 10.0,
             "max_frames_per_video": 6,
+            "youtube_slides": _default_youtube_slides_config(),
         }
     import yaml
 
@@ -91,6 +197,7 @@ def load_visual_triggers_config(path: Path | None = None) -> dict[str, Any]:
         "frame_offsets_s": offsets,
         "merge_window_s": merge_window,
         "max_frames_per_video": max_frames,
+        "youtube_slides": _parse_youtube_slides_config(raw.get("youtube_slides")),
     }
 
 
@@ -303,6 +410,339 @@ def extract_trigger_frames(
             extracted_paths.append(out_path)
 
     return extracted_paths, {**plan, "frames": frame_records, "frame_count": len(extracted_paths)}
+
+
+def score_slide_like_frame(image_path: Path, yt_cfg: dict[str, Any]) -> dict[str, Any]:
+    """Score whether a frame looks like a slide/chart/IDE screen (flat canvas + crisp edges)."""
+    from PIL import Image
+
+    probe_width = max(64, int(yt_cfg.get("probe_width") or 320))
+    min_flat = float(yt_cfg.get("probe_min_flat_block_ratio") if yt_cfg.get("probe_min_flat_block_ratio") is not None else 0.40)
+    min_sharp = float(yt_cfg.get("probe_min_sharp_edge_ratio") if yt_cfg.get("probe_min_sharp_edge_ratio") is not None else 0.022)
+
+    with Image.open(image_path) as im:
+        gray = im.convert("L")
+        w, h = gray.size
+        target_w = probe_width
+        target_h = max(64, round(h * target_w / max(1, w)))
+        if (w, h) != (target_w, target_h):
+            gray = gray.resize((target_w, target_h), Image.Resampling.BILINEAR)
+        data = gray.tobytes()
+
+    bw = target_w // 8
+    bh = target_h // 8
+    total_blocks = bw * bh
+    flat_blocks = 0
+    for by in range(bh):
+        row_start = by * 8
+        for bx in range(bw):
+            x0 = bx * 8
+            bmin = 255
+            bmax = 0
+            for dy in range(8):
+                base = (row_start + dy) * target_w + x0
+                chunk = data[base : base + 8]
+                cmin = min(chunk)
+                cmax = max(chunk)
+                if cmin < bmin:
+                    bmin = cmin
+                if cmax > bmax:
+                    bmax = cmax
+            if (bmax - bmin) <= 12:
+                flat_blocks += 1
+    flat_block_ratio = flat_blocks / float(max(1, total_blocks))
+
+    sharp_edges = 0
+    total_pairs = target_h * (target_w - 1) + (target_h - 1) * target_w
+    for y in range(target_h):
+        base = y * target_w
+        row = data[base : base + target_w]
+        for x in range(target_w - 1):
+            if abs(row[x + 1] - row[x]) >= 28:
+                sharp_edges += 1
+        if y < target_h - 1:
+            next_base = base + target_w
+            next_row = data[next_base : next_base + target_w]
+            for x in range(target_w):
+                if abs(next_row[x] - row[x]) >= 28:
+                    sharp_edges += 1
+    sharp_edge_ratio = sharp_edges / float(max(1, total_pairs))
+
+    is_slide = (flat_block_ratio >= min_flat) and (sharp_edge_ratio >= min_sharp)
+    return {
+        "flat_block_ratio": round(flat_block_ratio, 4),
+        "sharp_edge_ratio": round(sharp_edge_ratio, 4),
+        "is_slide": bool(is_slide),
+    }
+
+
+def compute_roi_dhash(
+    image_path: Path,
+    roi_x: tuple[float, float] = (0.04, 0.78),
+    roi_y: tuple[float, float] = (0.04, 0.88),
+) -> int:
+    """Compute a 64-bit horizontal dHash inside the slide ROI (excludes corner webcam PiP zones)."""
+    from PIL import Image
+
+    with Image.open(image_path) as im:
+        gray = im.convert("L")
+        w, h = gray.size
+        x0 = max(0, min(w - 1, int(w * float(roi_x[0]))))
+        y0 = max(0, min(h - 1, int(h * float(roi_y[0]))))
+        x1 = min(w, max(x0 + 9, int(w * float(roi_x[1]))))
+        y1 = min(h, max(y0 + 8, int(h * float(roi_y[1]))))
+        cropped = gray.crop((x0, y0, x1, y1)).resize((9, 8), Image.Resampling.BILINEAR)
+        raw = cropped.tobytes()
+
+    val = 0
+    bit = 0
+    for y in range(8):
+        base = y * 9
+        for x in range(8):
+            if raw[base + x + 1] > raw[base + x]:
+                val |= 1 << bit
+            bit += 1
+    return val
+
+
+def hamming_distance_64(a: int, b: int) -> int:
+    """Return Hamming distance between two 64-bit dHash integers."""
+    return ((int(a) ^ int(b)) & ((1 << 64) - 1)).bit_count()
+
+
+def probe_youtube_slides(
+    video_path: Path,
+    out_dir: Path,
+    *,
+    duration_s: float | None,
+    yt_cfg: dict[str, Any],
+    slides_mode: str = "auto",
+    frame_runner: Callable[..., Any] = subprocess.run,
+    timeout_s: int = 60,
+) -> dict[str, Any]:
+    """Stage 1: extract low-res probe frames across a YouTube video to check if slides are present."""
+    mode = normalize_slides_mode(slides_mode)
+    if mode == "force":
+        return {
+            "mode": mode,
+            "status": "forced",
+            "detected": True,
+            "reason": "forced",
+            "probe_frames": [],
+            "matching_count": 0,
+        }
+    if duration_s is None:
+        return {
+            "mode": mode,
+            "status": "skipped_no_duration",
+            "detected": False,
+            "reason": "duration_unknown",
+            "probe_frames": [],
+            "matching_count": 0,
+        }
+    dur = float(duration_s)
+    min_dur = float(yt_cfg.get("min_duration_s") if yt_cfg.get("min_duration_s") is not None else 20.0)
+    if dur < min_dur:
+        return {
+            "mode": mode,
+            "status": "skipped_short",
+            "detected": False,
+            "reason": "duration_below_min",
+            "duration_s": round(dur, 3),
+            "probe_frames": [],
+            "matching_count": 0,
+        }
+
+    probe_width = max(64, int(yt_cfg.get("probe_width") or 320))
+    fractions = [float(f) for f in (yt_cfg.get("probe_fractions") or [0.15, 0.40, 0.65, 0.85])]
+    min_matches = max(1, int(yt_cfg.get("probe_min_matching_frames") or 2))
+    dur_limit = max(0.0, dur - 0.05) if dur > 0.1 else max(0.0, dur)
+    probe_dir = out_dir / "_slide_probe"
+    probe_dir.mkdir(parents=True, exist_ok=True)
+    probe_records: list[dict[str, Any]] = []
+    matching_count = 0
+    try:
+        for idx, frac in enumerate(fractions, start=1):
+            ts = round(min(dur_limit, max(0.0, dur * frac)), 3)
+            probe_jpg = probe_dir / f"probe_{idx:02d}.jpg"
+            cmd = [
+                "ffmpeg", "-v", "error", "-nostdin", "-threads", "1",
+                "-ss", f"{ts:.3f}",
+                "-i", str(video_path),
+                "-frames:v", "1",
+                "-vf", f"scale={probe_width}:-2",
+                "-q:v", "4", "-y", str(probe_jpg),
+            ]
+            try:
+                proc = frame_runner(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
+                ok = proc.returncode == 0 and probe_jpg.is_file()
+                err = "" if ok else (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()[:200]
+            except (OSError, subprocess.SubprocessError) as exc:
+                ok = False
+                err = f"{type(exc).__name__}: {exc}"[:200]
+            rec: dict[str, Any] = {"index": idx, "fraction": frac, "timestamp_s": ts, "ok": ok}
+            if ok:
+                score = score_slide_like_frame(probe_jpg, yt_cfg)
+                rec.update(score)
+                if score["is_slide"]:
+                    matching_count += 1
+            else:
+                rec["is_slide"] = False
+                rec["error"] = err
+            probe_records.append(rec)
+    finally:
+        shutil.rmtree(probe_dir, ignore_errors=True)
+
+    detected = matching_count >= min_matches
+    return {
+        "mode": mode,
+        "status": "slides_detected" if detected else "no_slides",
+        "detected": detected,
+        "reason": "probe_matched" if detected else "probe_no_slides",
+        "duration_s": round(dur, 3),
+        "probe_min_matching_frames": min_matches,
+        "matching_count": matching_count,
+        "probe_frames": probe_records,
+    }
+
+
+_SHOWINFO_PTS_RE = re.compile(r"pts_time:([0-9]+(?:\.[0-9]+)?)")
+
+
+def extract_youtube_slides(
+    video_path: Path,
+    out_dir: Path,
+    *,
+    duration_s: float | None,
+    yt_cfg: dict[str, Any],
+    slides_mode: str = "auto",
+    frame_runner: Callable[..., Any] = subprocess.run,
+    cand_timeout_s: int = 600,
+    cut_timeout_s: int = 60,
+) -> tuple[list[Path], dict[str, Any]]:
+    """Stage 2: single-pass scene candidate scan + slide filter + ROI dHash dedup + full-res cuts."""
+    mode = normalize_slides_mode(slides_mode)
+    probe_width = max(64, int(yt_cfg.get("probe_width") or 320))
+    sample_fps = max(0.01, float(yt_cfg.get("sample_fps") or 0.5))
+    scene_threshold = max(0.0, float(yt_cfg.get("scene_threshold") if yt_cfg.get("scene_threshold") is not None else 0.08))
+    min_slide_gap_s = max(0.0, float(yt_cfg.get("min_slide_gap_s") if yt_cfg.get("min_slide_gap_s") is not None else 4.0))
+    roi_x_list = yt_cfg.get("dhash_roi_x_frac") or [0.04, 0.78]
+    roi_y_list = yt_cfg.get("dhash_roi_y_frac") or [0.04, 0.88]
+    roi_x = (float(roi_x_list[0]), float(roi_x_list[1]))
+    roi_y = (float(roi_y_list[0]), float(roi_y_list[1]))
+    min_hamming = max(0, int(yt_cfg.get("dhash_min_hamming") if yt_cfg.get("dhash_min_hamming") is not None else 7))
+    history_window = max(1, int(yt_cfg.get("dhash_history_window") or 3))
+    max_slides = max(1, int(yt_cfg.get("max_slides_per_video") or 20))
+    dur_limit: float | None = None
+    if duration_s is not None and float(duration_s) >= 0.0:
+        d = float(duration_s)
+        dur_limit = round(max(0.0, d - 0.05), 3) if d > 0.1 else round(d, 3)
+
+    cand_dir = out_dir / "_slide_cands"
+    cand_dir.mkdir(parents=True, exist_ok=True)
+    selected: list[dict[str, Any]] = []
+    recent_hashes: list[int] = []
+    candidate_count = 0
+    skipped_min_gap = 0
+    skipped_non_slide = 0
+    skipped_duplicate = 0
+    capped = False
+    scan_error = ""
+    try:
+        scan_cmd = [
+            "ffmpeg", "-v", "info", "-nostdin", "-threads", "1",
+            "-i", str(video_path),
+            "-vf", f"fps={sample_fps},scale={probe_width}:-2,select='eq(n,0)+gt(scene,{scene_threshold})',showinfo",
+            "-vsync", "vfr", "-q:v", "4", str(cand_dir / "cand_%04d.jpg"),
+        ]
+        try:
+            proc = frame_runner(scan_cmd, capture_output=True, text=True, timeout=cand_timeout_s, check=False)
+            if proc.returncode != 0:
+                scan_error = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()[:200]
+            stderr_text = proc.stderr or ""
+        except (OSError, subprocess.SubprocessError) as exc:
+            stderr_text = ""
+            scan_error = f"{type(exc).__name__}: {exc}"[:200]
+
+        pts_times = [float(m.group(1)) for m in _SHOWINFO_PTS_RE.finditer(stderr_text)]
+        cand_paths = sorted(cand_dir.glob("cand_*.jpg"))
+        candidate_count = len(cand_paths)
+        for idx, cand_path in enumerate(cand_paths):
+            ts = pts_times[idx] if idx < len(pts_times) else (idx / sample_fps)
+            ts = max(0.0, ts)
+            if dur_limit is not None:
+                ts = min(ts, dur_limit)
+            ts = round(ts, 3)
+            if selected and (ts - selected[-1]["timestamp_s"]) < min_slide_gap_s:
+                skipped_min_gap += 1
+                continue
+            score = score_slide_like_frame(cand_path, yt_cfg)
+            if mode == "auto" and not score["is_slide"]:
+                skipped_non_slide += 1
+                continue
+            dhash_val = compute_roi_dhash(cand_path, roi_x, roi_y)
+            if any(hamming_distance_64(dhash_val, prev) < min_hamming for prev in recent_hashes[-history_window:]):
+                skipped_duplicate += 1
+                continue
+            if len(selected) >= max_slides:
+                capped = True
+                break
+            slide_idx = len(selected) + 1
+            ms = int(round(ts * 1000))
+            filename = f"slide_{slide_idx:02d}_{ms:07d}ms.jpg"
+            selected.append({
+                "index": slide_idx,
+                "timestamp_s": ts,
+                "filename": filename,
+                "dhash": f"{dhash_val:016x}",
+                "flat_block_ratio": score["flat_block_ratio"],
+                "sharp_edge_ratio": score["sharp_edge_ratio"],
+                "is_slide": score["is_slide"],
+            })
+            recent_hashes.append(dhash_val)
+    finally:
+        shutil.rmtree(cand_dir, ignore_errors=True)
+
+    extracted_paths: list[Path] = []
+    slide_records: list[dict[str, Any]] = []
+    if selected:
+        slides_dir = out_dir / "slides"
+        slides_dir.mkdir(parents=True, exist_ok=True)
+        for item in selected:
+            out_path = slides_dir / str(item["filename"])
+            cut_cmd = [
+                "ffmpeg", "-v", "error", "-nostdin", "-threads", "1",
+                "-ss", f"{float(item['timestamp_s']):.3f}",
+                "-i", str(video_path),
+                "-frames:v", "1", "-q:v", "3", "-y", str(out_path),
+            ]
+            try:
+                proc = frame_runner(cut_cmd, capture_output=True, text=True, timeout=cut_timeout_s, check=False)
+                ok = proc.returncode == 0 and out_path.is_file()
+                err = "" if ok else (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()[:200]
+            except (OSError, subprocess.SubprocessError) as exc:
+                ok = False
+                err = f"{type(exc).__name__}: {exc}"[:200]
+            rec = {**item, "path": str(out_path), "ok": ok, "error": err}
+            slide_records.append(rec)
+            if ok:
+                extracted_paths.append(out_path)
+
+    return extracted_paths, {
+        "candidate_count": candidate_count,
+        "skipped_min_gap": skipped_min_gap,
+        "skipped_non_slide": skipped_non_slide,
+        "skipped_duplicate": skipped_duplicate,
+        "capped": capped,
+        "dhash_min_hamming": min_hamming,
+        "dhash_history_window": history_window,
+        "dhash_roi_x_frac": list(roi_x),
+        "dhash_roi_y_frac": list(roi_y),
+        "max_slides_per_video": max_slides,
+        "scan_error": scan_error,
+        "slides": slide_records,
+        "slide_count": len(extracted_paths),
+    }
 
 
 def probe_video_duration_s(video_path: Path, *, runner: Callable[..., Any] = subprocess.run) -> float | None:
@@ -547,6 +987,14 @@ def render_transcript_md(meta: dict[str, Any], segs: list[dict[str, Any]]) -> st
                 lines.append(f"- frame `[{_fmt_ts(fr.get('timestamp_s', 0.0))}]` `{fr.get('filename')}` ({ph})")
         for wm in visual.get("weak_markers") or []:
             lines.append(f"- marker `[{_fmt_ts(wm.get('timestamp_s', 0.0))}]` `{wm.get('word')}` (0 frames)")
+    yt_slides = meta.get("youtube_slides") if isinstance(meta.get("youtube_slides"), dict) else None
+    if yt_slides and yt_slides.get("slides"):
+        lines += ["", "## YouTube Slides", ""]
+        for sl in yt_slides.get("slides") or []:
+            if sl.get("ok"):
+                lines.append(
+                    f"- slide [{_fmt_ts(sl.get('timestamp_s', 0.0))}] `{sl.get('filename')}` (dhash=`{sl.get('dhash')}`)"
+                )
     return "\n".join(lines) + "\n"
 
 
@@ -690,6 +1138,7 @@ def run_transcribe_job(
     probe_fn: Callable[[Path], float | None] | None = None,
     rest_mod: Any | None = None,
     now_utc: dt.datetime | None = None,
+    slides_mode: str = "off",
 ) -> dict[str, Any]:
     """Run the complete host-side transcribe pipeline safely (URL or safe local --clip)."""
     has_url = bool((url or "").strip())
@@ -697,8 +1146,18 @@ def run_transcribe_job(
     if has_url == has_clip:
         raise ValueError("specify exactly one of --url or --clip")
 
+    mode = normalize_slides_mode(slides_mode)
     cfg = load_config(config_path)
     triggers_cfg = load_visual_triggers_config(triggers_config_path)
+    yt_cfg = triggers_cfg.get("youtube_slides") if isinstance(triggers_cfg.get("youtube_slides"), dict) else _default_youtube_slides_config()
+    allowed_yt_hosts = tuple(yt_cfg.get("allowed_hosts") or DEFAULT_YOUTUBE_SLIDE_HOSTS)
+
+    safe_url = ""
+    if has_url:
+        safe_url = validate_transcribe_url(url, cfg["allowed_domains"])
+    if mode == "force" and (not has_url or not is_youtube_url(safe_url, allowed_yt_hosts)):
+        raise ValueError("--slides force requires a YouTube URL (youtube.com / youtu.be)")
+
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     dl_dir = out_dir / "dl"
@@ -708,11 +1167,9 @@ def run_transcribe_job(
     # 1. Free-disk guard BEFORE downloading/processing anything.
     free_gb = check_free_disk_gb(out_dir, min_free_gb=float(cfg["min_free_gb"]))
 
-    safe_url = ""
     input_mode = "clip" if has_clip else "url"
     dl_res: dict[str, Any] = {}
     if has_url:
-        safe_url = validate_transcribe_url(url, cfg["allowed_domains"])
         # 2. Download via lib/video_grab.py into this job's dedicated dl/ folder.
         dl_dir.mkdir(parents=True, exist_ok=True)
         if grab_fn is None:
@@ -733,6 +1190,7 @@ def run_transcribe_job(
     transcript_md = out_dir / "transcript.md"
     meta_json = out_dir / "meta.json"
     frames_manifest_json = out_dir / "frames_manifest.json"
+    slides_manifest_json = out_dir / "slides_manifest.json"
     subs_res = None
     if has_url:
         if subs_fn is None:
@@ -784,7 +1242,7 @@ def run_transcribe_job(
     )
     if duration_s is None and probe_fn is not None:
         duration_s = probe_fn(video_path)
-    elif duration_s is None and has_clip:
+    elif duration_s is None and (has_clip or mode != "off"):
         duration_s = probe_video_duration_s(video_path, runner=frame_runner)
 
     trigger_plan = plan_visual_triggers(segs, duration_s=duration_s, triggers_cfg=triggers_cfg)
@@ -795,6 +1253,56 @@ def run_transcribe_job(
         frames_manifest_json.write_text(json.dumps(frames_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         upload_files.append(frames_manifest_json)
     upload_files.extend(extracted_frames)
+
+    # 4b. YouTube-only 2-stage slide probe + deduplicated keyframe extraction (#205).
+    youtube_slides: dict[str, Any] | None = None
+    slide_paths: list[Path] = []
+    if mode != "off":
+        if not has_url or not is_youtube_url(safe_url, allowed_yt_hosts):
+            youtube_slides = {
+                "mode": mode,
+                "status": "skipped_non_youtube",
+                "detected": False,
+                "reason": "non_youtube_url",
+                "probe_frames": [],
+                "matching_count": 0,
+                "slides": [],
+                "slide_count": 0,
+            }
+        else:
+            probe_res = probe_youtube_slides(
+                video_path,
+                out_dir,
+                duration_s=duration_s,
+                yt_cfg=yt_cfg,
+                slides_mode=mode,
+                frame_runner=frame_runner,
+            )
+            if probe_res.get("detected") or mode == "force":
+                slide_paths, stage2_res = extract_youtube_slides(
+                    video_path,
+                    out_dir,
+                    duration_s=duration_s,
+                    yt_cfg=yt_cfg,
+                    slides_mode=mode,
+                    frame_runner=frame_runner,
+                )
+                youtube_slides = {
+                    **probe_res,
+                    **stage2_res,
+                    "status": "extracted" if slide_paths else "no_unique_slides",
+                }
+            else:
+                youtube_slides = {
+                    **probe_res,
+                    "slides": [],
+                    "slide_count": 0,
+                }
+        slides_manifest_json.write_text(json.dumps(youtube_slides, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        upload_files.append(slides_manifest_json)
+        upload_files.extend(slide_paths)
+
+    slide_frame_count = int(youtube_slides.get("slide_count") or 0) if youtube_slides is not None else 0
 
     # 5. Write meta.json + transcript.md.
     ref_now = now_utc or dt.datetime.now(dt.timezone.utc)
@@ -819,6 +1327,8 @@ def run_transcribe_job(
         "visual_frame_count": int(frames_manifest.get("frame_count") or 0),
         "weak_marker_count": int(frames_manifest.get("weak_marker_count") or 0),
         "visual_triggers": frames_manifest,
+        "slide_frame_count": slide_frame_count,
+        "youtube_slides": youtube_slides,
         "free_disk_gb_before": round(free_gb, 2),
         "created_at_utc": ref_now.isoformat(timespec="seconds").replace("+00:00", "Z"),
     }
@@ -859,6 +1369,8 @@ def run_transcribe_job(
         "seg_count": len(segs),
         "visual_frame_count": int(frames_manifest.get("frame_count") or 0),
         "weak_marker_count": int(frames_manifest.get("weak_marker_count") or 0),
+        "slide_frame_count": slide_frame_count,
+        "youtube_slides": youtube_slides,
     }
 
 
@@ -870,6 +1382,14 @@ def _cli(argv: list[str] | None = None) -> int:
     ap.add_argument("--name", required=True, help="Safe job name prefix")
     ap.add_argument("--config", type=Path, default=None, help="Override config/video-transcripts.yaml")
     ap.add_argument("--triggers-config", type=Path, default=None, help="Override config/knowledge-visual-triggers.yaml")
+    ap.add_argument(
+        "--slides",
+        nargs="?",
+        const="auto",
+        default="off",
+        choices=SLIDES_MODES,
+        help="YouTube-only 2-stage slide extraction: auto (4-frame probe -> conditional slide extract) or force (YouTube-only, bypass probe)",
+    )
     args = ap.parse_args(argv)
     try:
         res = run_transcribe_job(
@@ -879,6 +1399,7 @@ def _cli(argv: list[str] | None = None) -> int:
             name=args.name,
             config_path=args.config,
             triggers_config_path=args.triggers_config,
+            slides_mode=args.slides,
         )
     except Exception as exc:
         print(f"FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
