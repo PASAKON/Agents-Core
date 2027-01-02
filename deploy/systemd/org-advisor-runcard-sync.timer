@@ -1,0 +1,11 @@
+[Unit]
+Description=D010 Phase 1A RunCard projection 60s fallback sync timer
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=60s
+AccuracySec=10s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
