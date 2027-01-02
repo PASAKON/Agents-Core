@@ -969,3 +969,205 @@ def test_main_starts_and_logs_box_name(tmp_path, monkeypatch, capsys):
     assert rc == 0
     assert served == [("127.0.0.1", 1)]
     assert "cos=box-x" in capsys.readouterr().err
+
+
+class _FakeHttpResp:
+    def __init__(self, status: int, body: Any) -> None:
+        self.status = status
+        self._raw = json.dumps(body).encode("utf-8")
+
+    def read(self) -> bytes:
+        return self._raw
+
+    def __enter__(self) -> "_FakeHttpResp":
+        return self
+
+    def __exit__(self, *_a: Any) -> bool:
+        return False
+
+
+def test_xm_tier1_step_a1_fast_31d_hit_returns_immediately_and_sanitizes(monkeypatch: Any) -> None:
+    from tools import lunar_gateway_api as gw
+
+    calls: list[tuple[str, float | None]] = []
+
+    def _fake_urlopen(req: Any, timeout: float | None = None):
+        calls.append((req.full_url, timeout))
+        return _FakeHttpResp(
+            200,
+            {
+                "accounts": [
+                    {
+                        "traderId": "42475504",
+                        "accountType": "Standard",
+                        "campaign": "MoonieX (BL)",
+                        "valid": "Yes",
+                        "commission": "18.50",
+                        "ib_reward": "99.99",
+                        "rebate_percent": "80%",
+                    },
+                    {
+                        "traderId": "99999999",
+                        "accountType": "Ultra Low",
+                        "campaign": "Other",
+                        "email": "other@example.com",
+                    },
+                ]
+            },
+        )
+
+    monkeypatch.setattr(gw.urllib.request, "urlopen", _fake_urlopen)
+    res = gw._xm_lookup_tier1_api(
+        "42475504",
+        env={"SOMPONG_INTERNAL_KEY": "fake_" + "internal_key", "LUNAR_PARTNER_API_URL": "http://127.0.0.1:3011"},
+    )
+    assert res is not None and res["found"] is True
+    assert res["account_id"] == "42475504"
+    assert res["account_type"] == "Standard"
+    assert res["campaign"] == "MoonieX (BL)"
+    assert res["valid_status"] == "Yes"
+    assert len(calls) == 1
+    assert "/internal/sompong/partner/accounts?broker=xm&from=" in calls[0][0]
+    assert "2019-01-01" not in calls[0][0]
+    assert calls[0][1] == 10.0
+    dumped = json.dumps(res)
+    for forbidden in ("18.50", "99.99", "80%", "99999999", "other@example.com"):
+        assert forbidden not in dumped
+
+
+def test_xm_tier1_step_a1_enriches_or_preserves_found_on_lookup_timeout(monkeypatch: Any) -> None:
+    from tools import lunar_gateway_api as gw
+
+    calls: list[tuple[str, float | None]] = []
+
+    def _fake_enrich_timeout(req: Any, timeout: float | None = None):
+        calls.append((req.full_url, timeout))
+        if "/partner/accounts?" in req.full_url:
+            return _FakeHttpResp(
+                200,
+                {"accounts": [{"traderId": "42475504", "campaign": "MoonieX (BL)", "valid": "Yes"}]},
+            )
+        raise TimeoutError("partner/lookup timed out")
+
+    monkeypatch.setattr(gw.urllib.request, "urlopen", _fake_enrich_timeout)
+    res_fb = gw._xm_lookup_tier1_api(
+        "42475504",
+        env={"SOMPONG_INTERNAL_KEY": "fake_" + "internal_key"},
+    )
+    assert res_fb is not None and res_fb["found"] is True
+    assert res_fb["account_id"] == "42475504"
+    assert res_fb["campaign"] == "MoonieX (BL)"
+    assert len(calls) == 2
+    assert "/partner/accounts?" in calls[0][0] and calls[0][1] == 10.0
+    assert "/partner/lookup?" in calls[1][0] and calls[1][1] == 25.0
+
+    # When partner/lookup succeeds with accountType, return the enriched result.
+    calls.clear()
+
+    def _fake_enrich_ok(req: Any, timeout: float | None = None):
+        calls.append((req.full_url, timeout))
+        if "/partner/accounts?" in req.full_url:
+            return _FakeHttpResp(
+                200,
+                {"accounts": [{"traderId": "42475504", "campaign": "MoonieX (BL)", "valid": "Yes"}]},
+            )
+        return _FakeHttpResp(
+            200,
+            {
+                "accounts": [
+                    {
+                        "traderId": "42475504",
+                        "accountType": "Ultra Low Standard",
+                        "campaign": "MoonieX (BL)",
+                        "valid": "Yes",
+                        "commission": "5.55",
+                    }
+                ]
+            },
+        )
+
+    monkeypatch.setattr(gw.urllib.request, "urlopen", _fake_enrich_ok)
+    res_enr = gw._xm_lookup_tier1_api(
+        "42475504",
+        env={"SOMPONG_INTERNAL_KEY": "fake_" + "internal_key"},
+    )
+    assert res_enr is not None and res_enr["found"] is True
+    assert res_enr["account_type"] == "Ultra Low Standard"
+    assert "5.55" not in json.dumps(res_enr)
+
+
+def test_xm_tier1_step_a1_miss_falls_through_to_step_a2_lookup(monkeypatch: Any) -> None:
+    from tools import lunar_gateway_api as gw
+
+    calls: list[tuple[str, float | None]] = []
+    lookup_rows: list[dict[str, Any]] = [
+        {"traderId": "11223344", "accountType": "Standard", "campaign": "MoonieX (MYP)", "valid": "Yes"}
+    ]
+
+    def _fake_urlopen(req: Any, timeout: float | None = None):
+        calls.append((req.full_url, timeout))
+        if "/partner/accounts?" in req.full_url:
+            return _FakeHttpResp(200, {"accounts": []})
+        return _FakeHttpResp(200, {"accounts": lookup_rows})
+
+    monkeypatch.setattr(gw.urllib.request, "urlopen", _fake_urlopen)
+    res_hit = gw._xm_lookup_tier1_api(
+        "11223344",
+        env={"SOMPONG_INTERNAL_KEY": "fake_" + "internal_key"},
+    )
+    assert res_hit is not None and res_hit["found"] is True and res_hit["account_type"] == "Standard"
+    assert len(calls) == 2 and calls[1][1] == 25.0
+
+    # Also returns found=False when both A1 and A2 miss.
+    calls.clear()
+    lookup_rows.clear()
+    res_miss = gw._xm_lookup_tier1_api(
+        "11223344",
+        env={"SOMPONG_INTERNAL_KEY": "fake_" + "internal_key"},
+        timeout_s=18.0,
+    )
+    assert res_miss is not None and res_miss["found"] is False
+    assert len(calls) == 2 and calls[0][1] == 10.0 and calls[1][1] == 18.0
+
+
+def test_xm_tier1_direct_token_queries_31d_before_2019(monkeypatch: Any) -> None:
+    from tools import lunar_gateway_api as gw
+
+    calls: list[tuple[str, float | None]] = []
+    mode = {"hit_31d": True}
+
+    def _fake_urlopen(req: Any, timeout: float | None = None):
+        calls.append((req.full_url, timeout))
+        if "trader-list/auto-rebate" in req.full_url:
+            if "startTime=2019-01-01" in req.full_url:
+                return _FakeHttpResp(
+                    200,
+                    {"data": [{"traderId": "55667788", "accountType": "Standard", "campaign": "XM-OLD"}]},
+                )
+            if mode["hit_31d"]:
+                return _FakeHttpResp(200, {"data": [{"traderId": "55667788", "valid": "Yes", "commission": "7.77"}]})
+            return _FakeHttpResp(200, {"data": []})
+        # trader-list enrichment call for 31d hit
+        return _FakeHttpResp(
+            200,
+            {"data": [{"traderId": "55667788", "accountType": "Micro", "campaign": "MoonieX (BL)"}]},
+        )
+
+    monkeypatch.setattr(gw.urllib.request, "urlopen", _fake_urlopen)
+    tok = "fake_" + "xm_tok_val"
+    res_fast = gw._xm_lookup_tier1_api("55667788", env={"XM_API_TOKEN": tok})
+    assert res_fast is not None and res_fast["found"] is True
+    assert res_fast["account_type"] == "Micro" and res_fast["campaign"] == "MoonieX (BL)"
+    assert "7.77" not in json.dumps(res_fast)
+    assert all("2019-01-01" not in u for u, _t in calls)
+    assert "trader-list/auto-rebate" in calls[0][0] and calls[0][1] == 15.0
+    assert "trader-list?" in calls[1][0] and calls[1][1] == 10.0
+
+    # On 31d miss, falls back to 2019-01-01 with timeout >= 25.0.
+    calls.clear()
+    mode["hit_31d"] = False
+    res_old = gw._xm_lookup_tier1_api("55667788", env={"XM_API_TOKEN": tok})
+    assert res_old is not None and res_old["found"] is True and res_old["campaign"] == "XM-OLD"
+    assert len(calls) == 2
+    assert "2019-01-01" not in calls[0][0]
+    assert "startTime=2019-01-01T00%3A00%3A00" in calls[1][0] and calls[1][1] == 25.0
