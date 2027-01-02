@@ -3,6 +3,15 @@
 -- Aligned to CAWO spec: docs/plans/cawo-211-d011-phase1-detectors-and-tests.md
 -- Phase 1 ONLY: DDL definition for org_test and future CEO-approved Hub DDL RunCard.
 -- Zero real warnings issued; zero penalty columns; zero raw comment text stored.
+--
+-- Canonical warning states (7 total; 'observation' removed per CAWO audit fix 4):
+--   under_review             single pre-triage state (root_cause_id, capa_owner, capa_due_at nullable)
+--   pending_ceo              CAWO-verified behavior awaiting CEO RunCard decision
+--   confirmed_behavior       CAWO-confirmed behavior recurrence (requires root_cause_id; counts toward 3)
+--   active                   CEO-issued warning via verified Q-card (requires root_cause_id, issued_q_id, severity, window_days, window_started_at)
+--   reclassified_system_capa real system/process/quota/approval gap (requires capa_owner and capa_due_at; 0 fault count)
+--   archived                 closed cleanly (window+CAPA+>=90% coverage OR fault_class='not_a_finding' with null CAPA)
+--   withdrawn                withdrawn by CEO or CAWO with reason (immutable audit trail retained; count dropped)
 
 BEGIN;
 
@@ -17,7 +26,6 @@ CREATE TABLE IF NOT EXISTS c_level_warnings (
     window_days INT CHECK (window_days IS NULL OR window_days IN (30, 60, 90)),
     state TEXT NOT NULL CHECK (
         state IN (
-            'observation',
             'under_review',
             'pending_ceo',
             'confirmed_behavior',

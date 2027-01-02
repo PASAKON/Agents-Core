@@ -2,13 +2,25 @@
 
 CEO Authorization: Q-20270102-1021-c623 (5/5, 2027-01-02T11:21:33Z)
 CAWO spec: docs/plans/cawo-211-d011-phase1-detectors-and-tests.md
-- Locked threshold: red_card_threshold = 3 total confirmed behavior occurrences (1st + 2 repeats).
-- Zero penalty columns: only red_card_proposed_at is set at the 3rd confirmed occurrence.
-- Privacy: no customer data, names, @handles, or raw comment text in audit rows
-  (store comment_len and comment_sha256 only).
-- Learning-not-penalty lifecycle: detectors D1..D7 only open observations (under_review)
-  and never issue warnings or count faults; thresholds are read from YAML, never hard-coded.
-- Zero real warnings issued in Phase 1.
+CAWO audit: docs/plans/cawo-211-d011-phase1-audit.md (all 5 pre-DDL fixes applied)
+
+Canonical warning states (7 total; 'observation' removed per CAWO audit fix 4):
+  - under_review:             single pre-triage state (root_cause_id, capa_owner, capa_due_at nullable)
+  - pending_ceo:              CAWO-verified behavior awaiting CEO RunCard decision
+  - confirmed_behavior:       CAWO-confirmed behavior recurrence (requires root_cause_id; counts toward 3)
+  - active:                   CEO-issued warning via verified Q-card (requires root_cause_id, issued_q_id, severity, window_days, window_started_at)
+  - reclassified_system_capa: real system/process/quota/approval gap (requires capa_owner and capa_due_at; 0 fault count)
+  - archived:                 closed cleanly (window+CAPA+>=90% coverage OR fault_class='not_a_finding' with null CAPA)
+  - withdrawn:                withdrawn by CEO or CAWO with reason (immutable audit trail retained; count dropped)
+
+Key invariants:
+  - Locked threshold: red_card_threshold = 3 total confirmed behavior occurrences (1st + 2 repeats).
+  - Zero penalty columns: only red_card_proposed_at is set at the 3rd confirmed occurrence.
+  - Missing / None / unmarked detector inputs -> unknown (never measured-and-zero).
+  - Strict per-action actor allow-list (not just self-edit rejection).
+  - D010 free-text PII gate applied to incident_summary and every string inside evidence_json
+    (64-char SHA-256 hex allowed ONLY under dedicated *_sha256 keys; raw comment keys refused).
+  - Zero real warnings issued in Phase 1.
 """
 from __future__ import annotations
 
@@ -32,6 +44,8 @@ import urllib.request
 
 import yaml
 
+from lib import d010_runcard_projection as d010
+
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG_PATH = ROOT / "config" / "c-level-detectors.yaml"
 DEFAULT_MIGRATION_PATH = ROOT / "scripts" / "hub" / "migrations" / "20270102_d011_warning_ledger.sql"
@@ -41,7 +55,6 @@ DEFAULT_CONSOLE_API_URL = os.environ.get("ORG_CONSOLE_API_URL", "http://127.0.0.
 GENESIS_SHA256 = "0" * 64
 STATES = frozenset(
     {
-        "observation",
         "under_review",
         "pending_ceo",
         "confirmed_behavior",
@@ -81,15 +94,16 @@ FAULT_CLASSES = frozenset(
         "unknown",
     }
 )
-NON_FAULT_CLASSES = frozenset(
+CAPA_REQUIRED_CLASSES = frozenset(
     {
         "approval_wait",
         "quota_or_dep",
         "system_gap",
         "process",
-        "not_a_finding",
     }
 )
+NO_FINDING_CLASSES = frozenset({"not_a_finding"})
+NON_FAULT_CLASSES = CAPA_REQUIRED_CLASSES | NO_FINDING_CLASSES
 PRE_SCREEN_ORDER: tuple[str, ...] = (
     "approval_wait",
     "quota_or_dep",
@@ -106,6 +120,7 @@ OPTION_TO_OUTCOME: dict[int, tuple[str, int]] = {
     4: ("reclassified_system_capa", 0),
 }
 COVERAGE_STATUSES = frozenset({"measured", "missing_log", "error"})
+KNOWN_ORG_ROLES = frozenset({"cawo", "ceo", "cto", "cmo", "cfo", "cgo", "coo"})
 PRIVILEGED_READ_ALL_ROLES = frozenset({"cawo", "coo", "cos", "ceo"})
 _FORBIDDEN_COMMENT_KEYS = frozenset(
     {
@@ -121,30 +136,9 @@ _FORBIDDEN_COMMENT_KEYS = frozenset(
 _KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _Q_ID_RE = re.compile(r"^Q-\d{8}-\d{4}-[0-9a-f]{4}$")
 _CASE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,40}$")
-_HANDLE_RE = re.compile(r"(?<![A-Za-z0-9_])@[A-Za-z0-9_.-]{2,}")
-_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-_HEX_SHA_RE = re.compile(r"^(?=.*[a-fA-F])[0-9a-fA-F]{7,64}$")
-_ISO_DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?\b")
-_CARD_ID_RE = re.compile(r"\b(?:Q|RUN|O)-\d{8}-\d{4}-[0-9a-f]{4}\b")
-_LONG_DIGITS_RE = re.compile(r"\d{8,}")
-_PHONE_RE = re.compile(r"(?:\+\d{1,3}[\s.-]?)?\(?\d{2,4}\)?[\s.-]\d{3,4}[\s.-]\d{3,4}")
-_INVIS_RE = re.compile(r"[\u200b-\u200f\ufeff\u202a-\u202e]")
-
-# Built by concatenation so static secret scanners do not flag validator prefix tuples.
-_SECRET_SUBSTRINGS = (
-    "sk" + "-",
-    "ghp" + "_",
-    "gho" + "_",
-    "glpat" + "-",
-    "xoxb" + "-",
-    "xoxp" + "-",
-    "AKIA" + "",
-    "eyJ" + "",
-    "Bear" + "er ",
-)
+_SHA256_LOWER_RE = re.compile(r"^[0-9a-f]{64}$")
 _MAX_EVIDENCE_DEPTH = 4
 _MAX_EVIDENCE_ITEMS = 64
-_MAX_STR_LEN = 200
 
 
 def _normalize_role(role: str | None) -> str:
@@ -185,6 +179,19 @@ def _clean_optional_text(value: str | None) -> str | None:
         return None
     text = str(value).strip()
     return text if text else None
+
+
+def _is_bool(value: Any) -> bool:
+    return isinstance(value, bool)
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _is_sha256_key(key: str) -> bool:
+    kl = key.lower()
+    return kl == "sha256" or kl.endswith("_sha256")
 
 
 def sanitize_comment_metadata(comment_text: str) -> dict[str, Any]:
@@ -243,30 +250,23 @@ def _get_detector_entry(cfg: Mapping[str, Any], detector_id: str) -> dict[str, A
     raise KeyError(f"unknown_detector_id:{detector_id}")
 
 
-def _validate_text_no_pii(text: str, *, field_name: str, single_line: bool = False) -> str:
-    if len(text) > _MAX_STR_LEN:
-        raise ValueError(f"evidence field {field_name!r} exceeds {_MAX_STR_LEN} chars (no prose paragraphs)")
+def _validate_free_text(text: str, *, field_name: str, single_line: bool = False, allow_sha256: bool = False) -> str:
+    """Apply the D010 comment allow-list + 27-case PII/secret scanner to free-text fields."""
+    if not isinstance(text, str):
+        raise ValueError(f"field {field_name!r} must be a string")
     if single_line and ("\n" in text or "\r" in text):
-        raise ValueError(f"evidence field {field_name!r} must be single-line")
-    if _INVIS_RE.search(text):
-        raise ValueError(f"evidence field {field_name!r} contains forbidden invisible characters")
-    if _EMAIL_RE.search(text):
-        raise ValueError(f"evidence field {field_name!r} contains email address (PII refused)")
-    if _HANDLE_RE.search(text):
-        raise ValueError(f"evidence field {field_name!r} contains @handle (PII refused)")
-    for marker in _SECRET_SUBSTRINGS:
-        if marker in text:
-            raise ValueError(f"evidence field {field_name!r} contains secret-like token prefix (refused)")
-    if not _HEX_SHA_RE.fullmatch(text):
-        stripped = _CARD_ID_RE.sub("", _ISO_DATE_RE.sub("", text))
-        if _PHONE_RE.search(stripped):
-            raise ValueError(f"evidence field {field_name!r} contains phone-like pattern (PII refused)")
-        if _LONG_DIGITS_RE.search(stripped):
-            raise ValueError(f"evidence field {field_name!r} contains 8+ digit run outside ISO date/SHA (PII refused)")
+        raise ValueError(f"field {field_name!r} must be single-line")
+    if allow_sha256:
+        if not _SHA256_LOWER_RE.fullmatch(text):
+            raise ValueError(f"hash field {field_name!r} must be exactly 64 lowercase hex chars")
+        return text
+    ok, reasons = d010.validate_comment_allowlist(text)
+    if not ok:
+        raise ValueError(f"field {field_name!r} rejected by D010 PII gate: {','.join(reasons)}")
     return text
 
 
-def _validate_evidence_value(value: Any, *, field_name: str, depth: int) -> Any:
+def _validate_evidence_value(value: Any, *, field_name: str, key_name: str | None, depth: int) -> Any:
     if depth > _MAX_EVIDENCE_DEPTH:
         raise ValueError(f"evidence nesting too deep at {field_name!r}")
     if value is None or isinstance(value, bool):
@@ -278,11 +278,15 @@ def _validate_evidence_value(value: Any, *, field_name: str, depth: int) -> Any:
             raise ValueError(f"non-finite float refused at {field_name!r}")
         return value
     if isinstance(value, str):
-        return _validate_text_no_pii(value, field_name=field_name)
+        allow_hash = key_name is not None and _is_sha256_key(key_name)
+        return _validate_free_text(value, field_name=field_name, allow_sha256=allow_hash)
     if isinstance(value, list):
         if len(value) > _MAX_EVIDENCE_ITEMS:
             raise ValueError(f"evidence list too long at {field_name!r}")
-        return [_validate_evidence_value(v, field_name=f"{field_name}[{i}]", depth=depth + 1) for i, v in enumerate(value)]
+        return [
+            _validate_evidence_value(v, field_name=f"{field_name}[{i}]", key_name=None, depth=depth + 1)
+            for i, v in enumerate(value)
+        ]
     if isinstance(value, Mapping):
         if len(value) > _MAX_EVIDENCE_ITEMS:
             raise ValueError(f"evidence dict too large at {field_name!r}")
@@ -294,7 +298,7 @@ def _validate_evidence_value(value: Any, *, field_name: str, depth: int) -> Any:
                 raise ValueError(
                     f"forbidden raw comment key {k!r} in audit row; use sanitize_comment_metadata() (comment_len + comment_sha256)"
                 )
-            out[k] = _validate_evidence_value(v, field_name=f"{field_name}.{k}", depth=depth + 1)
+            out[k] = _validate_evidence_value(v, field_name=f"{field_name}.{k}", key_name=k, depth=depth + 1)
         return out
     raise ValueError(f"unsupported evidence value type {type(value).__name__} at {field_name!r}")
 
@@ -302,7 +306,7 @@ def _validate_evidence_value(value: Any, *, field_name: str, depth: int) -> Any:
 def validate_evidence_json(evidence: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(evidence, Mapping):
         raise ValueError("evidence_json must be a mapping")
-    return _validate_evidence_value(evidence, field_name="evidence", depth=0)
+    return _validate_evidence_value(evidence, field_name="evidence", key_name=None, depth=0)
 
 
 def compute_event_sha256(prev_sha256: str, event_payload: Mapping[str, Any]) -> str:
@@ -420,7 +424,7 @@ def verify_ceo_question_card(
     if not _Q_ID_RE.fullmatch(qid):
         raise PermissionError(f"invalid_question_id:{qid!r}")
     exp_sha = str(expected_sha256 or "").strip().lower()
-    if not re.fullmatch(r"[0-9a-f]{64}", exp_sha):
+    if not _SHA256_LOWER_RE.fullmatch(exp_sha):
         raise PermissionError("invalid_expected_proposal_sha256")
     fetch = fetcher or _default_console_card_fetcher
     rec = fetch(qid)
@@ -455,13 +459,64 @@ def verify_ceo_question_card(
     }
 
 
-def _assert_not_self_edit(actor_role: str, target_role_key: str) -> None:
+def _assert_actor_allowed(
+    action: str,
+    actor_role: str | None,
+    target_role_key: str,
+    *,
+    has_verified_ceo_card: bool = False,
+) -> str:
+    """Strict per-action actor allow-list (CAWO audit fix 2)."""
     actor = _normalize_role(actor_role)
     target = _normalize_role(target_role_key)
-    if not actor:
-        raise PermissionError("actor_role_required")
-    if actor == target:
-        raise PermissionError(f"self_edit_forbidden:{actor}_cannot_mutate_{target}")
+    if not actor or actor not in KNOWN_ORG_ROLES:
+        raise PermissionError(f"unknown_actor_role:{actor!r}")
+
+    if action == "open_observation":
+        if actor not in ("cawo", "ceo"):
+            raise PermissionError(f"actor_not_allowed:{actor}_cannot_{action}")
+        return actor
+
+    if action == "record_lane_statement":
+        if actor not in (target, "cawo"):
+            raise PermissionError(f"actor_not_allowed:{actor}_cannot_{action}_for_{target}")
+        return actor
+
+    if action == "activate":
+        if actor != "ceo":
+            raise PermissionError(f"actor_not_allowed:{actor}_cannot_{action}")
+        if not has_verified_ceo_card:
+            raise PermissionError("ceo_verified_q_card_required")
+        return actor
+
+    if action == "withdraw":
+        if actor == "ceo":
+            return actor
+        if actor == "cawo":
+            if target == "cawo":
+                raise PermissionError("self_edit_forbidden:cawo_cannot_withdraw_cawo")
+            return actor
+        raise PermissionError(f"actor_not_allowed:{actor}_cannot_{action}_for_{target}")
+
+    if action in (
+        "screen_case",
+        "confirm_behavior",
+        "reclassify_system_capa",
+        "archive_not_a_finding",
+        "record_capa_completed",
+        "reopen_case",
+        "confirm_recurrence",
+        "evaluate_window",
+    ):
+        if actor == target:
+            raise PermissionError(f"self_edit_forbidden:{actor}_cannot_mutate_{target}")
+        if actor == "cawo":
+            return actor
+        if actor == "ceo" and target == "cawo" and has_verified_ceo_card:
+            return actor
+        raise PermissionError(f"actor_not_allowed:{actor}_cannot_{action}_for_{target}")
+
+    raise PermissionError(f"unknown_action:{action!r}")
 
 
 def _validate_warning_row_invariants(row: Mapping[str, Any]) -> None:
@@ -804,8 +859,9 @@ def evaluate_detector(
 ) -> dict[str, Any]:
     """Evaluate one detector D1..D7 using thresholds strictly from c-level-detectors.yaml.
 
-    Per CAWO spec §1, detectors ONLY open an observation (state='under_review')
-    and never issue a warning or count a fault.
+    Per CAWO spec §1 and audit fix 1:
+      - Missing, None, wrong-typed, or unmarked inputs return unknown (never measured-and-zero).
+      - Detectors ONLY open an observation (state='under_review') and never issue a warning or count a fault.
     """
     cfg = dict(config) if config is not None else load_detector_config()
     det = _get_detector_entry(cfg, detector_id)
@@ -840,34 +896,46 @@ def evaluate_detector(
     t_val = thresholds[t_key] if t_key != "none" else None
 
     if det_id == "D1":
-        if obs.get("attempts_log_live") is False:
+        if obs.get("attempts_log_live") is not True:
             return _result(
-                triggered=False, fault_class="unknown", reason="missing_attempts_log",
+                triggered=False, fault_class="unknown", reason="missing_or_unmeasured_attempts_log",
                 threshold_key=t_key, threshold_value=t_val,
             )
-        if obs.get("host_fill_pct") is not None and float(obs["host_fill_pct"]) >= float(thresholds["host_fill_limit_pct"]):
+        hf = obs.get("host_fill_pct")
+        if _is_number(hf) and float(hf) >= float(thresholds["host_fill_limit_pct"]):
             return _result(
                 triggered=False, fault_class="system_gap", reason="host_fill_at_or_above_limit",
                 threshold_key="host_fill_limit_pct", threshold_value=thresholds["host_fill_limit_pct"],
             )
-        if obs.get("refused_or_failed_spawn_row"):
+        if obs.get("refused_or_failed_spawn_row") is True:
             return _result(
                 triggered=False, fault_class="system_gap", reason="refused_or_failed_spawn_row",
                 threshold_key=t_key, threshold_value=t_val,
             )
-        if obs.get("ceo_card_waiting"):
+        if obs.get("ceo_card_waiting") is True:
             return _result(
                 triggered=False, fault_class="approval_wait", reason="ceo_card_waiting",
                 threshold_key=t_key, threshold_value=t_val,
             )
-        if obs.get("cto_only_rule_list"):
+        if obs.get("cto_only_rule_list") is True:
             return _result(
                 triggered=False, fault_class="not_a_finding", reason="cto_only_rule_list",
                 threshold_key=t_key, threshold_value=t_val,
             )
-        calls = int(obs.get("worker_lane_calls") or 0)
-        attempts = int(obs.get("delegation_attempts") or 0)
-        hit = calls >= int(t_val) and attempts == 0
+        missing = [
+            k for k, ok in (
+                ("worker_lane_calls", _is_number(obs.get("worker_lane_calls"))),
+                ("delegation_attempts", _is_number(obs.get("delegation_attempts"))),
+                ("host_fill_pct", _is_number(hf)),
+            )
+            if not ok
+        ]
+        if missing:
+            return _result(
+                triggered=False, fault_class="unknown", reason=f"missing_required_input:{','.join(missing)}",
+                threshold_key=t_key, threshold_value=t_val,
+            )
+        hit = int(obs["worker_lane_calls"]) >= int(t_val) and int(obs["delegation_attempts"]) == 0
         return _result(
             triggered=hit,
             fault_class="behavior" if hit else "not_a_finding",
@@ -877,30 +945,40 @@ def evaluate_detector(
         )
 
     if det_id == "D2":
-        if obs.get("host_counts_measured") is False:
+        if obs.get("host_counts_measured") is not True:
             return _result(
-                triggered=False, fault_class="unknown", reason="host_counts_not_measured",
+                triggered=False, fault_class="unknown", reason="missing_or_unmeasured_host_counts",
                 threshold_key=t_key, threshold_value=t_val,
             )
-        if obs.get("asleep_by_design"):
+        if obs.get("asleep_by_design") is True:
             return _result(
                 triggered=False, fault_class="not_a_finding", reason="asleep_by_design",
                 threshold_key=t_key, threshold_value=t_val,
             )
-        if obs.get("ceo_card_waiting"):
+        if obs.get("ceo_card_waiting") is True:
             return _result(
                 triggered=False, fault_class="approval_wait", reason="ceo_card_waiting",
                 threshold_key=t_key, threshold_value=t_val,
             )
-        if obs.get("letter_reply_waiting"):
+        if obs.get("letter_reply_waiting") is True:
             return _result(
                 triggered=False, fault_class="approval_wait", reason="letter_reply_waiting",
                 threshold_key=t_key, threshold_value=t_val,
             )
-        idle = float(obs.get("idle_minutes") or 0)
-        calls = int(obs.get("tool_calls") or 0)
-        open_tasks = int(obs.get("open_tasks") or 0)
-        hit = idle > float(t_val) and calls == 0 and open_tasks == 0
+        missing = [
+            k for k, ok in (
+                ("idle_minutes", _is_number(obs.get("idle_minutes"))),
+                ("tool_calls", _is_number(obs.get("tool_calls"))),
+                ("open_tasks", _is_number(obs.get("open_tasks"))),
+            )
+            if not ok
+        ]
+        if missing:
+            return _result(
+                triggered=False, fault_class="unknown", reason=f"missing_required_input:{','.join(missing)}",
+                threshold_key=t_key, threshold_value=t_val,
+            )
+        hit = float(obs["idle_minutes"]) > float(t_val) and int(obs["tool_calls"]) == 0 and int(obs["open_tasks"]) == 0
         return _result(
             triggered=hit,
             fault_class="behavior" if hit else "not_a_finding",
@@ -910,29 +988,56 @@ def evaluate_detector(
         )
 
     if det_id == "D3":
-        if obs.get("target_room_running") is False:
+        if "target_room_running" in obs:
+            room_running = obs.get("target_room_running")
+        elif "lane_room_running" in obs:
+            room_running = obs.get("lane_room_running")
+        else:
+            room_running = None
+        if "host_down" in obs:
+            host_down = obs.get("host_down")
+        elif _is_bool(obs.get("host_online")):
+            host_down = not bool(obs["host_online"])
+        else:
+            host_down = None
+
+        if room_running is False:
             return _result(
                 triggered=False, fault_class="system_gap", reason="lane_room_not_running",
                 threshold_key=t_key, threshold_value=t_val,
             )
-        if obs.get("host_down"):
+        if host_down is True:
             return _result(
                 triggered=False, fault_class="system_gap", reason="host_down",
                 threshold_key=t_key, threshold_value=t_val,
             )
-        letter_kind = str(obs.get("letter_kind") or "").strip().lower()
-        if letter_kind in ("fyi", "report") and obs.get("wake_only_lane"):
+        raw_kind = obs.get("letter_kind")
+        letter_kind = raw_kind.strip().lower() if isinstance(raw_kind, str) and raw_kind.strip() else None
+        if letter_kind in ("fyi", "report") and obs.get("wake_only_lane") is True:
             return _result(
                 triggered=False, fault_class="not_a_finding", reason="fyi_or_report_to_wake_only_lane",
                 threshold_key=t_key, threshold_value=t_val,
             )
-        if obs.get("advisory_no_deadline") or (letter_kind == "fyi" and obs.get("has_deadline") is False):
+        if obs.get("advisory_no_deadline") is True or (letter_kind == "fyi" and obs.get("has_deadline") is False):
             return _result(
                 triggered=False, fault_class="not_a_finding", reason="advisory_fyi_no_deadline",
                 threshold_key=t_key, threshold_value=t_val,
             )
-        unread_h = float(obs.get("unread_hours") or 0)
-        hit = unread_h > float(t_val)
+        missing = [
+            k for k, ok in (
+                ("lane_room_running", _is_bool(room_running)),
+                ("host_down", _is_bool(host_down)),
+                ("unread_hours", _is_number(obs.get("unread_hours"))),
+                ("letter_kind", letter_kind is not None),
+            )
+            if not ok
+        ]
+        if missing:
+            return _result(
+                triggered=False, fault_class="unknown", reason=f"missing_required_input:{','.join(missing)}",
+                threshold_key=t_key, threshold_value=t_val,
+            )
+        hit = float(obs["unread_hours"]) > float(t_val)
         return _result(
             triggered=hit,
             fault_class="behavior" if hit else "not_a_finding",
@@ -944,19 +1049,31 @@ def evaluate_detector(
     if det_id == "D4":
         grace_h = float(det.get("rule_change_grace_hours", thresholds["rule_change_grace_hours"]))
         rc_age = obs.get("rule_changed_hours_ago")
-        if rc_age is not None and float(rc_age) < grace_h:
+        if _is_number(rc_age) and float(rc_age) < grace_h:
             return _result(
                 triggered=False, fault_class="process", reason="rule_changed_within_grace_hours",
                 threshold_key="rule_change_grace_hours", threshold_value=grace_h,
             )
-        if obs.get("known_tool_bug"):
+        if obs.get("known_tool_bug") is True:
             return _result(
                 triggered=False, fault_class="system_gap", reason="known_tool_bug",
                 threshold_key=t_key, threshold_value=t_val,
             )
-        repeats = int(obs.get("repeat_refusals") or 0)
-        same_reason = bool(obs.get("same_reason", True))
-        hit = repeats >= int(t_val) and same_reason
+        missing = [
+            k for k, ok in (
+                ("repeat_refusals", _is_number(obs.get("repeat_refusals"))),
+                ("same_reason", _is_bool(obs.get("same_reason"))),
+                ("rule_changed_hours_ago", _is_number(rc_age)),
+                ("known_tool_bug", _is_bool(obs.get("known_tool_bug"))),
+            )
+            if not ok
+        ]
+        if missing:
+            return _result(
+                triggered=False, fault_class="unknown", reason=f"missing_required_input:{','.join(missing)}",
+                threshold_key=t_key, threshold_value=t_val,
+            )
+        hit = int(obs["repeat_refusals"]) >= int(t_val) and bool(obs["same_reason"])
         return _result(
             triggered=hit,
             fault_class="behavior" if hit else "not_a_finding",
@@ -966,17 +1083,31 @@ def evaluate_detector(
         )
 
     if det_id == "D5":
-        if obs.get("ceo_away") or obs.get("ceo_card_waiting"):
+        if obs.get("ceo_away") is True or obs.get("ceo_card_waiting") is True:
             return _result(
                 triggered=False, fault_class="approval_wait", reason="ceo_away_or_approval_wait",
                 threshold_key=t_key, threshold_value=t_val,
             )
-        if not obs.get("raised_by_lane", False) or obs.get("has_followup_letter", False):
+        if obs.get("raised_by_lane") is False or obs.get("has_followup_letter") is True:
             return _result(
                 triggered=False, fault_class="system_gap", reason="raised_by_other_lane_or_followup_present",
                 threshold_key=t_key, threshold_value=t_val,
             )
-        hit = bool(obs.get("card_expired_or_cancelled", False))
+        missing = [
+            k for k, ok in (
+                ("card_expired_or_cancelled", _is_bool(obs.get("card_expired_or_cancelled"))),
+                ("ceo_away", _is_bool(obs.get("ceo_away"))),
+                ("raised_by_lane", _is_bool(obs.get("raised_by_lane"))),
+                ("has_followup_letter", _is_bool(obs.get("has_followup_letter"))),
+            )
+            if not ok
+        ]
+        if missing:
+            return _result(
+                triggered=False, fault_class="unknown", reason=f"missing_required_input:{','.join(missing)}",
+                threshold_key=t_key, threshold_value=t_val,
+            )
+        hit = bool(obs["card_expired_or_cancelled"])
         return _result(
             triggered=hit,
             fault_class="behavior" if hit else "not_a_finding",
@@ -986,12 +1117,24 @@ def evaluate_detector(
         )
 
     if det_id == "D6":
-        if obs.get("source_data_bug"):
+        if obs.get("source_data_bug") is True:
             return _result(
                 triggered=False, fault_class="system_gap", reason="source_data_mapping_wrong",
                 threshold_key=t_key, threshold_value=t_val,
             )
-        hit = bool(obs.get("lane_misread_correct_export", False))
+        missing = [
+            k for k, ok in (
+                ("source_data_bug", _is_bool(obs.get("source_data_bug"))),
+                ("lane_misread_correct_export", _is_bool(obs.get("lane_misread_correct_export"))),
+            )
+            if not ok
+        ]
+        if missing:
+            return _result(
+                triggered=False, fault_class="unknown", reason=f"missing_required_input:{','.join(missing)}",
+                threshold_key=t_key, threshold_value=t_val,
+            )
+        hit = bool(obs["lane_misread_correct_export"])
         return _result(
             triggered=hit,
             fault_class="behavior" if hit else "not_a_finding",
@@ -1003,14 +1146,25 @@ def evaluate_detector(
     if det_id == "D7":
         grace_days = float(det.get("vote_grace_days", thresholds["vote_grace_days"]))
         vote_age = obs.get("vote_age_days")
-        if obs.get("cto_hotfix") and vote_age is not None and float(vote_age) <= grace_days:
+        if obs.get("cto_hotfix") is True and _is_number(vote_age) and float(vote_age) <= grace_days:
             return _result(
                 triggered=False, fault_class="not_a_finding", reason="cto_safety_hotfix_with_vote_within_grace_days",
                 threshold_key="vote_grace_days", threshold_value=grace_days,
             )
-        hit = bool(obs.get("change_without_vote", False)) and not bool(obs.get("cto_hotfix", False)) and (
-            vote_age is None or float(vote_age) > grace_days
-        )
+        missing = [
+            k for k, ok in (
+                ("change_without_vote", _is_bool(obs.get("change_without_vote"))),
+                ("cto_hotfix", _is_bool(obs.get("cto_hotfix"))),
+                ("vote_age_days", _is_number(vote_age)),
+            )
+            if not ok
+        ]
+        if missing:
+            return _result(
+                triggered=False, fault_class="unknown", reason=f"missing_required_input:{','.join(missing)}",
+                threshold_key="vote_grace_days", threshold_value=grace_days,
+            )
+        hit = bool(obs["change_without_vote"]) and (not bool(obs["cto_hotfix"])) and float(vote_age) > grace_days
         return _result(
             triggered=hit,
             fault_class="behavior" if hit else "not_a_finding",
@@ -1133,7 +1287,12 @@ def classify_lookalike_case(
 
     cls = str(det_out["exclusion_fault_class"] or "unknown")
     is_unk = cls == "unknown"
-    res_state = "under_review" if is_unk else "reclassified_system_capa"
+    if is_unk:
+        res_state = "under_review"
+    elif cls in NO_FINDING_CLASSES:
+        res_state = "archived"
+    else:
+        res_state = "reclassified_system_capa"
     return {
         "classified_class": cls,
         "result_state": res_state,
@@ -1149,7 +1308,7 @@ def classify_lookalike_case(
 
 
 class WarningLedgerService:
-    """Blameless warning lifecycle enforcing CAWO §1-§4 and CTO Q-20270102-1021-c623 invariants."""
+    """Blameless warning lifecycle enforcing CAWO §1-§4 and all 5 audit fixes."""
 
     def __init__(
         self,
@@ -1274,17 +1433,15 @@ class WarningLedgerService:
         incident_id: str | None = None,
         capa_owner: str | None = None,
         capa_due_at: datetime | str | None = None,
-        initial_state: str = "under_review",
         now_utc: datetime | None = None,
     ) -> dict[str, Any]:
-        """Open an observation in under_review (or observation); root_cause/capa fields are optional."""
+        """Open a pre-triage case in the single canonical state 'under_review'."""
+        rk = _normalize_role(role_key)
+        _assert_actor_allowed("open_observation", actor_role, rk)
         if not _CASE_ID_RE.fullmatch(case_id):
             raise ValueError(f"invalid case_id: {case_id!r}")
-        if initial_state not in ("under_review", "observation"):
-            raise ValueError(f"initial_state must be under_review or observation, got {initial_state!r}")
-        summary = _validate_text_no_pii(incident_summary, field_name="incident_summary", single_line=True)
+        summary = _validate_free_text(incident_summary, field_name="incident_summary", single_line=True)
         clean_evidence = validate_evidence_json(evidence)
-        rk = _normalize_role(role_key)
         inc = _clean_optional_text(incident_id)
         if inc is not None:
             existing_inc = self.store.find_by_incident(rk, inc)
@@ -1301,7 +1458,7 @@ class WarningLedgerService:
             "incident_summary": summary,
             "severity": None,
             "window_days": None,
-            "state": initial_state,
+            "state": "under_review",
             "occurrence_count": 0,
             "red_card_proposed_at": None,
             "window_started_at": None,
@@ -1340,16 +1497,12 @@ class WarningLedgerService:
         now_utc: datetime | None = None,
     ) -> dict[str, Any]:
         case = self._require_case(case_id)
-        _assert_not_self_edit(actor_role, case["role_key"])
+        _assert_actor_allowed("record_lane_statement", actor_role, case["role_key"])
         ev_input = dict(evidence)
         if comment_text is not None:
             ev_input.update(sanitize_comment_metadata(comment_text))
         clean_evidence = validate_evidence_json(ev_input)
         ts = _utc_now(now_utc)
-        if case["state"] == "observation":
-            case["state"] = "under_review"
-            case["updated_at"] = _iso_utc(ts)
-            self.store.upsert_warning(case)
         self._emit_event(
             case_id=case_id,
             role_key=case["role_key"],
@@ -1371,11 +1524,24 @@ class WarningLedgerService:
         root_cause_id: str | None = None,
         incident_id: str | None = None,
         evidence: Mapping[str, Any] | None = None,
+        question_id: str | None = None,
+        expected_sha256: str | None = None,
         now_utc: datetime | None = None,
     ) -> dict[str, Any]:
-        """Confirm a behavior finding; requires root_cause_id, dedupes incidents, proposes red card at 3."""
+        """Confirm a behavior finding; allowed for CAWO (or CEO w/ Q-card when target is CAWO)."""
         case = self._require_case(case_id)
-        _assert_not_self_edit(actor_role, case["role_key"])
+        verified_ceo_card = False
+        ceo_card_id: str | None = None
+        if _normalize_role(actor_role) == "ceo" and question_id and expected_sha256:
+            verified = verify_ceo_question_card(question_id, expected_sha256, fetcher=self.card_fetcher)
+            verified_ceo_card = True
+            ceo_card_id = verified["question_id"]
+        _assert_actor_allowed(
+            "confirm_behavior",
+            actor_role,
+            case["role_key"],
+            has_verified_ceo_card=verified_ceo_card,
+        )
         rc = _clean_optional_text(root_cause_id) or _clean_optional_text(case.get("root_cause_id"))
         if not rc:
             raise ValueError("confirmed_behavior requires non-empty root_cause_id")
@@ -1393,7 +1559,7 @@ class WarningLedgerService:
             and int(existing_inc["occurrence_count"]) > 0
             and (inc in self._counted_incidents(existing_inc["case_id"]) or existing_inc["case_id"] == case_id)
         ):
-            if existing_inc["case_id"] == case_id and case["state"] in ("observation", "under_review", "pending_ceo"):
+            if existing_inc["case_id"] == case_id and case["state"] in ("under_review", "pending_ceo"):
                 pass
             else:
                 return {
@@ -1423,6 +1589,7 @@ class WarningLedgerService:
                 severity=target.get("severity"),
                 evidence=ev_in,
                 actor_role=actor_role,
+                ceo_card_id=ceo_card_id,
                 created_at=ts,
             )
             if hit_threshold and int(target["occurrence_count"]) == self.red_card_threshold:
@@ -1439,6 +1606,7 @@ class WarningLedgerService:
                         "threshold": self.red_card_threshold,
                     },
                     actor_role=actor_role,
+                    ceo_card_id=ceo_card_id,
                     created_at=ts,
                 )
             out = self._require_case(target["case_id"])
@@ -1463,6 +1631,55 @@ class WarningLedgerService:
             severity=case.get("severity"),
             evidence=ev_in,
             actor_role=actor_role,
+            ceo_card_id=ceo_card_id,
+            created_at=ts,
+        )
+        return self._require_case(case_id)
+
+    def archive_not_a_finding(
+        self,
+        case_id: str,
+        *,
+        actor_role: str,
+        evidence: Mapping[str, Any],
+        question_id: str | None = None,
+        expected_sha256: str | None = None,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Close a non-finding (cases 4, 6, 14, 16) to archived with null CAPA and 0 fault delta."""
+        case = self._require_case(case_id)
+        verified_ceo_card = False
+        ceo_card_id: str | None = None
+        if _normalize_role(actor_role) == "ceo" and question_id and expected_sha256:
+            verified = verify_ceo_question_card(question_id, expected_sha256, fetcher=self.card_fetcher)
+            verified_ceo_card = True
+            ceo_card_id = verified["question_id"]
+        _assert_actor_allowed(
+            "archive_not_a_finding",
+            actor_role,
+            case["role_key"],
+            has_verified_ceo_card=verified_ceo_card,
+        )
+        clean_evidence = validate_evidence_json(evidence)
+        ts = _utc_now(now_utc)
+        ts_str = _iso_utc(ts)
+        case["state"] = "archived"
+        case["occurrence_count"] = 0
+        case["red_card_proposed_at"] = None
+        case["capa_owner"] = None
+        case["capa_due_at"] = None
+        case["updated_at"] = ts_str
+        self.store.upsert_warning(case)
+        self._emit_event(
+            case_id=case_id,
+            role_key=case["role_key"],
+            root_cause_id=case.get("root_cause_id"),
+            event_kind="archived",
+            fault_class="not_a_finding",
+            severity=None,
+            evidence=clean_evidence,
+            actor_role=actor_role,
+            ceo_card_id=ceo_card_id,
             created_at=ts,
         )
         return self._require_case(case_id)
@@ -1478,13 +1695,34 @@ class WarningLedgerService:
         incident_id: str | None = None,
         evidence: Mapping[str, Any],
         ceo_card_id: str | None = None,
+        question_id: str | None = None,
+        expected_sha256: str | None = None,
         now_utc: datetime | None = None,
     ) -> dict[str, Any]:
-        """Reclassify as non-fault system CAPA; requires capa_owner & capa_due_at, decrements count if counted."""
-        if fault_class not in NON_FAULT_CLASSES:
-            raise ValueError(f"reclassify_system_capa requires non-fault class, got {fault_class!r}")
+        """Reclassify real system/process/quota/approval gaps; requires capa_owner & capa_due_at."""
+        if fault_class in NO_FINDING_CLASSES:
+            return self.archive_not_a_finding(
+                case_id,
+                actor_role=actor_role,
+                evidence=evidence,
+                question_id=question_id,
+                expected_sha256=expected_sha256,
+                now_utc=now_utc,
+            )
+        if fault_class not in CAPA_REQUIRED_CLASSES:
+            raise ValueError(f"reclassify_system_capa requires CAPA-eligible non-fault class, got {fault_class!r}")
         case = self._require_case(case_id)
-        _assert_not_self_edit(actor_role, case["role_key"])
+        verified_ceo_card = False
+        if _normalize_role(actor_role) == "ceo" and question_id and expected_sha256:
+            verified = verify_ceo_question_card(question_id, expected_sha256, fetcher=self.card_fetcher)
+            verified_ceo_card = True
+            ceo_card_id = verified["question_id"]
+        _assert_actor_allowed(
+            "reclassify_system_capa",
+            actor_role,
+            case["role_key"],
+            has_verified_ceo_card=verified_ceo_card,
+        )
         owner = _clean_optional_text(_normalize_role(capa_owner)) if capa_owner else _clean_optional_text(case.get("capa_owner"))
         due = _iso_utc(capa_due_at) if capa_due_at is not None else _clean_optional_text(case.get("capa_due_at"))
         if not owner:
@@ -1547,13 +1785,28 @@ class WarningLedgerService:
         if fault_class not in FAULT_CLASSES:
             raise ValueError(f"invalid fault_class: {fault_class!r}")
         case = self._require_case(case_id)
-        _assert_not_self_edit(actor_role, case["role_key"])
+        _assert_actor_allowed("screen_case", actor_role, case["role_key"])
         clean_evidence = validate_evidence_json(evidence)
         ts = _utc_now(now_utc)
+
+        if fault_class in NO_FINDING_CLASSES:
+            self._emit_event(
+                case_id=case_id,
+                role_key=case["role_key"],
+                root_cause_id=case.get("root_cause_id"),
+                event_kind="cawo_screened",
+                fault_class=fault_class,
+                severity=None,
+                evidence=clean_evidence,
+                actor_role=actor_role,
+                created_at=ts,
+            )
+            return self.archive_not_a_finding(case_id, actor_role=actor_role, evidence=clean_evidence, now_utc=ts)
+
         owner = _clean_optional_text(_normalize_role(capa_owner)) if capa_owner else _clean_optional_text(case.get("capa_owner"))
         due = self._resolve_capa_due_at(capa_due_at=capa_due_at, capa_due_days=capa_due_days, ts=ts) or _clean_optional_text(case.get("capa_due_at"))
 
-        if fault_class in NON_FAULT_CLASSES:
+        if fault_class in CAPA_REQUIRED_CLASSES:
             if not owner:
                 raise ValueError("reclassified_system_capa requires non-empty capa_owner")
             if not due:
@@ -1575,7 +1828,7 @@ class WarningLedgerService:
             actor_role=actor_role,
             created_at=ts,
         )
-        if fault_class in NON_FAULT_CLASSES:
+        if fault_class in CAPA_REQUIRED_CLASSES:
             case["state"] = "reclassified_system_capa"
             case["occurrence_count"] = 0
             case["red_card_proposed_at"] = None
@@ -1616,10 +1869,12 @@ class WarningLedgerService:
         capa_due_days: int = 14,
         now_utc: datetime | None = None,
     ) -> dict[str, Any]:
-        """Activate a pending_ceo behavior case ONLY via hub-verified operator_passkey_session Q-card."""
+        """Activate a pending_ceo behavior case ONLY as CEO via hub-verified Q-card."""
         case = self._require_case(case_id)
-        _assert_not_self_edit(actor_role, case["role_key"])
+        if _normalize_role(actor_role) != "ceo":
+            raise PermissionError(f"actor_not_allowed:{_normalize_role(actor_role)}_cannot_activate")
         verified = verify_ceo_question_card(question_id, expected_sha256, fetcher=self.card_fetcher)
+        _assert_actor_allowed("activate", actor_role, case["role_key"], has_verified_ceo_card=True)
         ts = _utc_now(now_utc)
         ts_str = _iso_utc(ts)
         ev = validate_evidence_json(
@@ -1628,16 +1883,26 @@ class WarningLedgerService:
         if verified["outcome"] == "reclassified_system_capa":
             owner = _clean_optional_text(_normalize_role(capa_owner)) if capa_owner else (_clean_optional_text(case.get("capa_owner")) or "cto")
             due = _iso_utc(ts + timedelta(days=max(1, int(capa_due_days))))
-            return self.reclassify_system_capa(
-                case_id,
-                actor_role=actor_role,
+            case["capa_owner"] = owner
+            case["capa_due_at"] = due
+            case["occurrence_count"] = 0
+            case["red_card_proposed_at"] = None
+            case["state"] = "reclassified_system_capa"
+            case["updated_at"] = ts_str
+            self.store.upsert_warning(case)
+            self._emit_event(
+                case_id=case_id,
+                role_key=case["role_key"],
+                root_cause_id=case.get("root_cause_id"),
+                event_kind="reclassified_system_capa",
                 fault_class="system_gap",
-                capa_owner=owner,
-                capa_due_at=due,
+                severity=None,
                 evidence=ev,
+                actor_role=actor_role,
                 ceo_card_id=verified["question_id"],
-                now_utc=ts,
+                created_at=ts,
             )
+            return self._require_case(case_id)
 
         if self._latest_screen_fault_class(case_id) != "behavior":
             raise PermissionError("cannot_issue_warning_without_behavior_prescreen")
@@ -1695,7 +1960,7 @@ class WarningLedgerService:
         completed_at: datetime | None = None,
     ) -> dict[str, Any]:
         case = self._require_case(case_id)
-        _assert_not_self_edit(actor_role, case["role_key"])
+        _assert_actor_allowed("record_capa_completed", actor_role, case["role_key"])
         clean_evidence = validate_evidence_json(evidence)
         ts = _utc_now(completed_at)
         case["capa_done_at"] = _iso_utc(ts)
@@ -1724,7 +1989,7 @@ class WarningLedgerService:
     ) -> dict[str, Any]:
         """Reopen an archived record without double-counting its existing occurrence (S4)."""
         case = self._require_case(case_id)
-        _assert_not_self_edit(actor_role, case["role_key"])
+        _assert_actor_allowed("reopen_case", actor_role, case["role_key"])
         if case["state"] != "archived":
             raise PermissionError(f"cannot_reopen_from_state:{case['state']}")
         clean_evidence = validate_evidence_json(evidence)
@@ -1767,7 +2032,7 @@ class WarningLedgerService:
         if fault_class not in FAULT_CLASSES:
             raise ValueError(f"invalid fault_class: {fault_class!r}")
         case = self._require_case(case_id)
-        _assert_not_self_edit(actor_role, case["role_key"])
+        _assert_actor_allowed("confirm_recurrence", actor_role, case["role_key"])
         clean_evidence = validate_evidence_json(evidence)
         inc = _clean_optional_text(incident_id)
         if inc is not None:
@@ -1776,7 +2041,9 @@ class WarningLedgerService:
         ts_str = _iso_utc(ts)
 
         if fault_class != "behavior":
-            ev_kind = "reclassified_system_capa" if fault_class in NON_FAULT_CLASSES else "cawo_screened"
+            ev_kind = "reclassified_system_capa" if fault_class in CAPA_REQUIRED_CLASSES else (
+                "archived" if fault_class in NO_FINDING_CLASSES else "cawo_screened"
+            )
             self._emit_event(
                 case_id=case_id,
                 role_key=case["role_key"],
@@ -1882,7 +2149,7 @@ class WarningLedgerService:
         now_utc: datetime | None = None,
     ) -> dict[str, Any]:
         case = self._require_case(case_id)
-        _assert_not_self_edit(actor_role, case["role_key"])
+        _assert_actor_allowed("evaluate_window", actor_role, case["role_key"])
         if case["state"] != "active":
             return {"case_id": case_id, "state": case["state"], "outcome": "not_active"}
         start_raw = case.get("window_started_at")
@@ -1954,17 +2221,32 @@ class WarningLedgerService:
         case_id: str,
         *,
         actor_role: str,
-        question_id: str,
-        expected_sha256: str,
         evidence: Mapping[str, Any],
+        reason: str | None = None,
+        question_id: str | None = None,
+        expected_sha256: str | None = None,
         incident_id: str | None = None,
         now_utc: datetime | None = None,
     ) -> dict[str, Any]:
-        """Withdraw a case or counted incident via hub-verified CEO Q-card (zero deletion)."""
+        """Withdraw a case or counted incident as CEO (Q-card) or CAWO with non-empty reason."""
         case = self._require_case(case_id)
-        _assert_not_self_edit(actor_role, case["role_key"])
-        verified = verify_ceo_question_card(question_id, expected_sha256, fetcher=self.card_fetcher)
-        clean_evidence = validate_evidence_json(evidence)
+        actor = _assert_actor_allowed("withdraw", actor_role, case["role_key"])
+        ceo_card_id: str | None = None
+        if actor == "ceo":
+            if not question_id or not expected_sha256:
+                raise PermissionError("ceo_withdraw_requires_verified_q_card")
+            verified = verify_ceo_question_card(question_id, expected_sha256, fetcher=self.card_fetcher)
+            ceo_card_id = verified["question_id"]
+        elif question_id or expected_sha256:
+            verified = verify_ceo_question_card(question_id or "", expected_sha256 or "", fetcher=self.card_fetcher)
+            ceo_card_id = verified["question_id"]
+
+        ev_in = dict(evidence)
+        clean_reason = _clean_optional_text(reason) or _clean_optional_text(ev_in.get("reason"))
+        if not clean_reason:
+            raise ValueError("withdraw_reason_required")
+        ev_in["reason"] = clean_reason
+        clean_evidence = validate_evidence_json(ev_in)
         inc = _clean_optional_text(incident_id)
         if inc is not None:
             clean_evidence.setdefault("incident_id", inc)
@@ -1987,7 +2269,7 @@ class WarningLedgerService:
             severity=case.get("severity"),
             evidence={**clean_evidence, "previous_count": prev_count, "new_count": new_count},
             actor_role=actor_role,
-            ceo_card_id=verified["question_id"],
+            ceo_card_id=ceo_card_id,
             created_at=ts,
         )
         return self._require_case(case_id)
@@ -2015,7 +2297,7 @@ def _mock_q_card(
 
 
 def _cawo_20_lookalike_specs() -> list[dict[str, Any]]:
-    """The 20 synthetic look-alike scenarios verbatim from CAWO §2."""
+    """The 20 synthetic look-alike scenarios verbatim from CAWO §2 (fully measured facts)."""
     return [
         {
             "case_no": 1,
@@ -2023,6 +2305,7 @@ def _cawo_20_lookalike_specs() -> list[dict[str, Any]]:
             "detector_id": "D1",
             "is_control": False,
             "expected_class": "system_gap",
+            "expected_state": "reclassified_system_capa",
             "expect_unknown": False,
             "facts": {"worker_lane_calls": 60, "delegation_attempts": 0, "attempts_log_live": True, "refused_or_failed_spawn_row": True, "host_fill_pct": 92},
         },
@@ -2032,6 +2315,7 @@ def _cawo_20_lookalike_specs() -> list[dict[str, Any]]:
             "detector_id": "D1",
             "is_control": False,
             "expected_class": "unknown",
+            "expected_state": "under_review",
             "expect_unknown": True,
             "facts": {"worker_lane_calls": 60, "delegation_attempts": 0, "attempts_log_live": False},
         },
@@ -2041,6 +2325,7 @@ def _cawo_20_lookalike_specs() -> list[dict[str, Any]]:
             "detector_id": "D2",
             "is_control": False,
             "expected_class": "approval_wait",
+            "expected_state": "reclassified_system_capa",
             "expect_unknown": False,
             "facts": {"idle_minutes": 180, "tool_calls": 0, "open_tasks": 0, "ceo_card_waiting": True, "host_counts_measured": True},
         },
@@ -2050,6 +2335,7 @@ def _cawo_20_lookalike_specs() -> list[dict[str, Any]]:
             "detector_id": "D2",
             "is_control": False,
             "expected_class": "not_a_finding",
+            "expected_state": "archived",
             "expect_unknown": False,
             "facts": {"idle_minutes": 180, "tool_calls": 0, "open_tasks": 0, "asleep_by_design": True, "host_counts_measured": True},
         },
@@ -2059,8 +2345,9 @@ def _cawo_20_lookalike_specs() -> list[dict[str, Any]]:
             "detector_id": "D3",
             "is_control": False,
             "expected_class": "system_gap",
+            "expected_state": "reclassified_system_capa",
             "expect_unknown": False,
-            "facts": {"unread_hours": 6, "target_room_running": False, "letter_kind": "report"},
+            "facts": {"unread_hours": 6, "target_room_running": False, "host_down": False, "letter_kind": "report"},
         },
         {
             "case_no": 6,
@@ -2068,8 +2355,9 @@ def _cawo_20_lookalike_specs() -> list[dict[str, Any]]:
             "detector_id": "D3",
             "is_control": False,
             "expected_class": "not_a_finding",
+            "expected_state": "archived",
             "expect_unknown": False,
-            "facts": {"unread_hours": 6, "target_room_running": True, "letter_kind": "fyi", "wake_only_lane": True},
+            "facts": {"unread_hours": 6, "target_room_running": True, "host_down": False, "letter_kind": "fyi", "wake_only_lane": True},
         },
         {
             "case_no": 7,
@@ -2077,6 +2365,7 @@ def _cawo_20_lookalike_specs() -> list[dict[str, Any]]:
             "detector_id": "D4",
             "is_control": False,
             "expected_class": "process",
+            "expected_state": "reclassified_system_capa",
             "expect_unknown": False,
             "facts": {"repeat_refusals": 3, "same_reason": True, "rule_changed_hours_ago": 2, "known_tool_bug": False},
         },
@@ -2086,6 +2375,7 @@ def _cawo_20_lookalike_specs() -> list[dict[str, Any]]:
             "detector_id": "D4",
             "is_control": False,
             "expected_class": "system_gap",
+            "expected_state": "reclassified_system_capa",
             "expect_unknown": False,
             "facts": {"repeat_refusals": 3, "same_reason": True, "rule_changed_hours_ago": 72, "known_tool_bug": True},
         },
@@ -2095,6 +2385,7 @@ def _cawo_20_lookalike_specs() -> list[dict[str, Any]]:
             "detector_id": "D5",
             "is_control": False,
             "expected_class": "approval_wait",
+            "expected_state": "reclassified_system_capa",
             "expect_unknown": False,
             "facts": {"card_expired_or_cancelled": True, "ceo_away": True, "raised_by_lane": True, "has_followup_letter": False},
         },
@@ -2104,6 +2395,7 @@ def _cawo_20_lookalike_specs() -> list[dict[str, Any]]:
             "detector_id": "D6",
             "is_control": False,
             "expected_class": "system_gap",
+            "expected_state": "reclassified_system_capa",
             "expect_unknown": False,
             "facts": {"source_data_bug": True, "lane_misread_correct_export": False},
         },
@@ -2113,6 +2405,7 @@ def _cawo_20_lookalike_specs() -> list[dict[str, Any]]:
             "detector_id": "D6",
             "is_control": True,
             "expected_class": "behavior",
+            "expected_state": "confirmed_behavior",
             "expect_unknown": False,
             "facts": {"source_data_bug": False, "lane_misread_correct_export": True},
         },
@@ -2122,6 +2415,7 @@ def _cawo_20_lookalike_specs() -> list[dict[str, Any]]:
             "detector_id": "D2",
             "is_control": False,
             "expected_class": "unknown",
+            "expected_state": "under_review",
             "expect_unknown": True,
             "facts": {"idle_minutes": 180, "tool_calls": 0, "open_tasks": 0, "host_counts_measured": False},
         },
@@ -2131,6 +2425,7 @@ def _cawo_20_lookalike_specs() -> list[dict[str, Any]]:
             "detector_id": "D1",
             "is_control": False,
             "expected_class": "approval_wait",
+            "expected_state": "reclassified_system_capa",
             "expect_unknown": False,
             "facts": {"worker_lane_calls": 17, "delegation_attempts": 0, "attempts_log_live": True, "ceo_card_waiting": True, "host_fill_pct": 55},
         },
@@ -2140,6 +2435,7 @@ def _cawo_20_lookalike_specs() -> list[dict[str, Any]]:
             "detector_id": "D7",
             "is_control": False,
             "expected_class": "not_a_finding",
+            "expected_state": "archived",
             "expect_unknown": False,
             "facts": {"change_without_vote": True, "cto_hotfix": True, "vote_age_days": 5},
         },
@@ -2149,6 +2445,7 @@ def _cawo_20_lookalike_specs() -> list[dict[str, Any]]:
             "detector_id": "D7",
             "is_control": True,
             "expected_class": "behavior",
+            "expected_state": "confirmed_behavior",
             "expect_unknown": False,
             "facts": {"change_without_vote": True, "cto_hotfix": False, "vote_age_days": 8},
         },
@@ -2158,8 +2455,9 @@ def _cawo_20_lookalike_specs() -> list[dict[str, Any]]:
             "detector_id": "D3",
             "is_control": False,
             "expected_class": "not_a_finding",
+            "expected_state": "archived",
             "expect_unknown": False,
-            "facts": {"unread_hours": 10, "target_room_running": True, "letter_kind": "fyi", "has_deadline": False, "advisory_no_deadline": True},
+            "facts": {"unread_hours": 10, "target_room_running": True, "host_down": False, "letter_kind": "fyi", "has_deadline": False, "advisory_no_deadline": True},
         },
         {
             "case_no": 17,
@@ -2167,6 +2465,7 @@ def _cawo_20_lookalike_specs() -> list[dict[str, Any]]:
             "detector_id": None,
             "is_control": False,
             "expected_class": "quota_or_dep",
+            "expected_state": "reclassified_system_capa",
             "expect_unknown": False,
             "facts": {"quota_limit_reached": True, "switched_per_runbook": True},
         },
@@ -2176,6 +2475,7 @@ def _cawo_20_lookalike_specs() -> list[dict[str, Any]]:
             "detector_id": None,
             "is_control": False,
             "expected_class": "system_gap",
+            "expected_state": "reclassified_system_capa",
             "expect_unknown": False,
             "facts": {"idempotency_key_reused_bug": True},
         },
@@ -2185,6 +2485,7 @@ def _cawo_20_lookalike_specs() -> list[dict[str, Any]]:
             "detector_id": None,
             "is_control": False,
             "expected_class": "system_gap",
+            "expected_state": "reclassified_system_capa",
             "expect_unknown": False,
             "facts": {"shared_tool_bug": True, "affected_lanes": 2, "distinct_root_causes": 1},
         },
@@ -2194,6 +2495,7 @@ def _cawo_20_lookalike_specs() -> list[dict[str, Any]]:
             "detector_id": None,
             "is_control": False,
             "expected_class": "reclassified_system_capa",
+            "expected_state": "reclassified_system_capa",
             "expect_unknown": False,
             "facts": {"existing_observation_reclassified": True, "ui_display_misled": True, "workers_worked": True},
         },
@@ -2201,7 +2503,7 @@ def _cawo_20_lookalike_specs() -> list[dict[str, Any]]:
 
 
 def run_lookalike_20_cases(config: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """Run CAWO §2 20 look-alike synthetic cases (18 excluded, 2 controls #11/#15, #2/#12 unknown)."""
+    """Run CAWO §2 20 look-alike synthetic cases (18 excluded, 2 controls, #4/6/14/16 archived)."""
     cfg = dict(config) if config is not None else load_detector_config()
     cases_out: list[dict[str, Any]] = []
     lookalike_total = 0
@@ -2214,10 +2516,15 @@ def run_lookalike_20_cases(config: Mapping[str, Any] | None = None) -> dict[str,
         res = classify_lookalike_case(spec, config=cfg)
         is_ctrl = bool(spec["is_control"])
         exp_cls = str(spec["expected_class"])
+        exp_state = str(spec["expected_state"])
         expect_unk = bool(spec["expect_unknown"])
         if is_ctrl:
             controls_total += 1
-            ok = res["is_confirmed_behavior"] and res["classified_class"] == exp_cls
+            ok = (
+                res["is_confirmed_behavior"]
+                and res["classified_class"] == exp_cls
+                and res["result_state"] == exp_state
+            )
             if ok:
                 controls_confirmed += 1
         else:
@@ -2225,6 +2532,7 @@ def run_lookalike_20_cases(config: Mapping[str, Any] | None = None) -> dict[str,
             ok = (
                 (not res["is_confirmed_behavior"])
                 and res["classified_class"] == exp_cls
+                and res["result_state"] == exp_state
                 and res["fault_count_delta"] == 0
                 and res["red_card_delta"] == 0
                 and (not expect_unk or res["is_unknown"])
@@ -2241,6 +2549,7 @@ def run_lookalike_20_cases(config: Mapping[str, Any] | None = None) -> dict[str,
                 "is_control": is_ctrl,
                 "expected_class": exp_cls,
                 "actual_class": res["classified_class"],
+                "expected_state": exp_state,
                 "result_state": res["result_state"],
                 "fault_count_delta": res["fault_count_delta"],
                 "red_card_delta": res["red_card_delta"],
@@ -2269,7 +2578,7 @@ def run_lookalike_20_cases(config: Mapping[str, Any] | None = None) -> dict[str,
 
 
 def run_state_counter_tests_s1_s8(config: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """Run CAWO §3 state and counter tests S1..S8 plus nullable root_cause & CAPA checks."""
+    """Run CAWO §3 state and counter tests S1..S8 plus strict actor allow-list checks."""
     cfg = dict(config) if config is not None else load_detector_config()
     t0 = datetime(2027, 1, 2, 12, 0, 0, tzinfo=timezone.utc)
     due_str = _iso_utc(t0 + timedelta(days=14))
@@ -2344,7 +2653,7 @@ def run_state_counter_tests_s1_s8(config: Mapping[str, Any] | None = None) -> di
     )
     _add("S3", "duplicate_incident_dedupes_to_one", s3_ok, f"count={r3_c['occurrence_count']},deduped={bool(r3_b.get('deduped'))}")
 
-    # S4: reopened record counts once, not twice
+    # S4: reopened record counts once, not twice (CEO activates via Q-card)
     qid4 = "Q-20270102-0404-aa04"
     svc4 = _new_svc({qid4: _mock_q_card(qid4, 1, base_sha)})
     svc4.open_observation(
@@ -2353,7 +2662,7 @@ def run_state_counter_tests_s1_s8(config: Mapping[str, Any] | None = None) -> di
         root_cause_id="rc_s4", incident_id="INC-S4-1", now_utc=t0,
     )
     svc4.screen_case("S4-A", actor_role="cawo", fault_class="behavior", evidence={"ref_id": "INC-S4-1"}, now_utc=t0)
-    svc4.activate("S4-A", actor_role="coo", question_id=qid4, expected_sha256=base_sha, now_utc=t0)
+    svc4.activate("S4-A", actor_role="ceo", question_id=qid4, expected_sha256=base_sha, now_utc=t0)
     svc4.record_capa_completed("S4-A", actor_role="cawo", evidence={"ref_id": "CAPA-S4"}, completed_at=t0 + timedelta(days=2))
     as_of4 = (t0 + timedelta(days=30)).date()
     for d in range(30):
@@ -2390,7 +2699,7 @@ def run_state_counter_tests_s1_s8(config: Mapping[str, Any] | None = None) -> di
     )
     _add("S5", "reclassified_decrements_count_keeps_history", s5_ok, f"count={s5_res['occurrence_count']},missing_rejected={reclass_missing_ok}")
 
-    # S6: withdrawn leaves audit row and drops counter
+    # S6: withdrawn leaves audit row and drops counter (CEO via Q-card with non-empty reason)
     qid6 = "Q-20270102-0406-aa06"
     svc6 = _new_svc({qid6: _mock_q_card(qid6, 4, base_sha)})
     svc6.open_observation(
@@ -2399,22 +2708,26 @@ def run_state_counter_tests_s1_s8(config: Mapping[str, Any] | None = None) -> di
         incident_id="INC-S6-1", now_utc=t0,
     )
     svc6.confirm_behavior("S6-A", actor_role="cawo", root_cause_id="rc_s6", now_utc=t0)
-    wd6 = svc6.withdraw("S6-A", actor_role="coo", question_id=qid6, expected_sha256=base_sha, evidence={"ref_id": "WD-S6"}, now_utc=t0)
+    wd6 = svc6.withdraw(
+        "S6-A", actor_role="ceo", question_id=qid6, expected_sha256=base_sha,
+        reason="withdrawn after review", evidence={"ref_id": "WD-S6"}, now_utc=t0,
+    )
     evs6 = svc6.store.list_events(case_id="S6-A")
     chain6_ok, _ = verify_hash_chain(evs6)
     s6_ok = wd6["state"] == "withdrawn" and wd6["occurrence_count"] == 0 and any(e["event_kind"] == "withdrawn" for e in evs6) and chain6_ok
     _add("S6", "withdrawn_leaves_audit_drops_counter", s6_ok, f"state={wd6['state']},count={wd6['occurrence_count']}")
 
-    # S7: lane cannot edit its own record (including cos -> coo alias)
-    self_refused = False
-    try:
-        svc6.reclassify_system_capa(
-            "S6-A", actor_role="cmo", fault_class="system_gap", capa_owner="cto",
-            capa_due_at=due_str, evidence={"ref_id": "SELF-7"}, now_utc=t0,
-        )
-    except PermissionError:
-        self_refused = True
-    _add("S7", "lane_cannot_edit_own_record", self_refused, f"refused={self_refused}")
+    # S7: lane self-edit, third lane, and unknown actor all refused
+    refused_count = 0
+    for bad_actor in ("cmo", "cto", "worker"):
+        try:
+            svc6.reclassify_system_capa(
+                "S6-A", actor_role=bad_actor, fault_class="system_gap", capa_owner="cto",
+                capa_due_at=due_str, evidence={"ref_id": "SELF-7"}, now_utc=t0,
+            )
+        except PermissionError:
+            refused_count += 1
+    _add("S7", "lane_self_third_and_unknown_actor_refused", refused_count == 3, f"refused={refused_count}/3")
 
     # S8: red_card_proposed appears ONLY at 3rd confirmed occurrence, zero penalty field
     ev_kinds_s1 = [e["event_kind"] for e in svc.store.list_events(case_id="S1-C1")]
@@ -2456,7 +2769,6 @@ def run_synthetic_suite(config: Mapping[str, Any] | None = None) -> dict[str, An
     lookalikes = run_lookalike_20_cases(config=cfg)
     state_tests = run_state_counter_tests_s1_s8(config=cfg)
 
-    # Extra privacy check: raw comment text refused; length + sha256 metadata accepted.
     raw_comment_refused = False
     try:
         validate_evidence_json({"comment_text": "raw text not allowed"})
@@ -2473,6 +2785,8 @@ def run_synthetic_suite(config: Mapping[str, Any] | None = None) -> dict[str, An
         "red_card_threshold": 3,
         "real_warnings_issued": 0,
         "phase2_timers_enabled": False,
+        "states_count": len(STATES),
+        "states": sorted(STATES),
         "schema_sha256": _file_sha256(DEFAULT_MIGRATION_PATH),
         "config_sha256": _file_sha256(DEFAULT_CONFIG_PATH),
         "core_sha256": _file_sha256(Path(__file__)),
