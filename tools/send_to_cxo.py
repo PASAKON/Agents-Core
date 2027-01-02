@@ -83,6 +83,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from lib import db
+from lib import delegation_audit
 from lib import mailbox
 from lib import mesh
 from lib import notify
@@ -624,9 +625,52 @@ end tell
         raise
 
 
+def _audit_wake_outcome() -> tuple[str, str]:
+    status, detail = last_wake_status()
+    if status == "ok":
+        return "ok", "wake_succeeded"
+    if status == "held":
+        return "wake_held", "wake_held_debounce_or_fyi"
+    if status == "failed":
+        low = (detail or "").lower()
+        if "timeout" in low or "timed out" in low:
+            return "wake_failed", "wake_reload_timeout"
+        return "wake_failed", "wake_failed_other"
+    return "ok", "none"
+
+
+def _audit_actor(identity: Identity | None) -> str | None:
+    if identity is None:
+        return None
+    from_role, from_sid = _mailbox_identity(identity)
+    return f"{from_role}-{from_sid}"
+
+
+def _audit_send_error(
+    action: str,
+    exc: BaseException,
+    *,
+    sender_identity: Identity | None,
+    target: str | None,
+    host: str | None,
+    task_id: str | None,
+    subject: str | None,
+) -> None:
+    outcome = "refused" if isinstance(exc, (PermissionError, ValueError)) else "error"
+    delegation_audit.record_attempt(
+        action=action,
+        outcome=outcome,
+        reason_code=delegation_audit.classify_exception_reason(exc),
+        actor=_audit_actor(sender_identity),
+        target=target,
+        host=host or self_host(),
+        task_id=delegation_audit.extract_safe_task_id(task_id, subject),
+    )
+
+
 def spawn(role: str, message: str, sender: str | None = None, *,
           subject: str | None = None, kind: str | None = None,
-          prio: str | None = None) -> str:
+          prio: str | None = None, task_id: str | None = None) -> str:
     """Ephemeral-spawn path: open a new tab for this request.
 
     Dedupe-checked: if an alive ephemeral tab with the same topic-slug
@@ -636,21 +680,36 @@ def spawn(role: str, message: str, sender: str | None = None, *,
     `kind` / `prio` go on the letter a reused tab gets (envelope mail, as in
     `send()`); a new tab takes the message as its first prompt, with no letter.
     """
-    check_kind_prio(kind, prio)
-    role = resolve_target_role(role)
-    if not is_c_level(role):
-        raise ValueError(
-            f"{role} is not a C-level role. Known C-level: {', '.join(c_level_roles())}"
+    sender_identity: Identity | None = None
+    target_label = role
+    try:
+        check_kind_prio(kind, prio)
+        role = resolve_target_role(role)
+        target_label = role
+        if not is_c_level(role):
+            raise ValueError(
+                f"{role} is not a C-level role. Known C-level: {', '.join(c_level_roles())}"
+            )
+        refusal = singleton_refusal(role)
+        if refusal:
+            raise ValueError(refusal)
+        from tools import clevel_gate  # noqa: PLC0415
+        refusal = clevel_gate.refusal(role, locks_dir=LOCKS_DIR)  # ORG_SINGLE_CLEVEL; the launcher re-checks
+        if refusal:
+            raise ValueError(refusal)
+        sender_identity = current_identity()
+        authorize(sender_identity, role, None, spawning=True)
+    except Exception as exc:
+        _audit_send_error(
+            "send_to_cxo_spawn",
+            exc,
+            sender_identity=sender_identity,
+            target=target_label,
+            host=self_host(),
+            task_id=task_id,
+            subject=subject,
         )
-    refusal = singleton_refusal(role)
-    if refusal:
-        raise ValueError(refusal)
-    from tools import clevel_gate  # noqa: PLC0415
-    refusal = clevel_gate.refusal(role, locks_dir=LOCKS_DIR)  # ORG_SINGLE_CLEVEL; the launcher re-checks
-    if refusal:
-        raise ValueError(refusal)
-    sender_identity = current_identity()
-    authorize(sender_identity, role, None, spawning=True)
+        raise
     label = _sender_label(sender_identity, sender)
     display = display_for(role)
     topic_slug = _make_topic_slug(message)
@@ -678,25 +737,26 @@ def spawn(role: str, message: str, sender: str | None = None, *,
                 continue
             if topic_file.read_text().strip() != topic_slug:
                 continue
-            # Match: reuse this alive ephemeral tab. Ownership was recorded
-            # when it was first created (by whoever spawned it, possibly a
-            # different sender) — reuse never re-records or transfers it.
-            # lock_file.stem is "<role>-req-XXXXXXXX"; strip the role prefix
-            # to recover the session id for the hop-log line.
-            #
-            # Delivery is mailbox+wake (task-093a3939) -- the same transport
-            # `send()` uses for a primary session -- not typing into the
-            # tab's composer. The reused session is alive and tmux-backed
-            # (`_spawn_new_ephemeral` below), so `_attempt_wake()` reaches it
-            # for real via `tools.session_name.lock_basename`.
             reused_sid = lock_file.stem[len(role) + 1:]
             from_role, from_sid = _mailbox_identity(sender_identity)
             chain = _chain_ids(sender_identity) + [f"{role}:{reused_sid}"]
-            mailbox.send(role, reused_sid, message, from_role, from_sid, chain=chain,
-                         **_envelope_kw(subject, kind=kind, prio=prio))
+            letter = mailbox.send(role, reused_sid, message, from_role, from_sid, chain=chain,
+                                  **_envelope_kw(subject, kind=kind, prio=prio))
+            _set_last_wake_status(None, "")
             wake_for_letter(role, reused_sid, label, mailbox.letter_prio(kind, prio),
                             mailbox.letter_kind(kind, message))
             _log_hop(sender_identity, role, reused_sid)
+            out_status, reason = _audit_wake_outcome()
+            delegation_audit.record_attempt(
+                action="send_to_cxo_spawn",
+                outcome=out_status,
+                reason_code=reason,
+                actor=_audit_actor(sender_identity),
+                target=f"{role}-{reused_sid}",
+                host=self_host(),
+                task_id=delegation_audit.extract_safe_task_id(task_id, subject),
+                letter_id=letter.stem if isinstance(letter, Path) else None,
+            )
             return (f"reused {display} ephemeral tab {lock_file.stem}: {full_text}"
                     + _subject_note(subject, message))
         except OSError:
@@ -710,12 +770,30 @@ def spawn(role: str, message: str, sender: str | None = None, *,
 
     try:
         _spawn_new_ephemeral(role, session_id, tab_title, full_text)
-    except Exception:
+    except Exception as exc:
         topic_path.unlink(missing_ok=True)
+        _audit_send_error(
+            "send_to_cxo_spawn",
+            exc,
+            sender_identity=sender_identity,
+            target=f"{role}-{session_id}",
+            host=self_host(),
+            task_id=task_id,
+            subject=subject,
+        )
         raise
 
     record_spawn(sender_identity, role, session_id)
     _log_hop(sender_identity, role, session_id)
+    delegation_audit.record_attempt(
+        action="send_to_cxo_spawn",
+        outcome="ok",
+        reason_code="none",
+        actor=_audit_actor(sender_identity),
+        target=f"{role}-{session_id}",
+        host=self_host(),
+        task_id=delegation_audit.extract_safe_task_id(task_id, subject),
+    )
     return f"spawned new {display} tab [{session_id}]: {full_text}"
 
 
@@ -958,7 +1036,7 @@ def dispatch_letter(
 
 def send(role: str, message: str, sender: str | None = None, *,
          subject: str | None = None, kind: str | None = None,
-         prio: str | None = None) -> str:
+         prio: str | None = None, task_id: str | None = None) -> str:
     """Programmatic API (legacy path). Returns one-line summary string.
 
     Task task-de2cdc15 (CEO directive 2026-08-14, option A): queues the
@@ -999,40 +1077,68 @@ def send(role: str, message: str, sender: str | None = None, *,
     see `_active_session_id()`). Raises PermissionError when the routing
     guard refuses the hop (see `authorize()`); a refusal writes nothing.
     """
-    check_kind_prio(kind, prio)
-    role = resolve_target_role(role)
-    cleaned_target = (role or "").strip().lower()
-    if cleaned_target == PM_ROLE:
-        return _send_to_pm(None, message, sender, subject=subject, kind=kind, prio=prio)
-    pm_target = PM_TARGET_RE.fullmatch(cleaned_target)
-    if pm_target:
-        return _send_to_pm(pm_target.group(1), message, sender, subject=subject, kind=kind, prio=prio)
-    ph_target = PH_TARGET_RE.fullmatch(cleaned_target)
-    if ph_target:
-        return _send_to_ph(ph_target.group(1), message, sender, subject=subject,
-                           kind=kind, prio=prio)
-    if not is_c_level(role):
-        raise ValueError(
-            f"{role} is not a C-level role. Known C-level: {', '.join(c_level_roles())}"
+    sender_identity: Identity | None = None
+    target_label = role
+    host_label = self_host()
+    pm_dispatch: tuple[str | None] | None = None
+    ph_dispatch: str | None = None
+    try:
+        check_kind_prio(kind, prio)
+        role = resolve_target_role(role)
+        target_label = role
+        cleaned_target = (role or "").strip().lower()
+        if cleaned_target == PM_ROLE:
+            pm_dispatch = (None,)
+        else:
+            pm_target = PM_TARGET_RE.fullmatch(cleaned_target)
+            if pm_target:
+                pm_dispatch = (pm_target.group(1),)
+            else:
+                ph_target = PH_TARGET_RE.fullmatch(cleaned_target)
+                if ph_target:
+                    ph_dispatch = ph_target.group(1)
+        if pm_dispatch is None and ph_dispatch is None:
+            if not is_c_level(role):
+                raise ValueError(
+                    f"{role} is not a C-level role. Known C-level: {', '.join(c_level_roles())}"
+                )
+            sid = _ph_owner_session(role)
+            remote = None if sid else _ph_remote_owner(role)
+            waits = bool(remote) and not mesh.enabled()   # this host may not dial the owner's
+            if remote:
+                sid = remote[1]
+                host_label = remote[0]
+            ended = _ph_recorded_owner(role) if not sid else None
+            sid = sid or _active_session_id(role)
+            if not sid:
+                remote = _remote_target(role)  # None unless ORG_MESH_DISPATCH names one other host
+                if remote is None:
+                    how = ("/spawn-coo (bash scripts/spawn-coo.sh)" if role in SINGLETON_ROLES
+                           else f"bash scripts/spawn-cxo.sh --role {role}")
+                    raise ValueError(
+                        f"no active {display_for(role)} session found. Spawn one first: {how}"
+                    )
+                sid = remote[1]
+                host_label = remote[0]
+            target_label = f"{role}-{sid}"
+            sender_identity = current_identity()
+            authorize(sender_identity, role, sid, spawning=False)
+    except Exception as exc:
+        _audit_send_error(
+            "send_to_cxo",
+            exc,
+            sender_identity=sender_identity,
+            target=target_label,
+            host=host_label,
+            task_id=task_id,
+            subject=subject,
         )
-    sid = _ph_owner_session(role)
-    remote = None if sid else _ph_remote_owner(role)
-    waits = bool(remote) and not mesh.enabled()   # this host may not dial the owner's
-    if remote:
-        sid = remote[1]
-    ended = _ph_recorded_owner(role) if not sid else None
-    sid = sid or _active_session_id(role)
-    if not sid:
-        remote = _remote_target(role)  # None unless ORG_MESH_DISPATCH names one other host
-        if remote is None:
-            how = ("/spawn-coo (bash scripts/spawn-coo.sh)" if role in SINGLETON_ROLES
-                   else f"bash scripts/spawn-cxo.sh --role {role}")
-            raise ValueError(
-                f"no active {display_for(role)} session found. Spawn one first: {how}"
-            )
-        sid = remote[1]
-    sender_identity = current_identity()
-    authorize(sender_identity, role, sid, spawning=False)
+        raise
+    if pm_dispatch is not None:
+        return _send_to_pm(pm_dispatch[0], message, sender, subject=subject, kind=kind, prio=prio, task_id=task_id)
+    if ph_dispatch is not None:
+        return _send_to_ph(ph_dispatch, message, sender, subject=subject,
+                           kind=kind, prio=prio, task_id=task_id)
     label = _sender_label(sender_identity, sender)
     _log_hop(sender_identity, role, sid)
     from_role, from_sid = _mailbox_identity(sender_identity)
@@ -1053,15 +1159,34 @@ def send(role: str, message: str, sender: str | None = None, *,
                                from_role=from_role, from_session=from_sid,
                                from_host=self_host(), kind=kind, prio=prio)
         target = f"{display_for(role)} #{sid}"
-        # the letters row has no subject column: the far side stands the
-        # body's first 80 characters in (node_dispatch._write_clevel_letter)
         note = _subject_note(None, message) + _remote_kind_note(kind, prio) + quiet_note
+        safe_task = delegation_audit.extract_safe_task_id(task_id, subject)
         if waits:
+            delegation_audit.record_attempt(
+                action="send_to_cxo",
+                outcome="wake_held",
+                reason_code="mesh_dispatch_disabled",
+                actor=_audit_actor(sender_identity),
+                target=f"{role}-{sid}",
+                host=host,
+                task_id=safe_task,
+                letter_id=str(lid),
+            )
             return (f"queued for {host}, whose watchdog collects it: {target} (letter {lid}): "
                     f"[{label}] : {message}") + note
-        if dispatch_letter(lid) == "delivered":
+        delivered = dispatch_letter(lid) == "delivered"
+        delegation_audit.record_attempt(
+            action="send_to_cxo",
+            outcome="ok" if delivered else "wake_held",
+            reason_code="wake_succeeded" if delivered else "wake_failed_other",
+            actor=_audit_actor(sender_identity),
+            target=f"{role}-{sid}",
+            host=host,
+            task_id=safe_task,
+            letter_id=str(lid),
+        )
+        if delivered:
             return f"delivered to {target} on {host}: [{label}] : {message}" + note
-        # Not an error: the row stays pending and the watchdog retries it.
         return f"queued for {host}: {target} (letter {lid}): [{label}] : {message}" + note
     chain = _chain_ids(sender_identity) + [f"{role}:{sid}"]
     letter = mailbox.send(role, sid, message, from_role, from_sid, chain=chain,
@@ -1071,6 +1196,17 @@ def send(role: str, message: str, sender: str | None = None, *,
     _set_last_wake_status(None, "")
     wake_for_letter(role, sid, label, mailbox.letter_prio(kind, prio),
                     effective_kind, force_wake=force_report_wake)
+    out_status, reason = _audit_wake_outcome()
+    delegation_audit.record_attempt(
+        action="send_to_cxo",
+        outcome=out_status,
+        reason_code=reason,
+        actor=_audit_actor(sender_identity),
+        target=f"{role}-{sid}",
+        host=self_host(),
+        task_id=delegation_audit.extract_safe_task_id(task_id, subject),
+        letter_id=letter.stem if isinstance(letter, Path) else None,
+    )
     return (f"queued to {display_for(role)} #{sid}: [{label}] : {message}"
             + _subject_note(subject, message) + quiet_note)
 
@@ -1145,27 +1281,42 @@ def _ph_remote_owner(role: str) -> tuple[str, str] | None:
 
 def _send_to_ph(sid: str, message: str, sender: str | None = None, *,
                 subject: str | None = None, kind: str | None = None,
-                prio: str | None = None) -> str:
+                prio: str | None = None, task_id: str | None = None) -> str:
     """Queue a letter in a live Project Head's box (org restructure P2).
     Same host, except a Paseo PH this host started over the mesh: its
     `.remote` record names where it runs (tools.spawn_ph._record_remote_ph)."""
     from tools import clevel_gate  # noqa: PLC0415
     host = None
-    if not clevel_gate.live_lock(PH_ROLE, sid, LOCKS_DIR):
-        record = LOCKS_DIR / f"{PH_ROLE}-{sid}.remote"
-        if record.is_file() and _trusted_record(record):
-            remote_host = record.read_text(encoding="utf-8").strip()
-            if not mesh.enabled():
-                raise ValueError(
-                    f"Project Head #{sid} is remote on {remote_host}, "
-                    "but ORG_MESH_DISPATCH is not set in this shell"
-                )
-            host = remote_host
-    if host is None and not clevel_gate.live_lock(PH_ROLE, sid, LOCKS_DIR):
-        raise ValueError(f"no live Project Head #{sid} on this host "
-                         f"(bash scripts/live-sessions.sh lists the live ones)")
-    sender_identity = current_identity()
-    authorize(sender_identity, PH_ROLE, sid, spawning=False)
+    sender_identity: Identity | None = None
+    target_label = f"{PH_ROLE}-{sid}"
+    safe_task = delegation_audit.extract_safe_task_id(task_id, subject)
+    try:
+        if not clevel_gate.live_lock(PH_ROLE, sid, LOCKS_DIR):
+            record = LOCKS_DIR / f"{PH_ROLE}-{sid}.remote"
+            if record.is_file() and _trusted_record(record):
+                remote_host = record.read_text(encoding="utf-8").strip()
+                if not mesh.enabled():
+                    raise ValueError(
+                        f"Project Head #{sid} is remote on {remote_host}, "
+                        "but ORG_MESH_DISPATCH is not set in this shell"
+                    )
+                host = remote_host
+        if host is None and not clevel_gate.live_lock(PH_ROLE, sid, LOCKS_DIR):
+            raise ValueError(f"no live Project Head #{sid} on this host "
+                             f"(bash scripts/live-sessions.sh lists the live ones)")
+        sender_identity = current_identity()
+        authorize(sender_identity, PH_ROLE, sid, spawning=False)
+    except Exception as exc:
+        _audit_send_error(
+            "send_to_cxo",
+            exc,
+            sender_identity=sender_identity,
+            target=target_label,
+            host=host or self_host(),
+            task_id=task_id,
+            subject=subject,
+        )
+        raise
     label = _sender_label(sender_identity, sender)
     _log_hop(sender_identity, PH_ROLE, sid)
     from_role, from_sid = _mailbox_identity(sender_identity)
@@ -1174,6 +1325,15 @@ def _send_to_ph(sid: str, message: str, sender: str | None = None, *,
         tab_prompt = f"[{label}] ({subject}): {message}" if subject else f"[{label}]: {message}"
         tab_sent = paseo_ph.shadow_tab_send(sid, tab_prompt)
         if tab_sent is True:
+            delegation_audit.record_attempt(
+                action="send_to_cxo",
+                outcome="ok",
+                reason_code="wake_succeeded",
+                actor=_audit_actor(sender_identity),
+                target=target_label,
+                host=host,
+                task_id=safe_task,
+            )
             return (
                 f"delivered via shadow tab to Project Head #{sid} on {host}: [{label}] : {message}"
                 + _subject_note(subject, message)
@@ -1181,31 +1341,55 @@ def _send_to_ph(sid: str, message: str, sender: str | None = None, *,
         if paseo_ph.enabled():
             if tab_sent is None:
                 if paseo_ph._retry_agent_ls(attempts=2, timeout=25) is None:
-                    raise PermissionError(
+                    exc = PermissionError(
                         f"refused (CEO hard rule 2026-12-26, O-20261226-2129-e042): "
                         f"Paseo did not answer, try again in a minute "
                         f"(could not verify Shadow Tab for Project Head #{sid} on {host}; "
                         f"invisible background letters are forbidden)."
                     )
+                    _audit_send_error(
+                        "send_to_cxo", exc, sender_identity=sender_identity,
+                        target=target_label, host=host, task_id=task_id, subject=subject,
+                    )
+                    raise exc
                 tab_sent = paseo_ph.shadow_tab_send(sid, tab_prompt)
                 if tab_sent is True:
+                    delegation_audit.record_attempt(
+                        action="send_to_cxo",
+                        outcome="ok",
+                        reason_code="wake_succeeded",
+                        actor=_audit_actor(sender_identity),
+                        target=target_label,
+                        host=host,
+                        task_id=safe_task,
+                    )
                     return (
                         f"delivered via shadow tab to Project Head #{sid} on {host}: [{label}] : {message}"
                         + _subject_note(subject, message)
                     )
             if tab_sent is False:
-                raise PermissionError(
+                exc = PermissionError(
                     f"refused (CEO hard rule 2026-12-26, O-20261226-2129-e042): "
                     f"Paseo send failed (daemon busy?), retry "
                     f"(Shadow Tab found for Project Head #{sid} on {host}; "
                     f"invisible background letters are forbidden)."
                 )
-            raise PermissionError(
+                _audit_send_error(
+                    "send_to_cxo", exc, sender_identity=sender_identity,
+                    target=target_label, host=host, task_id=task_id, subject=subject,
+                )
+                raise exc
+            exc = PermissionError(
                 f"refused (CEO hard rule 2026-12-26, O-20261226-2129-e042): cross-host delegation to "
                 f"Project Head #{sid} on {host} must go through a Shadow Tab hidden under your CXO "
                 f"workspace tabs (top-right drawer), never invisible background letters. "
                 f"Spawn with --runner paseo on {host} or bind its shadow tab first."
             )
+            _audit_send_error(
+                "send_to_cxo", exc, sender_identity=sender_identity,
+                target=target_label, host=host, task_id=task_id, subject=subject,
+            )
+            raise exc
         lid = db.create_letter(host, PH_ROLE, message, to_session=sid, from_role=from_role,
                                from_session=from_sid, from_host=self_host(), kind=kind, prio=prio)
         note = _subject_note(None, message) + _remote_kind_note(kind, prio)
@@ -1213,49 +1397,105 @@ def _send_to_ph(sid: str, message: str, sender: str | None = None, *,
         outcome = dispatch_letter(lid, reply)
         tail = f"Project Head #{sid} (letter {lid}): [{label}] : {message}" + note
         if outcome == "refused":
+            delegation_audit.record_attempt(
+                action="send_to_cxo", outcome="refused", reason_code="transport_error",
+                actor=_audit_actor(sender_identity), target=target_label, host=host,
+                task_id=safe_task, letter_id=str(lid),
+            )
             return f"refused by {host}, kept pending for retry: {reply.get('error') or 'no reason'}: {tail}"
         if outcome != "delivered":
+            delegation_audit.record_attempt(
+                action="send_to_cxo", outcome="wake_held", reason_code="wake_failed_other",
+                actor=_audit_actor(sender_identity), target=target_label, host=host,
+                task_id=safe_task, letter_id=str(lid),
+            )
             return f"queued for {host}: {tail}"
         if (reply.get("result") or {}).get("woke") is False:
+            delegation_audit.record_attempt(
+                action="send_to_cxo", outcome="wake_failed", reason_code="wake_failed_other",
+                actor=_audit_actor(sender_identity), target=target_label, host=host,
+                task_id=safe_task, letter_id=str(lid),
+            )
             return f"stored, not woken, on {host}: {tail}"
+        delegation_audit.record_attempt(
+            action="send_to_cxo", outcome="ok", reason_code="wake_succeeded",
+            actor=_audit_actor(sender_identity), target=target_label, host=host,
+            task_id=safe_task, letter_id=str(lid),
+        )
         return f"delivered on {host}: {tail}"
     chain = _chain_ids(sender_identity) + [f"{PH_ROLE}:{sid}"]
-    mailbox.send(PH_ROLE, sid, message, from_role, from_sid, chain=chain,
-                 **_envelope_kw(subject, kind=kind, prio=prio))
+    letter = mailbox.send(PH_ROLE, sid, message, from_role, from_sid, chain=chain,
+                          **_envelope_kw(subject, kind=kind, prio=prio))
     ph_effective_kind = mailbox.letter_kind(kind, message)
     _set_last_wake_status(None, "")
     wake_for_letter(PH_ROLE, sid, label, mailbox.letter_prio(kind, prio),
                     ph_effective_kind, force_wake=_report_wakes_immediately(sender_identity, ph_effective_kind))
+    out_status, reason = _audit_wake_outcome()
+    delegation_audit.record_attempt(
+        action="send_to_cxo",
+        outcome=out_status,
+        reason_code=reason,
+        actor=_audit_actor(sender_identity),
+        target=target_label,
+        host=self_host(),
+        task_id=safe_task,
+        letter_id=letter.stem if isinstance(letter, Path) else None,
+    )
     return (f"queued to Project Head #{sid}: [{label}] : {message}"
             + _subject_note(subject, message))
 
 
 def _send_to_pm(sid: str | None, message: str, sender: str | None = None, *,
                 subject: str | None = None, kind: str | None = None,
-                prio: str | None = None) -> str:
+                prio: str | None = None, task_id: str | None = None) -> str:
     """Queue a letter in the live `project_manager` inbox and wake its Paseo room."""
-    target_sid = sid or _active_session_id(PM_ROLE)
-    if not target_sid:
-        raise ValueError(f"no active {PM_ROLE} session found")
-    claim_status = agent_transport._pm_claim_status(target_sid, LOCKS_DIR)
-    if claim_status == "unreadable":
-        raise ValueError(
-            f"{PM_ROLE} claim {PM_ROLE}-{target_sid}.paseo is unreadable (check permissions)"
+    sender_identity: Identity | None = None
+    target_sid = sid
+    try:
+        target_sid = sid or _active_session_id(PM_ROLE)
+        if not target_sid:
+            raise ValueError(f"no active {PM_ROLE} session found")
+        claim_status = agent_transport._pm_claim_status(target_sid, LOCKS_DIR)
+        if claim_status == "unreadable":
+            raise ValueError(
+                f"{PM_ROLE} claim {PM_ROLE}-{target_sid}.paseo is unreadable (check permissions)"
+            )
+        if claim_status != "valid":
+            raise ValueError(f"no active {PM_ROLE} session found")
+        sender_identity = current_identity()
+        authorize(sender_identity, PM_ROLE, target_sid, spawning=False)
+    except Exception as exc:
+        _audit_send_error(
+            "send_to_cxo",
+            exc,
+            sender_identity=sender_identity,
+            target=f"{PM_ROLE}-{target_sid}" if target_sid else PM_ROLE,
+            host=self_host(),
+            task_id=task_id,
+            subject=subject,
         )
-    if claim_status != "valid":
-        raise ValueError(f"no active {PM_ROLE} session found")
-    sender_identity = current_identity()
-    authorize(sender_identity, PM_ROLE, target_sid, spawning=False)
+        raise
     label = _sender_label(sender_identity, sender)
     _log_hop(sender_identity, PM_ROLE, target_sid)
     from_role, from_sid = _mailbox_identity(sender_identity)
     chain = _chain_ids(sender_identity) + [f"{PM_ROLE}:{target_sid}"]
-    mailbox.send(PM_ROLE, target_sid, message, from_role, from_sid, chain=chain,
-                 **_envelope_kw(subject, kind=kind, prio=prio))
+    letter = mailbox.send(PM_ROLE, target_sid, message, from_role, from_sid, chain=chain,
+                          **_envelope_kw(subject, kind=kind, prio=prio))
     pm_effective_kind = mailbox.letter_kind(kind, message)
     _set_last_wake_status(None, "")
     wake_for_letter(PM_ROLE, target_sid, label, mailbox.letter_prio(kind, prio),
                     pm_effective_kind, force_wake=True)
+    out_status, reason = _audit_wake_outcome()
+    delegation_audit.record_attempt(
+        action="send_to_cxo",
+        outcome=out_status,
+        reason_code=reason,
+        actor=_audit_actor(sender_identity),
+        target=f"{PM_ROLE}-{target_sid}",
+        host=self_host(),
+        task_id=delegation_audit.extract_safe_task_id(task_id, subject),
+        letter_id=letter.stem if isinstance(letter, Path) else None,
+    )
     return (f"queued to {PM_ROLE} #{target_sid}: [{label}] : {message}"
             + _subject_note(subject, message))
 
@@ -1284,7 +1524,7 @@ def _share_letter(letter: Path | None) -> None:
 def _usage() -> str:
     return (
         'usage: python -m tools.send_to_cxo [--spawn] [--from <role>] [--subject "<one line>"] '
-        '[--kind <kind>] [--prio normal|urgent] <target_role> "<message>"\n'
+        '[--kind <kind>] [--prio normal|urgent] [--task-id <id>] <target_role> "<message>"\n'
         f"  <kind>: {'|'.join(SENDER_KINDS)} (stored with ORG_MAIL_ENVELOPE on)\n"
         f"  <target_role>: {'|'.join(c_level_roles())}"
     )
@@ -1295,6 +1535,7 @@ def main() -> int:
     sender_override = None
     do_spawn = False
     subject = None
+    task_id = None
     envelope: dict[str, str] = {}
 
     remaining: list[str] = []
@@ -1319,6 +1560,16 @@ def main() -> int:
                 return 1
             subject = argv[i + 1]
             i += 1
+        elif a == "--task-id":
+            if i + 1 >= len(argv):
+                print("--task-id requires a value", file=sys.stderr)
+                return 1
+            try:
+                task_id = delegation_audit.validate_task_id(argv[i + 1])
+            except ValueError as e:
+                print(str(e), file=sys.stderr)
+                return 1
+            i += 1
         elif a in ("--kind", "--prio"):
             if i + 1 >= len(argv):
                 print(f"{a} requires a value", file=sys.stderr)
@@ -1336,9 +1587,9 @@ def main() -> int:
     role, message = argv[0], argv[1]
     try:
         if do_spawn:
-            result = spawn(role, message, sender_override, subject=subject, **envelope)
+            result = spawn(role, message, sender_override, subject=subject, task_id=task_id, **envelope)
         else:
-            result = send(role, message, sender_override, subject=subject, **envelope)
+            result = send(role, message, sender_override, subject=subject, task_id=task_id, **envelope)
     except ValueError as e:
         print(str(e), file=sys.stderr)
         return 2
