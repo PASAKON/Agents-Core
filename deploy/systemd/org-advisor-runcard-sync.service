@@ -1,0 +1,20 @@
+[Unit]
+Description=D010 Phase 1A one-way read-only RunCard projection sync to owner-only Drive
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/MoonieXHQ/Agents/Core
+Environment=HOME=/root
+Environment=PYTHONUNBUFFERED=1
+Environment=ORG_HOST=contabo
+ProtectSystem=strict
+NoNewPrivileges=yes
+PrivateTmp=yes
+ReadOnlyPaths=/opt/MoonieXHQ/Projects/MoonieX/Console/data /etc/org-flags
+StateDirectory=org-advisor-bridge/d010
+ReadWritePaths=-/var/lib/org-advisor-bridge/d010
+ExecStart=/opt/MoonieXHQ/Agents/Core/.venv/bin/python /opt/MoonieXHQ/Agents/Core/tools/infisical_setup.py run Agents-Core prod --as contabo -- /opt/MoonieXHQ/Agents/Core/.venv/bin/python /opt/MoonieXHQ/Agents/Core/tools/d010_runcard_sync.py --json
+TimeoutStartSec=90s

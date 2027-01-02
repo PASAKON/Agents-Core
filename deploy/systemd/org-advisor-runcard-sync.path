@@ -1,0 +1,9 @@
+[Unit]
+Description=Trigger D010 Phase 1A RunCard projection sync on Console run-ledger change
+
+[Path]
+PathModified=/opt/MoonieXHQ/Projects/MoonieX/Console/data/run-ledger.jsonl
+Unit=org-advisor-runcard-sync.service
+
+[Install]
+WantedBy=paths.target
