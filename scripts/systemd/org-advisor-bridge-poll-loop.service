@@ -12,7 +12,7 @@ CPUQuota=15%
 MemoryMax=96M
 WorkingDirectory=/opt/MoonieXHQ/Agents/Core
 Environment=ADVISOR_FALLBACK_POLL_S=300
-ExecStart=/bin/bash /opt/MoonieXHQ/Agents/Core/scripts/hub/with-org-db-env.sh /opt/MoonieXHQ/Agents/Core/.venv/bin/python /opt/MoonieXHQ/Agents/Core/tools/advisor_bridge.py poll-loop --interval 300
+ExecStart=/bin/bash /opt/MoonieXHQ/Agents/Core/scripts/hub/with-org-db-env.sh /opt/MoonieXHQ/Agents/Core/.venv/bin/python /opt/MoonieXHQ/Agents/Core/tools/advisor_bridge.py poll-loop --interval 300 --listen-host auto-docker --listen-port 8649
 
 [Install]
 WantedBy=multi-user.target

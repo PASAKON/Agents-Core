@@ -22,7 +22,9 @@ Hard guarantees:
 from __future__ import annotations
 
 import argparse
+import array
 import base64
+from collections import deque
 from contextlib import contextmanager
 from email.message import EmailMessage
 try:
@@ -30,14 +32,19 @@ try:
 except ImportError:  # pragma: no cover -- non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 import grp
+import hmac
+import http.server
 import importlib.util
+import ipaddress
 import json
 import os
 import pwd
 import re
 import secrets
 import signal
+import socket
 import stat
+import struct
 import sys
 import tempfile
 import threading
@@ -49,6 +56,11 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
+
+try:
+    import psutil
+except ImportError:  # pragma: no cover -- optional fallback if psutil unavailable
+    psutil = None  # type: ignore[assignment]
 
 import yaml
 
@@ -104,7 +116,19 @@ WEBHOOK_SECRET_PATH = Path(
 )
 WAKE_STAMP_PATH = Path(os.environ.get("ADVISOR_WAKE_STAMP_FILE", "/run/org-advisor-webhook/wake.stamp"))
 RUNCARD_STAMP_PATH = Path(os.environ.get("ADVISOR_RUNCARD_STAMP_FILE", "/run/org-advisor-webhook/runcard.stamp"))
-DEFAULT_WEBHOOK_URL = os.environ.get("ADVISOR_WEBHOOK_URL", "https://terminal.mooniex.com/webhooks/advisor-drive")
+DEFAULT_WEBHOOK_URL = os.environ.get("ADVISOR_WEBHOOK_URL", "https://webhook.mooniex.com/webhooks/advisor-drive")
+DEFAULT_WEBHOOK_LISTEN_PORT = int(os.environ.get("ADVISOR_WEBHOOK_LISTEN_PORT", "8649"))
+WEBHOOK_ROUTE_PATH = "/webhooks/advisor-drive"
+_LOOPBACK_NET = ipaddress.ip_network("127.0.0.0/8")
+_DOCKER_BRIDGE_NET = ipaddress.ip_network("172.16.0.0/12")
+_VALID_WEBHOOK_STATES = frozenset({"sync", "change", "update", "add"})
+_WEBHOOK_MAX_BODY_BYTES = 4096
+_WEBHOOK_MAX_SECRET_BYTES = 16384
+_WEBHOOK_MIN_TOKEN_LEN = 32
+_WEBHOOK_RATE_WINDOW_MS = 60_000
+_WEBHOOK_RATE_GLOBAL_LIMIT = 60
+_WEBHOOK_RATE_PER_IP_LIMIT = 30
+_WEBHOOK_RATE_MAX_BUCKETS = 1024
 DEFAULT_FALLBACK_POLL_S = float(os.environ.get("ADVISOR_FALLBACK_POLL_S", "300.0"))
 DEFAULT_EA_BOARD_DOC_ID = os.environ.get("ADVISOR_EA_BOARD_DOC_ID", "")
 LOCAL_EA_BOARD_PATH = Path(
@@ -892,6 +916,390 @@ def _read_stamp_ns(path: Path | None) -> int | None:
     return int(st.st_mtime_ns)
 
 
+def _is_safe_webhook_ipv4(value: str) -> bool:
+    try:
+        addr = ipaddress.ip_address((value or "").strip())
+    except ValueError:
+        return False
+    return isinstance(addr, ipaddress.IPv4Address) and (addr in _LOOPBACK_NET or addr in _DOCKER_BRIDGE_NET)
+
+
+def _iter_ipv4_if_addrs_stdlib() -> list[str]:
+    """Enumerate local IPv4 interface addresses via Linux SIOCGIFCONF when psutil is unavailable."""
+    if fcntl is None or not hasattr(socket, "AF_INET"):
+        return []
+    siocgifconf = 0x8912
+    ifreq_size = 40 if struct.calcsize("P") == 8 else 32
+    buf_bytes = 65536
+    raw = array.array("B", b"\0" * buf_bytes)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        ifconf = struct.pack("iL", buf_bytes, raw.buffer_info()[0])
+        out = fcntl.ioctl(sock.fileno(), siocgifconf, ifconf)
+        out_size = struct.unpack("iL", out)[0]
+    except OSError:
+        return []
+    finally:
+        sock.close()
+    data = raw.tobytes()[:out_size]
+    found: list[str] = []
+    for off in range(0, len(data) - ifreq_size + 1, ifreq_size):
+        chunk = data[off : off + ifreq_size]
+        fam = struct.unpack_from("H", chunk, 16)[0]
+        if fam == socket.AF_INET:
+            found.append(socket.inet_ntoa(chunk[20:24]))
+    return found
+
+
+def resolve_safe_webhook_bind_hosts(spec: str) -> list[str]:
+    """Resolve webhook bind hosts restricted strictly to 127.0.0.0/8 and 172.16.0.0/12 IPv4 literals."""
+    raw = (spec or "").strip()
+    if not raw:
+        return []
+    if raw.lower() == "auto-docker":
+        docker_ips: set[str] = set()
+        if psutil is not None:
+            cand_ips = [
+                str(getattr(entry, "address", "") or "").strip()
+                for addrs in (psutil.net_if_addrs() or {}).values()
+                for entry in addrs
+                if getattr(entry, "family", None) == socket.AF_INET
+            ]
+        else:
+            cand_ips = _iter_ipv4_if_addrs_stdlib()
+        for ip_txt in cand_ips:
+            try:
+                addr = ipaddress.ip_address(ip_txt)
+            except ValueError:
+                continue
+            if isinstance(addr, ipaddress.IPv4Address) and addr in _DOCKER_BRIDGE_NET:
+                docker_ips.add(str(addr))
+        return ["127.0.0.1", *sorted(docker_ips)]
+
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for part in raw.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        if not _is_safe_webhook_ipv4(item):
+            raise BridgeError(f"unsafe webhook bind host refused: {item!r}")
+        if item not in seen:
+            seen.add(item)
+            resolved.append(item)
+    return resolved
+
+
+class _WebhookSecretCache:
+    """Thread-safe O_NOFOLLOW webhook secret loader cached by (inode, size, mtime_ns)."""
+
+    def __init__(self, cfg_path: Path) -> None:
+        self._cfg_path = cfg_path
+        self._lock = threading.Lock()
+        self._key: tuple[int, int, int] | None = None
+        self._cached: tuple[str, str, int | None] | None = None
+
+    def get(self, now_ms: int) -> tuple[str, str, int | None] | None:
+        with self._lock:
+            try:
+                st = os.lstat(self._cfg_path)
+            except OSError:
+                self._key = None
+                self._cached = None
+                return None
+            if not stat.S_ISREG(st.st_mode) or st.st_size > _WEBHOOK_MAX_SECRET_BYTES:
+                self._key = None
+                self._cached = None
+                return None
+            key = (int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
+            if key != self._key:
+                try:
+                    raw = _read_regular_file_nofollow(self._cfg_path, max_bytes=_WEBHOOK_MAX_SECRET_BYTES)
+                    doc = json.loads(raw.decode("utf-8"))
+                except (BridgeError, ValueError, OSError):
+                    self._key = None
+                    self._cached = None
+                    return None
+                if not isinstance(doc, dict):
+                    self._key = None
+                    self._cached = None
+                    return None
+                cid = str(doc.get("channel_id") or "").strip()
+                tok = str(doc.get("token") or "").strip()
+                exp_raw = doc.get("expiration_ms")
+                exp_ms: int | None
+                if exp_raw is None:
+                    exp_ms = None
+                else:
+                    try:
+                        exp_ms = int(exp_raw)
+                    except (TypeError, ValueError):
+                        self._key = None
+                        self._cached = None
+                        return None
+                if not cid or len(tok) < _WEBHOOK_MIN_TOKEN_LEN:
+                    self._key = None
+                    self._cached = None
+                    return None
+                self._key = key
+                self._cached = (cid, tok, exp_ms)
+            entry = self._cached
+        if entry is None:
+            return None
+        _cid, _tok, exp_ms = entry
+        if exp_ms is not None and now_ms > exp_ms:
+            return None
+        return entry
+
+
+class _WebhookRateLimiter:
+    """Thread-safe sliding-window limiter (60 global / 30 per IP per 60s, max 1024 IP buckets)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._global: deque[int] = deque()
+        self._by_ip: dict[str, deque[int]] = {}
+
+    def allow(self, client_ip: str, now_ms: int) -> bool:
+        cutoff = now_ms - _WEBHOOK_RATE_WINDOW_MS
+        with self._lock:
+            while self._global and self._global[0] <= cutoff:
+                self._global.popleft()
+            if len(self._global) >= _WEBHOOK_RATE_GLOBAL_LIMIT:
+                return False
+
+            hits = self._by_ip.get(client_ip)
+            if hits is not None:
+                while hits and hits[0] <= cutoff:
+                    hits.popleft()
+                if len(hits) >= _WEBHOOK_RATE_PER_IP_LIMIT:
+                    return False
+            else:
+                if len(self._by_ip) >= _WEBHOOK_RATE_MAX_BUCKETS:
+                    empty_keys = [k for k, dq in self._by_ip.items() if not dq or dq[-1] <= cutoff]
+                    for k in empty_keys:
+                        self._by_ip.pop(k, None)
+                    if len(self._by_ip) >= _WEBHOOK_RATE_MAX_BUCKETS:
+                        oldest_key = min(self._by_ip, key=lambda k: self._by_ip[k][-1])
+                        self._by_ip.pop(oldest_key, None)
+                hits = deque()
+                self._by_ip[client_ip] = hits
+
+            self._global.append(now_ms)
+            hits.append(now_ms)
+            return True
+
+
+def _write_wake_stamp_atomic(stamp_path: Path, now_ms: int) -> bool:
+    """Atomically write numeric ms timestamp to wake_stamp_path (0600, O_NOFOLLOW, refuses symlinks)."""
+    try:
+        if stamp_path.parent.is_symlink():
+            return False
+        if not stamp_path.parent.exists():
+            stamp_path.parent.mkdir(parents=True, exist_ok=True)
+            os.chmod(stamp_path.parent, 0o755)
+        try:
+            st = os.lstat(stamp_path)
+            if not stat.S_ISREG(st.st_mode):
+                return False
+        except FileNotFoundError:
+            pass
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{stamp_path.name}.", suffix=".tmp", dir=str(stamp_path.parent))
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(f"{int(now_ms)}\n".encode("ascii"))
+                fh.flush()
+            os.chmod(tmp_name, 0o600)
+            try:
+                st2 = os.lstat(stamp_path)
+                if not stat.S_ISREG(st2.st_mode):
+                    os.unlink(tmp_name)
+                    return False
+            except FileNotFoundError:
+                pass
+            os.replace(tmp_name, stamp_path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+    except OSError:
+        return False
+    return True
+
+
+class _AdvisorWebhookHTTPServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    address_family = socket.AF_INET
+
+
+def start_advisor_webhook_servers(
+    *,
+    bind_hosts: list[str],
+    port: int,
+    secret_path: Path,
+    wake_stamp_path: Path | None,
+    on_wake: Callable[[], None] | None = None,
+    now_ms_fn: Callable[[], int] | None = None,
+) -> list[http.server.ThreadingHTTPServer]:
+    """Start constant-time, zero-payload-trust Drive webhook HTTP listeners on private IPv4 hosts."""
+    if not bind_hosts:
+        return []
+    for host in bind_hosts:
+        if not _is_safe_webhook_ipv4(host):
+            raise BridgeError(f"unsafe webhook bind host refused: {host!r}")
+
+    cache = _WebhookSecretCache(secret_path)
+    limiter = _WebhookRateLimiter()
+    clock_ms = now_ms_fn or (lambda: int(time.time() * 1000.0))
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, _format: str, *_args: Any) -> None:
+            return
+
+        def _reply(self, status: int, extra_headers: dict[str, str] | None = None) -> None:
+            self.send_response(status)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            self.close_connection = True
+
+        def _route_path(self) -> str:
+            return urllib.parse.urlsplit(self.path).path
+
+        def _client_ip(self) -> str:
+            peer_ip = str(self.client_address[0] if self.client_address else "").strip()
+            if _is_safe_webhook_ipv4(peer_ip):
+                xff = (self.headers.get("X-Forwarded-For") or "").strip()
+                if xff:
+                    first = xff.split(",", 1)[0].strip()
+                    if first and len(first) <= 64:
+                        return first
+            return peer_ip or "unknown"
+
+        def _reject_method(self) -> None:
+            if self._route_path() != WEBHOOK_ROUTE_PATH:
+                self._reply(404)
+                return
+            self._reply(405, {"Allow": "POST"})
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._reject_method()
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            self._reject_method()
+
+        def do_PUT(self) -> None:  # noqa: N802
+            self._reject_method()
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            self._reject_method()
+
+        def do_PATCH(self) -> None:  # noqa: N802
+            self._reject_method()
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            self._reject_method()
+
+        def do_POST(self) -> None:  # noqa: N802
+            if self._route_path() != WEBHOOK_ROUTE_PATH:
+                self._reply(404)
+                return
+            now_ms = int(clock_ms())
+            if not limiter.allow(self._client_ip(), now_ms):
+                self._reply(429, {"Retry-After": "60"})
+                return
+
+            te = (self.headers.get("Transfer-Encoding") or "").strip().lower()
+            cl_raw = (self.headers.get("Content-Length") or "").strip()
+            if te:
+                self._reply(413)
+                return
+            if not cl_raw:
+                content_length = 0
+            else:
+                try:
+                    content_length = int(cl_raw)
+                except ValueError:
+                    self._reply(400)
+                    return
+                if content_length < 0:
+                    self._reply(400)
+                    return
+            if content_length > _WEBHOOK_MAX_BODY_BYTES:
+                self._reply(413)
+                return
+            if content_length > 0:
+                body = self.rfile.read(min(content_length, _WEBHOOK_MAX_BODY_BYTES + 1))
+                if len(body) > _WEBHOOK_MAX_BODY_BYTES:
+                    self._reply(413)
+                    return
+                del body
+
+            entry = cache.get(now_ms)
+            if entry is None:
+                self._reply(403)
+                return
+            exp_cid, exp_tok, _exp_ms = entry
+
+            hdr_cid = (self.headers.get("X-Goog-Channel-ID") or "").strip()
+            hdr_tok = (self.headers.get("X-Goog-Channel-Token") or "").strip()
+            hdr_state = (self.headers.get("X-Goog-Resource-State") or "").strip().lower()
+            cid_ok = bool(hdr_cid) and hmac.compare_digest(hdr_cid.encode("utf-8"), exp_cid.encode("utf-8"))
+            tok_ok = bool(hdr_tok) and hmac.compare_digest(hdr_tok.encode("utf-8"), exp_tok.encode("utf-8"))
+            state_ok = hdr_state in _VALID_WEBHOOK_STATES
+            if not (cid_ok & tok_ok & state_ok):
+                self._reply(403)
+                return
+
+            if hdr_state == "sync":
+                self._reply(204)
+                return
+
+            if wake_stamp_path is not None:
+                if not _write_wake_stamp_atomic(wake_stamp_path, now_ms):
+                    self._reply(403)
+                    return
+            if on_wake is not None:
+                try:
+                    on_wake()
+                except Exception:  # noqa: BLE001 -- keep HTTP listener healthy after stamp write
+                    pass
+            self._reply(204)
+
+    servers: list[http.server.ThreadingHTTPServer] = []
+    try:
+        for host in bind_hosts:
+            srv = _AdvisorWebhookHTTPServer((host, int(port)), _Handler)
+            th = threading.Thread(
+                target=srv.serve_forever,
+                kwargs={"poll_interval": 0.1},
+                name=f"advisor-webhook-{host}:{srv.server_address[1]}",
+                daemon=True,
+            )
+            th.start()
+            servers.append(srv)
+    except Exception:
+        for srv in servers:
+            try:
+                srv.shutdown()
+            except Exception:
+                pass
+            try:
+                srv.server_close()
+            except Exception:
+                pass
+        raise
+    return servers
+
+
 def _default_lane_sender(lane: str, subject: str, body: str, letter_id: str, *, kind: str = "report") -> str | None:
     from lib import mailbox  # noqa: PLC0415
     from tools import agent_transport  # noqa: PLC0415
@@ -1414,6 +1822,9 @@ def cmd_poll_loop(
     loop_lock_path: Path | None = BRIDGE_LOOP_LOCK_PATH,
     wake_stamp_path: Path | None = WAKE_STAMP_PATH,
     runcard_stamp_path: Path | None = RUNCARD_STAMP_PATH,
+    listen_host: str = "",
+    listen_port: int = DEFAULT_WEBHOOK_LISTEN_PORT,
+    webhook_secret_path: Path = WEBHOOK_SECRET_PATH,
     stamp_poll_s: float = 0.5,
     runcard_debounce_s: float = 10.0,
     on_runcard_change: Callable[..., Any] | None = None,
@@ -1434,13 +1845,16 @@ def cmd_poll_loop(
     rc_debounce = max(0.0, float(runcard_debounce_s))
     mono = monotonic_fn or time.monotonic
     stop_event = threading.Event()
+    wake_signal = threading.Event()
     stopped_by_signal = False
     prev_handlers: dict[int, Any] = {}
+    bind_hosts = resolve_safe_webhook_bind_hosts(listen_host)
 
     def _on_signal(_signum: int, _frame: Any) -> None:
         nonlocal stopped_by_signal
         stopped_by_signal = True
         stop_event.set()
+        wake_signal.set()
 
     with _try_flock(loop_lock_path, timeout_s=0.0) as loop_acquired:
         if not loop_acquired:
@@ -1451,6 +1865,7 @@ def cmd_poll_loop(
                 prev_handlers[sig] = signal.getsignal(sig)
                 signal.signal(sig, _on_signal)
 
+        webhook_servers: list[http.server.ThreadingHTTPServer] = []
         drv = drive or DriveTransport()
         cache = FolderPrivacyCache(ttl_s=folder_check_ttl_s)
         iterations = 0
@@ -1497,6 +1912,13 @@ def cmd_poll_loop(
                 return
             deadline = mono() + dur
             while not stop_event.is_set():
+                if wake_signal.is_set():
+                    wake_signal.clear()
+                    if stop_event.is_set():
+                        return
+                    last_wake_ns = _read_stamp_ns(wake_stamp_path)
+                    wake_stamp_triggers += 1
+                    return
                 now_m = mono()
                 cur_wake_ns = _read_stamp_ns(wake_stamp_path)
                 if cur_wake_ns is not None and (last_wake_ns is None or cur_wake_ns > last_wake_ns):
@@ -1512,9 +1934,17 @@ def cmd_poll_loop(
                 rem = deadline - mono()
                 if rem <= 0:
                     return
-                stop_event.wait(min(step_poll, rem))
+                wake_signal.wait(min(step_poll, rem))
 
         try:
+            if bind_hosts:
+                webhook_servers = start_advisor_webhook_servers(
+                    bind_hosts=bind_hosts,
+                    port=listen_port,
+                    secret_path=webhook_secret_path,
+                    wake_stamp_path=wake_stamp_path,
+                    on_wake=wake_signal.set,
+                )
             while not stop_event.is_set():
                 if max_iterations > 0 and iterations >= max_iterations:
                     break
@@ -1585,6 +2015,15 @@ def cmd_poll_loop(
                     break
                 _wait_with_stamps(sleep_dur)
         finally:
+            for srv in webhook_servers:
+                try:
+                    srv.shutdown()
+                except Exception:
+                    pass
+                try:
+                    srv.server_close()
+                except Exception:
+                    pass
             for sig, handler in prev_handlers.items():
                 signal.signal(sig, handler)
 
@@ -2366,6 +2805,8 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--interval", type=float, default=DEFAULT_POLL_INTERVAL_S)
     pl.add_argument("--folder-check-ttl", type=float, default=DEFAULT_FOLDER_CHECK_TTL_S)
     pl.add_argument("--max-iterations", type=int, default=0)
+    pl.add_argument("--listen-host", default="")
+    pl.add_argument("--listen-port", type=int, default=DEFAULT_WEBHOOK_LISTEN_PORT)
     pl.add_argument("--json", action="store_true")
 
     po = sub.add_parser("push-outbox", help="upload outbox files to to_advisor/ or update org brief in place")
@@ -2417,6 +2858,8 @@ def main(argv: list[str] | None = None) -> int:
             interval_s=args.interval,
             folder_check_ttl_s=args.folder_check_ttl,
             max_iterations=args.max_iterations,
+            listen_host=args.listen_host,
+            listen_port=args.listen_port,
         )
     elif args.cmd == "push-outbox":
         ok, res = cmd_push_outbox(dry_run=args.dry_run)
