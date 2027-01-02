@@ -1056,6 +1056,7 @@ CLEVEL_TOOLS: dict[str, set[str] | None] = {
     "session_status": {"close", "list"},
 }
 COO_TOOLS: dict[str, set[str] | None] = {"care_approved_reply": {"card", "raise", "posts"},
+                                         "bl_dm": {"card-reply"},
                                          "ask_run": TOOLS["ask_run"] | {"payout", "slip"}}
 SCRIPTS = {"scripts/live-sessions.sh", "scripts/tab-title.sh", "scripts/session-rename.sh", "scripts/check-post-text.sh"}
 
@@ -1081,6 +1082,7 @@ def _flag_path_value(word: str) -> str | None:
 
 def org_python(words: list[str], cwd: str, role: str, *, session_id: str = "", host: str = "") -> None:
     is_module_spend = (words[:2] == ["-m", "tools.spend_ledger"])
+    is_module_bl_dm = (words[:2] == ["-m", "tools.bl_dm"])
     name = ""
     if words[:1] == ["-m"]:
         words = words[1:]
@@ -1304,6 +1306,28 @@ def org_python(words: list[str], cwd: str, role: str, *, session_id: str = "", h
         for w in rest:
             if w.startswith(("/", "~")) and " " not in w or w.startswith("--") and "=/" in w:
                 readable(w.split("=", 1)[-1] if w.startswith("--") else w, cwd, role)
+        return
+    if name == "bl_dm":
+        if not is_module_bl_dm:
+            raise No("bl_dm runs only via: bash scripts/hub/org-python.sh -m tools.bl_dm card-reply ...")
+        if role != "coo":
+            raise No("bl_dm card-reply runs only as coo")
+        if not rest or rest[0] not in {"card-reply", "--help", "-h"}:
+            raise No(
+                f"bl_dm {rest[0] if rest else ''} is not on the list for rooms (send-reply runs only on a /run card)"
+            )
+        if rest[0] == "card-reply":
+            banned_flags = ("--state-dir", "--config", "--cdp-url", "--lock-owner", "--owner", "--lock-wait")
+            for w in rest[1:]:
+                opt, _eq, _value = w.partition("=")
+                for banned in banned_flags:
+                    if opt == banned or (opt.startswith("--") and len(opt) > 3 and banned.startswith(opt)):
+                        raise No(f"bl_dm card-reply {banned} override is not allowed in rooms")
+                if opt in {"--ow", "--own"}:
+                    raise No("bl_dm card-reply --owner override is not allowed in rooms")
+                if _looks_like_cli_path(w) or _flag_path_value(w) is not None:
+                    raise No("bl_dm card-reply does not accept filesystem path arguments in rooms")
+            words_readable(rest, cwd, files_only=True, role=role, session_id=session_id, host=host)
         return
     if role == PM_ROLE:
         allowed = PM_TOOLS
