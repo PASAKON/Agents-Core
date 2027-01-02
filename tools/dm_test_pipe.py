@@ -1015,17 +1015,21 @@ def run_send(
         viewer_handle, state_dir=eff_state_dir, viewer_config_path=Path(viewer_config)
     )
     factory = browser_factory or dm_browser.BlDmBrowser
-    browser = factory(
-        channel=viewer_ch,
-        cdp_url=src_url,
-        home_lock_key=src_lock,
-        state_dir=eff_state_dir,
-        dry_run=False,
-        env=eff_env,
-        lock_owner="dm_test_pipe",
-        lock_purpose="dm_test_pipe",
-        lock_wait_s=20.0,
-    )
+    base_kwargs = {
+        "channel": viewer_ch,
+        "cdp_url": src_url,
+        "home_lock_key": src_lock,
+        "state_dir": eff_state_dir,
+        "dry_run": False,
+        "env": eff_env,
+        "lock_owner": "dm_test_pipe",
+        "lock_purpose": "dm_test_pipe",
+        "lock_wait_s": 20.0,
+    }
+    try:
+        browser = factory(**base_kwargs, own_tab=True)
+    except TypeError:
+        browser = factory(**base_kwargs)
     t0 = monotonic_fn()
     try:
         _check_browser_warning(browser)
