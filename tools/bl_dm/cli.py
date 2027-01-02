@@ -1095,7 +1095,132 @@ _DM_HOLDING_ACK_RE = re.compile(
 # ═══════════════════════════════════════════════════════════════════════════════════════════════
 APPROVED_REPLY_MAX_BUBBLES = 6
 APPROVED_REPLY_MAX_CHARS = 300
-APPROVED_REPLY_CARD_TIMEOUT_S = 900
+APPROVED_REPLY_CARD_TIMEOUT_S = 3600
+_CASE_ID_RE = re.compile(r"^#?[A-Za-z0-9_.-]{1,32}$")
+_APPROVED_REPLY_LOCK_OWNER = "run-card-bl-dm"
+_APPROVED_REPLY_FLOCK_NAME = ".approved_reply_card.flock"
+
+
+def _norm_ws(text: str | None) -> str:
+    return " ".join(str(text or "").split()).strip()
+
+
+def _normalize_case_id(case_id: str | None) -> str:
+    raw = str(case_id or "").strip()
+    if not raw:
+        return ""
+    if not _CASE_ID_RE.fullmatch(raw):
+        raise ValueError(f"invalid --case-id {raw!r}: expected #?[A-Za-z0-9_.-]{{1,32}}")
+    return raw.lstrip("#")
+
+
+def _reconciled_marker_path(key: str, state_dir: str | Path) -> Path:
+    return Path(state_dir) / "approved_replies" / f"{key}.reconciled"
+
+
+def mark_approved_reply_reconciled(
+    key: str,
+    state_dir: str | Path,
+    *,
+    sent_parts: int = 0,
+    reconcile_mode: str = "sent",
+) -> Path:
+    """Write `<state_dir>/approved_replies/<key>.reconciled` (0o640, O_NOFOLLOW) after full delivery."""
+    root = Path(state_dir) / "approved_replies"
+    root.mkdir(parents=True, exist_ok=True, mode=0o750)
+    marker = root / f"{key}.reconciled"
+    payload = (
+        json.dumps(
+            {
+                "key": key,
+                "sent_parts": int(sent_parts),
+                "reconcile_mode": reconcile_mode,
+                "ts": utc_now_iso(),
+            },
+            ensure_ascii=False,
+        )
+        + "\n"
+    ).encode("utf-8")
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    dir_fd = os.open(str(root), dir_flags)
+    fd = -1
+    try:
+        file_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(marker.name, file_flags, 0o640, dir_fd=dir_fd)
+        with os.fdopen(fd, "wb", closefd=False) as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.fchmod(fd, 0o640)
+        except OSError:
+            pass
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        os.close(dir_fd)
+    return marker
+
+
+@contextmanager
+def approved_reply_card_flock(state_dir: str | Path) -> Iterator[None]:
+    """Serialize `/run` approved-reply cards FIFO per channel before launching Playwright/CDP."""
+    root = Path(state_dir)
+    root.mkdir(parents=True, exist_ok=True, mode=0o750)
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    dir_fd = os.open(str(root), dir_flags)
+    fd = -1
+    try:
+        file_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(_APPROVED_REPLY_FLOCK_NAME, file_flags, 0o600, dir_fd=dir_fd)
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        if hasattr(fcntl, "flock"):
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if hasattr(fcntl, "flock"):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        os.close(dir_fd)
+
+
+def _compute_tail_reconcile(messages: Sequence[Any], parts: Sequence[str]) -> tuple[str, int]:
+    """Determine Gate-7 reconciliation mode from outbound thread tail (never fooled by peer echo)."""
+    norm_parts = [_norm_ws(p) for p in parts if _norm_ws(p)]
+    if not norm_parts:
+        return "fresh", 0
+    msgs = list(messages or ())
+    # Case A: all bubbles already sent in order inside the last max(6, len(parts)*2) outbound bubbles.
+    out_texts = [
+        _norm_ws(getattr(m, "text", ""))
+        for m in msgs
+        if getattr(m, "direction", "") == "out" and _norm_ws(getattr(m, "text", ""))
+    ]
+    window = out_texts[-max(6, len(norm_parts) * 2) :]
+    idx = 0
+    for txt in window:
+        if txt == norm_parts[idx]:
+            idx += 1
+            if idx == len(norm_parts):
+                return "already_delivered", len(norm_parts)
+
+    # Case B: longest outbound prefix 1 <= k < len(parts) sitting at the very tail of the live thread.
+    for k in range(len(norm_parts) - 1, 0, -1):
+        if len(msgs) < k:
+            continue
+        tail = msgs[-k:]
+        if not all(getattr(m, "direction", "") == "out" for m in tail):
+            continue
+        tail_texts = [_norm_ws(getattr(m, "text", "")) for m in tail]
+        if tail_texts == norm_parts[:k]:
+            return "resumed", k
+    return "fresh", 0
 
 
 def check_approved_reply_args(
@@ -1175,8 +1300,10 @@ def build_send_reply_command(
     bubbles: Sequence[str],
     folder: str = "auto",
     allow_after_out: bool = False,
+    case_id: str | None = None,
 ) -> str:
     """Render the exact quoted `/run` card command so the CEO inspects every bubble before tapping."""
+    clean_case = _normalize_case_id(case_id)
     words = [
         ".venv/bin/python",
         "-m",
@@ -1193,6 +1320,8 @@ def build_send_reply_command(
         words.append(f"--handle={h}")
     if aft:
         words.append(f"--after={aft}")
+    if clean_case:
+        words.append(f"--case-id={clean_case}")
     if folder and folder != "auto":
         words.append(f"--folder={folder}")
     if allow_after_out:
@@ -1201,7 +1330,7 @@ def build_send_reply_command(
         words.append(f"--bubble={b}")
     words.extend(["--lock-wait=240", "--live", "--from-run-card"])
     # A Run card has no session of its own; without an owner id the browser lock refuses it.
-    return f"cd {REPO_ROOT} && BL_DM_LIVE=1 ORG_SESSION_ID=run-card-bl-dm " + " ".join(shlex.quote(w) for w in words)
+    return f"cd {REPO_ROOT} && BL_DM_LIVE=1 ORG_SESSION_ID={_APPROVED_REPLY_LOCK_OWNER} " + " ".join(shlex.quote(w) for w in words)
 
 
 def _fit_card_text(text: str, limit: int) -> str:
@@ -1218,8 +1347,10 @@ def build_approved_reply_ask_run_argv(
     why: str,
     folder: str = "auto",
     allow_after_out: bool = False,
+    case_id: str | None = None,
 ) -> list[str]:
-    """Build `tools/ask_run.py create` argv for one red TikTok DM reply card without executing it."""
+    """Build `tools/ask_run.py create` argv for one red TikTok DM reply card (case-id only, no @handle)."""
+    clean_case = _normalize_case_id(case_id)
     cmd = build_send_reply_command(
         channel_slug=channel_slug,
         conv_id=conv_id,
@@ -1228,8 +1359,9 @@ def build_approved_reply_ask_run_argv(
         bubbles=bubbles,
         folder=folder,
         allow_after_out=allow_after_out,
+        case_id=clean_case or None,
     )
-    target = f"@{_clean_handle(handle)}" if _clean_handle(handle) else str(conv_id or "").strip()
+    what_label = f"ส่ง TikTok DM เคส #{clean_case}" if clean_case else f"ส่ง TikTok DM ({channel_slug})"
     return [
         sys.executable,
         str(REPO_ROOT / "tools" / "ask_run.py"),
@@ -1238,13 +1370,34 @@ def build_approved_reply_ask_run_argv(
         "--risk", "red",
         "--timeout", str(APPROVED_REPLY_CARD_TIMEOUT_S),
         "--no-spend", "approved TikTok DM reply; spends nothing",
-        "--what", _fit_card_text(f"ส่ง TikTok DM ตอบ {target}", 40),
+        "--what", _fit_card_text(what_label, 40),
         "--does", _fit_card_text(f"{len(bubbles)} ข้อความ - อ่านเต็มในคำสั่งด้านล่าง", 70),
         "--impact", _fit_card_text("ลูกค้าเห็นข้อความทันที", 70),
         "--why", why.strip(),
         "--expected", "ส่งครบและบันทึกลง ledger แล้ว",
         "--command", cmd,
     ]
+
+
+def _after_matches_thread(state: Any, aft: str, *, allow_after_out: bool) -> tuple[bool, str]:
+    msgs = list(getattr(state, "messages", None) or ())
+    norm_aft = _norm_ws(aft)
+    last_txt = _norm_ws(getattr(msgs[-1], "text", "")) if msgs else ""
+    if last_txt == norm_aft:
+        return True, last_txt
+    inc_txt = _norm_ws(getattr(state, "incoming_text", ""))
+    if inc_txt and inc_txt == norm_aft:
+        return True, inc_txt
+    last_is_out = bool(msgs) and getattr(msgs[-1], "direction", "") == "out"
+    last_is_holding_ack = last_is_out and bool(_DM_HOLDING_ACK_RE.search(last_txt))
+    if allow_after_out or last_is_holding_ack:
+        for m in reversed(msgs):
+            if getattr(m, "direction", "") == "in":
+                peer_txt = _norm_ws(getattr(m, "text", ""))
+                if peer_txt == norm_aft:
+                    return True, peer_txt
+                break
+    return False, last_txt
 
 
 def run_approved_reply(
@@ -1259,14 +1412,16 @@ def run_approved_reply(
     bubbles: Sequence[str],
     folder: str = "auto",
     allow_after_out: bool = False,
+    case_id: str | None = None,
     live: bool = False,
     from_run_card: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Send ONE approved manual reply on TikTok DM (`dry-run` unless `--live --from-run-card` + live gate)."""
+    """Send ONE approved manual reply on TikTok DM with Gate-7 partial-bubble tail reconciliation."""
     err = check_approved_reply_args(conv_id=conv_id, handle=handle, bubbles=bubbles)
     if err:
         raise ValueError(err)
+    clean_case = _normalize_case_id(case_id)
 
     cid = str(conv_id or "").strip()
     h = _clean_handle(handle)
@@ -1279,6 +1434,8 @@ def run_approved_reply(
         after=aft,
         bubbles=parts,
     )
+    claim_path = Path(state_dir) / "approved_replies" / key
+    reconciled_path = _reconciled_marker_path(key, state_dir)
 
     if live:
         if not from_run_card:
@@ -1286,34 +1443,33 @@ def run_approved_reply(
         ok, refusal = check_live_gate(state_dir, dict(env) if env is not None else None)
         if not ok:
             raise LiveGateBlocked(refusal)
-        claim_path = Path(state_dir) / "approved_replies" / key
-        if claim_path.exists():
+        if reconciled_path.exists():
             raise DmRefused(
-                "already_attempted",
-                f"approved reply {key} was already attempted once; read the thread before writing a new one",
-            )
-
-    if aft:
-        state = (
-            browser.read_conversation(cid, allow_unread=bool(live), folder=folder)
-            if cid
-            else browser.read_thread(h)
-        )
-        if state.exists is None:
-            raise DmRefused("unreadable", state.detail or "the thread could not be read")
-        last_txt = (state.messages[-1].text or "").strip() if state.messages else ""
-        if " ".join(last_txt.split()) != " ".join(aft.split()):
-            raise DmRefused(
-                "last_message_changed",
-                f"the last message in the room changed (seen {last_txt[:80]!r}, expected {aft[:80]!r})",
+                "already_reconciled",
+                f"approved reply {key} already completed and reconciled",
             )
 
     if not live or getattr(browser, "dry_run", True):
+        if aft:
+            state_dry = (
+                browser.read_thread(h)
+                if (h and (from_run_card or not cid))
+                else browser.read_conversation(cid, allow_unread=False, folder=folder)
+            )
+            if state_dry.exists is None:
+                raise DmRefused("unreadable", state_dry.detail or "the thread could not be read")
+            matched_dry, seen_dry = _after_matches_thread(state_dry, aft, allow_after_out=allow_after_out)
+            if not matched_dry:
+                raise DmRefused(
+                    "last_message_changed",
+                    f"the last message in the room changed (seen {seen_dry[:80]!r}, expected {aft[:80]!r})",
+                )
         return {
             "channel": channel.slug,
             "key": key,
             "conv_id": cid,
             "handle": h,
+            "case_id": clean_case,
             "parts": parts,
             "sent_parts": 0,
             "status": "dry_run",
@@ -1325,47 +1481,150 @@ def run_approved_reply(
                 bubbles=parts,
                 folder=folder,
                 allow_after_out=allow_after_out,
+                case_id=clean_case or None,
             ),
         }
 
-    # Take the browser lock first: a lock refusal sends nothing, so it must not use up the single attempt.
+    # Take the browser lock first: a lock refusal sends nothing, so it must not use up the claim.
     acquire = getattr(browser, "_acquire_home_lock", None)
     if callable(acquire):
         acquire()
-    claim_approved_reply(key, state_dir)
+
+    # Profile-first live thread read for Gate-7 reconciliation and --after guard.
+    state: Any = None
+    used_profile_read = False
+    read_thread_fn = getattr(browser, "read_thread", None)
+    read_conv_fn = getattr(browser, "read_conversation", None)
+    need_read = bool(aft or from_run_card or claim_path.exists())
+    if need_read:
+        if h and (from_run_card or not cid) and callable(read_thread_fn):
+            state = read_thread_fn(h)
+            used_profile_read = True
+            if cid and callable(read_conv_fn) and (
+                state is None
+                or getattr(state, "exists", None) is None
+                or not list(getattr(state, "messages", None) or ())
+            ):
+                state = read_conv_fn(cid, allow_unread=True, folder=folder)
+                used_profile_read = False
+        elif cid and callable(read_conv_fn):
+            state = read_conv_fn(cid, allow_unread=True, folder=folder)
+        elif h and callable(read_thread_fn):
+            state = read_thread_fn(h)
+            used_profile_read = True
+
+        if state is not None and getattr(state, "exists", None) is None:
+            if aft or claim_path.exists():
+                raise DmRefused("unreadable", str(getattr(state, "detail", "") or "the thread could not be read"))
+        msgs = list(getattr(state, "messages", None) or ()) if state is not None else []
+        reconcile_mode, k = _compute_tail_reconcile(msgs, parts)
+    else:
+        msgs = []
+        reconcile_mode, k = "fresh", 0
+
+    if reconcile_mode == "already_delivered":
+        if not claim_path.exists():
+            claim_approved_reply(key, state_dir)
+        mark_approved_reply_reconciled(key, state_dir, sent_parts=0, reconcile_mode="already_delivered")
+        eff_handle = _clean_handle(getattr(state, "handle", "") or h) or f"conv:{cid}"
+        if ledger is not None:
+            _record_plan(
+                ledger,
+                {
+                    "user_handle": eff_handle,
+                    "conv_id": cid,
+                    "intent": "approved_reply",
+                    "first_message_text": "\n".join(parts),
+                    "parts": parts,
+                    "reply_kind": "approved_run_card_reply",
+                    "broker": "",
+                },
+                mode="defense",
+                first_message=False,
+                status="sent",
+            )
+            ledger.clear_needs_human(eff_handle)
+            upd_preview = getattr(ledger, "update_last_handled_preview", None)
+            if callable(upd_preview):
+                upd_preview(eff_handle, parts[-1], external_id=cid)
+        return {
+            "channel": channel.slug,
+            "key": key,
+            "conv_id": cid,
+            "handle": eff_handle,
+            "case_id": clean_case,
+            "parts": parts,
+            "sent_parts": 0,
+            "status": "sent",
+            "reconcile_mode": "already_delivered",
+        }
+
+    if reconcile_mode == "resumed":
+        to_send = parts[k:]
+        eff_allow_out = True
+        mode_label = f"resumed_from_bubble_{k + 1}"
+    else:
+        if aft and state is not None:
+            matched, seen_txt = _after_matches_thread(state, aft, allow_after_out=allow_after_out)
+            if not matched:
+                raise DmRefused(
+                    "last_message_changed",
+                    f"the last message in the room changed (seen {seen_txt[:80]!r}, expected {aft[:80]!r})",
+                )
+        to_send = parts
+        eff_allow_out = allow_after_out
+        mode_label = "fresh"
+
+    if not claim_path.exists():
+        claim_approved_reply(key, state_dir)
+
     send_res = (
-        browser.reply_conversation(cid, parts, folder=folder, allow_after_out=allow_after_out)
-        if cid
-        else browser.send_dm(h, parts, allow_existing=True, allow_after_out=allow_after_out)
+        browser.send_dm(h, to_send, allow_existing=True, allow_after_out=eff_allow_out)
+        if ((used_profile_read and h) or not cid)
+        else browser.reply_conversation(cid, to_send, folder=folder, allow_after_out=eff_allow_out)
     )
     eff_handle = _clean_handle(send_res.get("handle") or h) or f"conv:{cid}"
-    _record_plan(
-        ledger,
-        {
-            "user_handle": eff_handle,
-            "conv_id": cid,
-            "intent": "approved_reply",
-            "first_message_text": "\n".join(parts),
-            "parts": parts,
-            "reply_kind": "approved_run_card_reply",
-            "broker": "",
-        },
-        mode="defense",
-        first_message=False,
-        status=str(send_res.get("status") or "sent"),
-    )
-    # A person has answered: the open escalation is over. Left open, the customer's next message or picture is
-    # filed as `followup_while_open_escalation` and never captured (COO, @cha_kir._, 27 Dec).
-    if str(send_res.get("status") or "sent") == "sent":
-        ledger.clear_needs_human(eff_handle)
+    status_str = str(send_res.get("status") or "sent")
+    sent_count = int(send_res.get("sent_parts") or 0)
+    if ledger is not None:
+        _record_plan(
+            ledger,
+            {
+                "user_handle": eff_handle,
+                "conv_id": cid,
+                "intent": "approved_reply",
+                "first_message_text": "\n".join(parts),
+                "parts": parts,
+                "reply_kind": "approved_run_card_reply",
+                "broker": "",
+            },
+            mode="defense",
+            first_message=False,
+            status=status_str,
+        )
+    # A person has answered: mark reconciled, clear escalation, and update preview only on full send.
+    if status_str == "sent":
+        mark_approved_reply_reconciled(key, state_dir, sent_parts=sent_count, reconcile_mode=mode_label)
+        if ledger is not None:
+            ledger.clear_needs_human(eff_handle)
+            upd_preview = getattr(ledger, "update_last_handled_preview", None)
+            if callable(upd_preview):
+                upd_preview(eff_handle, parts[-1], external_id=cid)
     return {
         "channel": channel.slug,
         "key": key,
         "conv_id": cid,
         "handle": eff_handle,
+        "case_id": clean_case,
         "parts": parts,
-        "sent_parts": int(send_res.get("sent_parts") or 0),
-        "status": str(send_res.get("status") or "sent"),
+        "sent_parts": sent_count,
+        "status": status_str,
+        "reconcile_mode": mode_label,
+        **(
+            {"resumed_from_index": k}
+            if k > 0
+            else {}
+        ),
         **(
             {"total_parts": int(send_res["total_parts"])}
             if send_res.get("total_parts") is not None
@@ -1382,6 +1641,60 @@ def run_approved_reply(
             else {}
         ),
     }
+
+
+def run_send_reply_card_serialized(
+    args: argparse.Namespace,
+    config: dict[str, Any],
+    *,
+    channel: ChannelSettings,
+    ledger: DMLedger,
+    browser_builder: Callable[..., Any] | None = None,
+    lock_releaser: Callable[..., Any] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    max_lock_attempts: int = 10,
+    lock_retry_sleep_s: float = 15.0,
+) -> dict[str, Any]:
+    """Serialize live `/run` reply cards with flock, auto-clear orphan locks, use own_tab=True, and retry HomeLockHeld."""
+    builder = browser_builder or _build_browser
+    if lock_releaser is None:
+        from tools import home_lock as _hl
+
+        releaser: Callable[..., Any] = _hl.release
+    else:
+        releaser = lock_releaser
+
+    with approved_reply_card_flock(args.state_dir):
+        try:
+            releaser(channel.home_lock_key, owner=_APPROVED_REPLY_LOCK_OWNER)
+        except Exception:
+            pass
+        attempts = max(1, int(max_lock_attempts))
+        for attempt in range(1, attempts + 1):
+            browser = builder(args, config, own_tab=True)
+            try:
+                return run_approved_reply(
+                    channel=channel,
+                    state_dir=args.state_dir,
+                    ledger=ledger,
+                    browser=browser,
+                    conv_id=args.conv_id,
+                    handle=args.handle,
+                    after=args.after,
+                    bubbles=args.bubble,
+                    folder=args.folder,
+                    allow_after_out=bool(args.allow_after_out),
+                    case_id=getattr(args, "case_id", ""),
+                    live=True,
+                    from_run_card=True,
+                )
+            except HomeLockHeld:
+                if attempt >= attempts:
+                    raise
+                sleep_fn(lock_retry_sleep_s)
+            finally:
+                browser.close()
+    raise RuntimeError("unreachable")
 
 
 def _is_near_duplicate_dm_outbound(
@@ -4523,6 +4836,7 @@ def build_parser() -> argparse.ArgumentParser:
     card_reply.add_argument("--conv-id", default="", help="target conversation data-conv-id")
     card_reply.add_argument("--handle", default="", help="target TikTok handle (@ optional)")
     card_reply.add_argument("--after", default="", help="expected last message in the room before sending")
+    card_reply.add_argument("--case-id", default="", help="optional case id shown in card title (no customer handle)")
     card_reply.add_argument("--folder", choices=("auto", "inbox", "requests"), default="auto")
     card_reply.add_argument("--allow-after-out", action="store_true",
                             help="allow sending even if the last message in the thread is ours")
@@ -4540,6 +4854,7 @@ def build_parser() -> argparse.ArgumentParser:
     send_reply.add_argument("--conv-id", default="", help="target conversation data-conv-id")
     send_reply.add_argument("--handle", default="", help="target TikTok handle (@ optional)")
     send_reply.add_argument("--after", default="", help="expected last message in the room before sending")
+    send_reply.add_argument("--case-id", default="", help="optional case id for card logging (no customer handle)")
     send_reply.add_argument("--folder", choices=("auto", "inbox", "requests"), default="auto")
     send_reply.add_argument("--allow-after-out", action="store_true",
                             help="allow sending even if the last message in the thread is ours")
@@ -4641,15 +4956,20 @@ def main(argv: list[str] | None = None) -> int:
         if err:
             _print({"error": f"REFUSED: {err}"})
             return EXIT_ERROR
-        cmd = build_send_reply_command(
-            channel_slug=channel.slug,
-            conv_id=args.conv_id,
-            handle=args.handle,
-            after=args.after,
-            bubbles=args.bubble,
-            folder=args.folder,
-            allow_after_out=bool(args.allow_after_out),
-        )
+        try:
+            cmd = build_send_reply_command(
+                channel_slug=channel.slug,
+                conv_id=args.conv_id,
+                handle=args.handle,
+                after=args.after,
+                bubbles=args.bubble,
+                folder=args.folder,
+                allow_after_out=bool(args.allow_after_out),
+                case_id=args.case_id,
+            )
+        except ValueError as exc:
+            _print({"error": f"REFUSED: {exc}"})
+            return EXIT_ERROR
         key = approved_reply_key(
             channel_slug=channel.slug,
             conv_id=args.conv_id,
@@ -4671,6 +4991,7 @@ def main(argv: list[str] | None = None) -> int:
                 why=why_raw,
                 folder=args.folder,
                 allow_after_out=bool(args.allow_after_out),
+                case_id=args.case_id,
             )
             cp = subprocess.run(argv_run, capture_output=True, text=True, timeout=60, check=False)
             if cp.returncode != 0:
@@ -4692,6 +5013,11 @@ def main(argv: list[str] | None = None) -> int:
         if err:
             _print({"error": f"REFUSED: {err}"})
             return EXIT_ERROR
+        try:
+            _normalize_case_id(args.case_id)
+        except ValueError as exc:
+            _print({"error": f"REFUSED: {exc}"})
+            return EXIT_ERROR
         if args.live:
             if not args.from_run_card:
                 _print({"error": "live refused: send-reply --live runs ONLY from an approved /run reply card (--from-run-card)"})
@@ -4701,22 +5027,29 @@ def main(argv: list[str] | None = None) -> int:
                 _print({"error": f"live refused: {refusal}"})
                 return EXIT_LIVE_REFUSED
         with _open_ledger() as ledger:
-            browser = _build_browser(args, config)
             try:
-                out = run_approved_reply(
-                    channel=channel,
-                    state_dir=args.state_dir,
-                    ledger=ledger,
-                    browser=browser,
-                    conv_id=args.conv_id,
-                    handle=args.handle,
-                    after=args.after,
-                    bubbles=args.bubble,
-                    folder=args.folder,
-                    allow_after_out=bool(args.allow_after_out),
-                    live=bool(args.live),
-                    from_run_card=bool(args.from_run_card),
-                )
+                if args.live and args.from_run_card:
+                    out = run_send_reply_card_serialized(args, config, channel=channel, ledger=ledger)
+                else:
+                    browser = _build_browser(args, config)
+                    try:
+                        out = run_approved_reply(
+                            channel=channel,
+                            state_dir=args.state_dir,
+                            ledger=ledger,
+                            browser=browser,
+                            conv_id=args.conv_id,
+                            handle=args.handle,
+                            after=args.after,
+                            bubbles=args.bubble,
+                            folder=args.folder,
+                            allow_after_out=bool(args.allow_after_out),
+                            case_id=args.case_id,
+                            live=bool(args.live),
+                            from_run_card=bool(args.from_run_card),
+                        )
+                    finally:
+                        browser.close()
                 _print(out)
                 return EXIT_OK
             except HomeLockHeld as exc:
@@ -4734,8 +5067,6 @@ def main(argv: list[str] | None = None) -> int:
             except (DmRefused, ValueError, NeverClick, PaceBlocked) as exc:
                 _print({"error": f"{type(exc).__name__}: {exc}"})
                 return EXIT_ERROR
-            finally:
-                browser.close()
 
     if args.command == "export-cases":
         case_root = Path(args.case_root) if args.case_root else None
