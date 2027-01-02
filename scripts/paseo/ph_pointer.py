@@ -18,6 +18,10 @@ try:
     from lib import lessons  # noqa: E402
 except Exception:  # noqa: BLE001 — missing lessons module must never stop room startup
     lessons = None
+try:
+    from lib import org_identity  # noqa: E402
+except Exception:  # noqa: BLE001 — missing identity module must never stop room startup
+    org_identity = None
 
 
 def _safe_lessons(role: str) -> str:
@@ -25,6 +29,15 @@ def _safe_lessons(role: str) -> str:
         return ""
     try:
         return lessons.safe_lessons_prompt(role)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _safe_identity_card(role: str, sid: str) -> str:
+    if org_identity is None:
+        return ""
+    try:
+        return org_identity.format_identity_card(role, sid)
     except Exception:  # noqa: BLE001
         return ""
 
@@ -57,6 +70,9 @@ def _text(env, agy) -> str:
                     "--subject \"<subject>\" <target> \"<message>\". To read your mailbox: "
                     "bash scripts/hub/org-python.sh -m tools.letters list. "
                     "For CEO cards/questions: bash scripts/hub/org-python.sh tools/ask_run.py ask|create ...")
+        card = _safe_identity_card(role, sid)
+        if card:
+            out += "\n\n" + card
         block = _safe_lessons(role)
         if block:
             out += "\n\n" + block

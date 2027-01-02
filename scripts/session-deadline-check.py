@@ -101,9 +101,27 @@ def kit_line(budget):
         print(f'kit check skipped: {type(exc).__name__}')
 
 
+def _print_role_identity_card():
+    role = (os.environ.get("CXO_ROLE") or "").strip()
+    if not role or os.environ.get("ORG_PASEO") or os.environ.get("ORG_PASEO_CLEVEL"):
+        return
+    try:
+        root = Path(__file__).resolve().parents[1]
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        from lib import org_identity
+
+        card = org_identity.format_identity_card(role, os.environ.get("CXO_SESSION_ID", ""))
+        if card:
+            print(card)
+    except Exception:
+        pass
+
+
 def main():
     deadline = time.monotonic() + 7.0
     try:
+        _print_role_identity_card()
         print_deadlines()
     finally:
         sys.stdout.flush()
