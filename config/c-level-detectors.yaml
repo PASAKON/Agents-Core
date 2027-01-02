@@ -1,0 +1,30 @@
+# D011 Phase 1 — Blameless C-Level Warning & Recurrence-Prevention Detector Registry
+# CEO Authorization: Q-20270102-1021-c623 (5/5, 2027-01-02T11:21:33Z)
+# Phase 1 ONLY: enabled=false until Phase 2 + <30s 1-flag rollback verified.
+# Co-owned: CAWO authors spec, CTO guards merge (GUARDED_FILES in tools/cmo_daily_grant.py).
+
+version: 1
+enabled: false
+phase: 1
+authorization_q_id: Q-20270102-1021-c623
+red_card_threshold: 3
+min_coverage_ratio: 0.90
+severity_windows:
+  minor: 30
+  standard: 60
+  critical: 90
+pre_screen_order:
+  - approval_wait
+  - quota_or_dep
+  - system_gap
+  - behavior
+detectors:
+  - detector_id: cto_worker_delegation_telemetry
+    root_cause_id: rc_delegation_bypass_or_missing_attempt_log
+    owner_lane: cto
+    source_ledger: state/patrol/delegation_attempts.jsonl
+    schedule_bkk: "06:15"
+    enabled: false
+    description: "Zero-model daily check of eligible vs delegated attempts, refusals by reason code, and missing-log gaps."
+    non_self_authored: true
+    min_coverage_ratio: 0.90

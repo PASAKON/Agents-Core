@@ -107,6 +107,7 @@ GUARDED_FILES = (
     "lib/mesh.py",
     "lib/roles.py",
     "config/spend-budgets.yaml",
+    "config/c-level-detectors.yaml",
     "scripts/hub/with-org-db-env.sh",
     "scripts/gdrive-bridge/ilag_rest.py",
 )
