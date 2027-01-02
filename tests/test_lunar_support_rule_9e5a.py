@@ -357,8 +357,8 @@ def test_send_reply_guards_dry_run_stale_after_and_idempotency(tmp_path: Path, m
         # the human answer closes the escalation, so the customer's next picture is captured again
         assert ledger.get_conversation(user_handle="demo_trader")["needs_human"] == 0
 
-        # Second attempt with same payload is blocked by single-attempt claim
-        with pytest.raises(DmRefused, match="already_attempted"):
+        # Second attempt with same payload is blocked by reconciled completion marker
+        with pytest.raises(DmRefused, match="already_reconciled"):
             cli.run_approved_reply(
                 channel=DEFAULT_CHANNEL,
                 state_dir=state_dir,
