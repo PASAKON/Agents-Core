@@ -87,7 +87,7 @@ def build_parser() -> argparse.ArgumentParser:
     pv = sub.add_parser("verify-chain", help="verify tamper-evident hash chain of JSONL audit mirror")
     pv.add_argument("--jsonl", default=str(wlc.DEFAULT_AUDIT_JSONL_PATH))
 
-    pr = sub.add_parser("run-synthetic-suite", help="run 22 offline CAWO synthetic cases (0 real warnings)")
+    pr = sub.add_parser("run-synthetic-suite", help="run D011 Phase 1 offline CAWO suite (D1..D7, 20 look-alikes, S1..S8, 0 real warnings)")
     pr.add_argument("--out", default=None)
     return p
 

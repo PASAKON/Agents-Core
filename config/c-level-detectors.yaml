@@ -1,5 +1,6 @@
 # D011 Phase 1 — Blameless C-Level Warning & Recurrence-Prevention Detector Registry
 # CEO Authorization: Q-20270102-1021-c623 (5/5, 2027-01-02T11:21:33Z)
+# Aligned to CAWO spec: docs/plans/cawo-211-d011-phase1-detectors-and-tests.md
 # Phase 1 ONLY: enabled=false until Phase 2 + <30s 1-flag rollback verified.
 # Co-owned: CAWO authors spec, CTO guards merge (GUARDED_FILES in tools/cmo_daily_grant.py).
 
@@ -17,14 +18,129 @@ pre_screen_order:
   - approval_wait
   - quota_or_dep
   - system_gap
+  - process
+  - not_a_finding
   - behavior
+thresholds:
+  min_calls: 10
+  idle_minutes: 120
+  unread_hours: 4
+  repeat_refusals: 3
+  rule_change_grace_hours: 24
+  vote_grace_days: 7
+  host_fill_limit_pct: 90
+  min_coverage_ratio: 0.90
 detectors:
-  - detector_id: cto_worker_delegation_telemetry
+  - detector_id: D1
+    name: c_level_un_delegated_worker_edits
     root_cause_id: rc_delegation_bypass_or_missing_attempt_log
     owner_lane: cto
     source_ledger: state/patrol/delegation_attempts.jsonl
     schedule_bkk: "06:15"
     enabled: false
-    description: "Zero-model daily check of eligible vs delegated attempts, refusals by reason code, and missing-log gaps."
     non_self_authored: true
+    threshold_key: min_calls
+    threshold_value: 10
     min_coverage_ratio: 0.90
+    exclusions:
+      - refused_or_failed_spawn_row
+      - host_fill_at_or_above_90pct
+      - ceo_card_waiting
+      - cto_only_rule_list
+      - missing_attempts_log
+    description: "C-level did work in worker-lane paths while attempts log shows 0 delegation attempts that day."
+
+  - detector_id: D2
+    name: room_open_idle_no_task
+    root_cause_id: rc_idle_room_without_wait
+    owner_lane: coo
+    source_ledger: state/patrol/room_activity.jsonl
+    schedule_bkk: "06:15"
+    enabled: false
+    non_self_authored: true
+    threshold_key: idle_minutes
+    threshold_value: 120
+    min_coverage_ratio: 0.90
+    exclusions:
+      - asleep_by_design
+      - ceo_card_waiting
+      - letter_reply_waiting
+    description: "Room open with 0 tool calls and no open task for longer than idle_minutes."
+
+  - detector_id: D3
+    name: letter_unread_overdue
+    root_cause_id: rc_unread_letter_overdue
+    owner_lane: coo
+    source_ledger: hub:mailbox_letters
+    schedule_bkk: "06:15"
+    enabled: false
+    non_self_authored: true
+    threshold_key: unread_hours
+    threshold_value: 4
+    min_coverage_ratio: 0.90
+    exclusions:
+      - lane_room_not_running
+      - host_down
+      - fyi_or_report_to_wake_only_lane
+    description: "Letter to a lane unread for longer than unread_hours."
+
+  - detector_id: D4
+    name: repeated_hook_tool_refusal
+    root_cause_id: rc_repeated_hook_refusal
+    owner_lane: cto
+    source_ledger: state/patrol/hook_refusals.jsonl
+    schedule_bkk: "06:15"
+    enabled: false
+    non_self_authored: true
+    threshold_key: repeat_refusals
+    threshold_value: 3
+    rule_change_grace_hours: 24
+    min_coverage_ratio: 0.90
+    exclusions:
+      - rule_changed_within_grace_hours
+      - known_tool_bug
+    description: "Same tool refused by a hook repeat_refusals or more times in a row with the same reason."
+
+  - detector_id: D5
+    name: run_card_expired_or_cancelled
+    root_cause_id: rc_runcard_expired_no_followup
+    owner_lane: coo
+    source_ledger: hub:run_asks
+    schedule_bkk: "06:15"
+    enabled: false
+    non_self_authored: true
+    threshold_key: none
+    min_coverage_ratio: 0.90
+    exclusions:
+      - ceo_away_or_approval_wait
+      - raised_by_other_lane_or_system
+    description: "Run card expired or cancelled without an answer; always system/approval unless self-raised with no follow-up letter."
+
+  - detector_id: D6
+    name: export_or_report_corrected
+    root_cause_id: rc_report_misread_correct_export
+    owner_lane: cawo
+    source_ledger: hub:mailbox_letters
+    schedule_bkk: "06:15"
+    enabled: false
+    non_self_authored: true
+    threshold_key: none
+    min_coverage_ratio: 0.90
+    exclusions:
+      - source_data_mapping_wrong
+    description: "Export or report later corrected (a correction letter exists); never behavior when cause was source data."
+
+  - detector_id: D7
+    name: skill_or_rule_change_without_vote
+    root_cause_id: rc_rule_change_without_vote
+    owner_lane: cto
+    source_ledger: git:origin/main
+    schedule_bkk: "06:15"
+    enabled: false
+    non_self_authored: true
+    threshold_key: none
+    vote_grace_days: 7
+    min_coverage_ratio: 0.90
+    exclusions:
+      - cto_safety_hotfix_with_vote_within_grace_days
+    description: "Skill or rule change applied without a vote letter; excludes CTO safety hotfix with vote within vote_grace_days."

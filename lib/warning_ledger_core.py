@@ -1,10 +1,13 @@
 """Core domain logic for D011 Phase 1 Blameless C-Level Warning & Recurrence-Prevention Ledger.
 
 CEO Authorization: Q-20270102-1021-c623 (5/5, 2027-01-02T11:21:33Z)
+CAWO spec: docs/plans/cawo-211-d011-phase1-detectors-and-tests.md
 - Locked threshold: red_card_threshold = 3 total confirmed behavior occurrences (1st + 2 repeats).
-- Learning-not-penalty lifecycle: observation / under_review cases reclassified as non-lane faults
-  transition the SAME original case_id to state='reclassified_system_capa' via an append-only event
-  with occurrence_count = 0 (zero deletion, zero penalty).
+- Zero penalty columns: only red_card_proposed_at is set at the 3rd confirmed occurrence.
+- Privacy: no customer data, names, @handles, or raw comment text in audit rows
+  (store comment_len and comment_sha256 only).
+- Learning-not-penalty lifecycle: detectors D1..D7 only open observations (under_review)
+  and never issue warnings or count faults; thresholds are read from YAML, never hard-coded.
 - Zero real warnings issued in Phase 1.
 """
 from __future__ import annotations
@@ -31,6 +34,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG_PATH = ROOT / "config" / "c-level-detectors.yaml"
+DEFAULT_MIGRATION_PATH = ROOT / "scripts" / "hub" / "migrations" / "20270102_d011_warning_ledger.sql"
 DEFAULT_AUDIT_JSONL_PATH = ROOT / "state" / "patrol" / "d011_warning_audit.jsonl"
 DEFAULT_CONSOLE_API_URL = os.environ.get("ORG_CONSOLE_API_URL", "http://127.0.0.1:3000").rstrip("/")
 
@@ -40,17 +44,20 @@ STATES = frozenset(
         "observation",
         "under_review",
         "pending_ceo",
+        "confirmed_behavior",
         "active",
         "reclassified_system_capa",
         "archived",
         "withdrawn",
     }
 )
+COUNTING_STATES = frozenset({"confirmed_behavior", "active"})
 EVENT_KINDS = frozenset(
     {
         "observation_opened",
         "lane_statement_recorded",
         "cawo_screened",
+        "confirmed_behavior",
         "reclassified_system_capa",
         "ceo_issued",
         "capa_completed",
@@ -63,9 +70,34 @@ EVENT_KINDS = frozenset(
         "red_card_proposed",
     }
 )
-FAULT_CLASSES = frozenset({"approval_wait", "quota_or_dep", "system_gap", "behavior", "unknown"})
-NON_FAULT_CLASSES = frozenset({"approval_wait", "quota_or_dep", "system_gap"})
-PRE_SCREEN_ORDER: tuple[str, ...] = ("approval_wait", "quota_or_dep", "system_gap", "behavior")
+FAULT_CLASSES = frozenset(
+    {
+        "approval_wait",
+        "quota_or_dep",
+        "system_gap",
+        "process",
+        "not_a_finding",
+        "behavior",
+        "unknown",
+    }
+)
+NON_FAULT_CLASSES = frozenset(
+    {
+        "approval_wait",
+        "quota_or_dep",
+        "system_gap",
+        "process",
+        "not_a_finding",
+    }
+)
+PRE_SCREEN_ORDER: tuple[str, ...] = (
+    "approval_wait",
+    "quota_or_dep",
+    "system_gap",
+    "process",
+    "not_a_finding",
+    "behavior",
+)
 SEVERITY_WINDOWS: dict[str, int] = {"minor": 30, "standard": 60, "critical": 90}
 OPTION_TO_OUTCOME: dict[int, tuple[str, int]] = {
     1: ("minor", 30),
@@ -75,6 +107,16 @@ OPTION_TO_OUTCOME: dict[int, tuple[str, int]] = {
 }
 COVERAGE_STATUSES = frozenset({"measured", "missing_log", "error"})
 PRIVILEGED_READ_ALL_ROLES = frozenset({"cawo", "coo", "cos", "ceo"})
+_FORBIDDEN_COMMENT_KEYS = frozenset(
+    {
+        "comment",
+        "comment_text",
+        "raw_comment",
+        "body_text",
+        "message_text",
+        "note_text",
+    }
+)
 
 _KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _Q_ID_RE = re.compile(r"^Q-\d{8}-\d{4}-[0-9a-f]{4}$")
@@ -120,8 +162,48 @@ def _utc_now(now_utc: datetime | None = None) -> datetime:
     return now_utc.astimezone(timezone.utc)
 
 
-def _iso_utc(dt: datetime) -> str:
+def _iso_utc(dt: datetime | str | None) -> str | None:
+    if dt is None:
+        return None
+    if isinstance(dt, str):
+        text = dt.strip()
+        if not text:
+            return None
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return _utc_now(parsed).isoformat(timespec="seconds").replace("+00:00", "Z")
     return _utc_now(dt).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _file_sha256(path: Path) -> str:
+    if not path.is_file():
+        return ""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _clean_optional_text(value: str | None) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text if text else None
+
+
+def sanitize_comment_metadata(comment_text: str) -> dict[str, Any]:
+    """Return length and SHA-256 only; raw comment text is never stored in audit rows."""
+    if not isinstance(comment_text, str):
+        raise ValueError("comment_text must be a string")
+    raw = comment_text.encode("utf-8")
+    return {
+        "comment_len": len(comment_text),
+        "comment_sha256": hashlib.sha256(raw).hexdigest(),
+    }
+
+
+def is_red_card_proposal_due(row: Mapping[str, Any], threshold: int = 3) -> bool:
+    """Derived helper replacing any legacy boolean eligibility or penalty column."""
+    return (
+        str(row.get("state") or "") in COUNTING_STATES
+        and int(row.get("occurrence_count") or 0) >= int(threshold)
+    )
 
 
 def load_detector_config(path: Path | None = None) -> dict[str, Any]:
@@ -135,7 +217,30 @@ def load_detector_config(path: Path | None = None) -> dict[str, Any]:
     min_cov = float(data.get("min_coverage_ratio", 0.90))
     if not (0.0 < min_cov <= 1.0):
         raise ValueError(f"invalid min_coverage_ratio: {min_cov}")
+    thresholds = data.get("thresholds")
+    if not isinstance(thresholds, Mapping):
+        raise ValueError("c-level-detectors.yaml must define a thresholds mapping")
+    for req_key in (
+        "min_calls",
+        "idle_minutes",
+        "unread_hours",
+        "repeat_refusals",
+        "rule_change_grace_hours",
+        "vote_grace_days",
+        "host_fill_limit_pct",
+        "min_coverage_ratio",
+    ):
+        if req_key not in thresholds:
+            raise ValueError(f"c-level-detectors.yaml thresholds missing {req_key!r}")
     return data
+
+
+def _get_detector_entry(cfg: Mapping[str, Any], detector_id: str) -> dict[str, Any]:
+    det_id = str(detector_id or "").strip().upper()
+    for entry in cfg.get("detectors") or ():
+        if isinstance(entry, Mapping) and str(entry.get("detector_id") or "").strip().upper() == det_id:
+            return dict(entry)
+    raise KeyError(f"unknown_detector_id:{detector_id}")
 
 
 def _validate_text_no_pii(text: str, *, field_name: str, single_line: bool = False) -> str:
@@ -185,6 +290,10 @@ def _validate_evidence_value(value: Any, *, field_name: str, depth: int) -> Any:
         for k, v in value.items():
             if not isinstance(k, str) or not _KEY_RE.fullmatch(k):
                 raise ValueError(f"invalid evidence key: {k!r}")
+            if k.lower() in _FORBIDDEN_COMMENT_KEYS:
+                raise ValueError(
+                    f"forbidden raw comment key {k!r} in audit row; use sanitize_comment_metadata() (comment_len + comment_sha256)"
+                )
             out[k] = _validate_evidence_value(v, field_name=f"{field_name}.{k}", depth=depth + 1)
         return out
     raise ValueError(f"unsupported evidence value type {type(value).__name__} at {field_name!r}")
@@ -201,7 +310,7 @@ def compute_event_sha256(prev_sha256: str, event_payload: Mapping[str, Any]) -> 
         "prev_sha256": prev_sha256,
         "case_id": event_payload["case_id"],
         "role_key": event_payload["role_key"],
-        "root_cause_id": event_payload["root_cause_id"],
+        "root_cause_id": event_payload.get("root_cause_id"),
         "event_kind": event_payload["event_kind"],
         "fault_class": event_payload["fault_class"],
         "severity": event_payload.get("severity"),
@@ -355,8 +464,36 @@ def _assert_not_self_edit(actor_role: str, target_role_key: str) -> None:
         raise PermissionError(f"self_edit_forbidden:{actor}_cannot_mutate_{target}")
 
 
+def _validate_warning_row_invariants(row: Mapping[str, Any]) -> None:
+    state = str(row["state"])
+    if state not in STATES:
+        raise ValueError(f"invalid state: {state!r}")
+    if "penalty" in row or "penalty_points" in row or "red_card_eligible" in row:
+        raise ValueError("legacy penalty or red_card_eligible column is forbidden")
+    if int(row["occurrence_count"]) < 0:
+        raise ValueError("occurrence_count must be >= 0")
+    root_cause_id = _clean_optional_text(row.get("root_cause_id"))
+    capa_owner = _clean_optional_text(row.get("capa_owner"))
+    capa_due_at = _clean_optional_text(row.get("capa_due_at"))
+    if state in COUNTING_STATES and not root_cause_id:
+        raise ValueError(f"state {state!r} requires non-empty root_cause_id")
+    if state == "reclassified_system_capa":
+        if not capa_owner:
+            raise ValueError("reclassified_system_capa requires non-empty capa_owner")
+        if not capa_due_at:
+            raise ValueError("reclassified_system_capa requires capa_due_at")
+    if state == "active":
+        qid = row.get("issued_q_id")
+        if not qid or not str(qid).startswith("Q-"):
+            raise ValueError("active warning requires issued_q_id starting with Q-")
+        if row.get("severity") not in SEVERITY_WINDOWS or row.get("window_days") not in (30, 60, 90):
+            raise ValueError("active warning requires severity and window_days")
+        if not _clean_optional_text(row.get("window_started_at")):
+            raise ValueError("active warning requires window_started_at")
+
+
 class InMemoryWarningStore:
-    """Deterministic offline store enforcing Postgres schema, active dedupe, and event immutability."""
+    """Deterministic offline store enforcing Postgres DDL constraints and event immutability."""
 
     def __init__(self) -> None:
         self._warnings: dict[str, dict[str, Any]] = {}
@@ -368,10 +505,23 @@ class InMemoryWarningStore:
         row = self._warnings.get(case_id)
         return copy.deepcopy(row) if row is not None else None
 
-    def find_active(self, role_key: str, root_cause_id: str) -> dict[str, Any] | None:
+    def find_active(self, role_key: str, root_cause_id: str | None) -> dict[str, Any] | None:
+        rc = _clean_optional_text(root_cause_id)
+        if not rc:
+            return None
         rk = _normalize_role(role_key)
         for row in self._warnings.values():
-            if row["state"] == "active" and row["role_key"] == rk and row["root_cause_id"] == root_cause_id:
+            if row["state"] in COUNTING_STATES and row["role_key"] == rk and row.get("root_cause_id") == rc:
+                return copy.deepcopy(row)
+        return None
+
+    def find_by_incident(self, role_key: str, incident_id: str | None) -> dict[str, Any] | None:
+        inc = _clean_optional_text(incident_id)
+        if not inc:
+            return None
+        rk = _normalize_role(role_key)
+        for row in self._warnings.values():
+            if row["role_key"] == rk and row.get("incident_id") == inc:
                 return copy.deepcopy(row)
         return None
 
@@ -382,25 +532,24 @@ class InMemoryWarningStore:
         return [copy.deepcopy(v) for v in self._warnings.values() if v["role_key"] == rk]
 
     def upsert_warning(self, row: Mapping[str, Any]) -> None:
+        _validate_warning_row_invariants(row)
         state = str(row["state"])
-        if state not in STATES:
-            raise ValueError(f"invalid state: {state!r}")
-        if int(row["occurrence_count"]) < 0:
-            raise ValueError("occurrence_count must be >= 0")
-        if state == "active":
-            qid = row.get("issued_q_id")
-            if not qid or not str(qid).startswith("Q-"):
-                raise ValueError("active warning requires issued_q_id starting with Q-")
-            if row.get("severity") not in SEVERITY_WINDOWS or row.get("window_days") not in (30, 60, 90):
-                raise ValueError("active warning requires severity and window_days")
+        rk = _normalize_role(row["role_key"])
+        rc = _clean_optional_text(row.get("root_cause_id"))
+        inc = _clean_optional_text(row.get("incident_id"))
+        if state in COUNTING_STATES and rc is not None:
             for other_id, other in self._warnings.items():
                 if (
                     other_id != row["case_id"]
-                    and other["state"] == "active"
-                    and other["role_key"] == row["role_key"]
-                    and other["root_cause_id"] == row["root_cause_id"]
+                    and other["state"] in COUNTING_STATES
+                    and other["role_key"] == rk
+                    and other.get("root_cause_id") == rc
                 ):
                     raise ValueError(f"active_duplicate_root_cause:{other_id}")
+        if inc is not None:
+            for other_id, other in self._warnings.items():
+                if other_id != row["case_id"] and other["role_key"] == rk and other.get("incident_id") == inc:
+                    raise ValueError(f"duplicate_incident_id:{other_id}")
         self._warnings[str(row["case_id"])] = copy.deepcopy(dict(row))
 
     def last_event_sha256(self) -> str:
@@ -478,11 +627,28 @@ class PostgresWarningStore:
             cur.execute("SELECT * FROM c_level_warnings WHERE case_id = %s", (case_id,))
             return self._row_to_dict(cur, cur.fetchone())
 
-    def find_active(self, role_key: str, root_cause_id: str) -> dict[str, Any] | None:
+    def find_active(self, role_key: str, root_cause_id: str | None) -> dict[str, Any] | None:
+        rc = _clean_optional_text(root_cause_id)
+        if not rc:
+            return None
         with self._conn.cursor() as cur:
             cur.execute(
-                "SELECT * FROM c_level_warnings WHERE state = 'active' AND role_key = %s AND root_cause_id = %s",
-                (_normalize_role(role_key), root_cause_id),
+                """
+                SELECT * FROM c_level_warnings
+                WHERE state IN ('active', 'confirmed_behavior') AND role_key = %s AND root_cause_id = %s
+                """,
+                (_normalize_role(role_key), rc),
+            )
+            return self._row_to_dict(cur, cur.fetchone())
+
+    def find_by_incident(self, role_key: str, incident_id: str | None) -> dict[str, Any] | None:
+        inc = _clean_optional_text(incident_id)
+        if not inc:
+            return None
+        with self._conn.cursor() as cur:
+            cur.execute(
+                "SELECT * FROM c_level_warnings WHERE role_key = %s AND incident_id = %s",
+                (_normalize_role(role_key), inc),
             )
             return self._row_to_dict(cur, cur.fetchone())
 
@@ -499,23 +665,26 @@ class PostgresWarningStore:
             return [dict(zip(cols, r)) for r in cur.fetchall()]
 
     def upsert_warning(self, row: Mapping[str, Any]) -> None:
+        _validate_warning_row_invariants(row)
         with self._conn.cursor() as cur:
             cur.execute(
                 """
                 INSERT INTO c_level_warnings (
-                    case_id, role_key, root_cause_id, rule_ref, incident_summary,
-                    severity, window_days, state, occurrence_count, red_card_eligible,
+                    case_id, incident_id, role_key, root_cause_id, rule_ref, incident_summary,
+                    severity, window_days, state, occurrence_count, red_card_proposed_at,
                     window_started_at, capa_owner, capa_due_at, capa_done_at,
                     detector_id, issued_q_id, created_at, updated_at
                 ) VALUES (
-                    %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s
+                    %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s
                 )
                 ON CONFLICT (case_id) DO UPDATE SET
+                    incident_id = EXCLUDED.incident_id,
+                    root_cause_id = EXCLUDED.root_cause_id,
                     severity = EXCLUDED.severity,
                     window_days = EXCLUDED.window_days,
                     state = EXCLUDED.state,
                     occurrence_count = EXCLUDED.occurrence_count,
-                    red_card_eligible = EXCLUDED.red_card_eligible,
+                    red_card_proposed_at = EXCLUDED.red_card_proposed_at,
                     window_started_at = EXCLUDED.window_started_at,
                     capa_owner = EXCLUDED.capa_owner,
                     capa_due_at = EXCLUDED.capa_due_at,
@@ -525,10 +694,10 @@ class PostgresWarningStore:
                     updated_at = EXCLUDED.updated_at
                 """,
                 (
-                    row["case_id"], row["role_key"], row["root_cause_id"], row["rule_ref"],
-                    row["incident_summary"], row.get("severity"), row.get("window_days"),
-                    row["state"], int(row["occurrence_count"]), bool(row.get("red_card_eligible", False)),
-                    row.get("window_started_at"), row["capa_owner"], row.get("capa_due_at"),
+                    row["case_id"], row.get("incident_id"), row["role_key"], row.get("root_cause_id"),
+                    row["rule_ref"], row["incident_summary"], row.get("severity"), row.get("window_days"),
+                    row["state"], int(row["occurrence_count"]), row.get("red_card_proposed_at"),
+                    row.get("window_started_at"), row.get("capa_owner"), row.get("capa_due_at"),
                     row.get("capa_done_at"), row["detector_id"], row.get("issued_q_id"),
                     row["created_at"], row["updated_at"],
                 ),
@@ -554,7 +723,7 @@ class PostgresWarningStore:
                 RETURNING event_id
                 """,
                 (
-                    event_payload["case_id"], event_payload["role_key"], event_payload["root_cause_id"],
+                    event_payload["case_id"], event_payload["role_key"], event_payload.get("root_cause_id"),
                     event_payload["event_kind"], event_payload["fault_class"], event_payload.get("severity"),
                     json.dumps(event_payload["evidence_json"], ensure_ascii=False, sort_keys=True),
                     event_payload["actor_role"], event_payload.get("ceo_card_id"),
@@ -627,8 +796,360 @@ class PostgresWarningStore:
             return [dict(zip(cols, r)) for r in cur.fetchall()]
 
 
+def evaluate_detector(
+    detector_id: str,
+    obs: Mapping[str, Any],
+    *,
+    config: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Evaluate one detector D1..D7 using thresholds strictly from c-level-detectors.yaml.
+
+    Per CAWO spec §1, detectors ONLY open an observation (state='under_review')
+    and never issue a warning or count a fault.
+    """
+    cfg = dict(config) if config is not None else load_detector_config()
+    det = _get_detector_entry(cfg, detector_id)
+    det_id = str(det["detector_id"]).upper()
+    thresholds = cfg["thresholds"]
+
+    def _result(
+        *,
+        triggered: bool,
+        fault_class: str,
+        reason: str,
+        threshold_key: str,
+        threshold_value: Any,
+    ) -> dict[str, Any]:
+        return {
+            "detector_id": det_id,
+            "detector_name": det.get("name"),
+            "root_cause_id": det.get("root_cause_id"),
+            "triggered": bool(triggered),
+            "state": "under_review",
+            "warning_issued": False,
+            "fault_count_delta": 0,
+            "red_card_delta": 0,
+            "exclusion_fault_class": None if triggered else fault_class,
+            "candidate_fault_class": "behavior" if triggered else fault_class,
+            "reason": reason,
+            "threshold_key": threshold_key,
+            "threshold_value": threshold_value,
+        }
+
+    t_key = str(det.get("threshold_key") or "none")
+    t_val = thresholds[t_key] if t_key != "none" else None
+
+    if det_id == "D1":
+        if obs.get("attempts_log_live") is False:
+            return _result(
+                triggered=False, fault_class="unknown", reason="missing_attempts_log",
+                threshold_key=t_key, threshold_value=t_val,
+            )
+        if obs.get("host_fill_pct") is not None and float(obs["host_fill_pct"]) >= float(thresholds["host_fill_limit_pct"]):
+            return _result(
+                triggered=False, fault_class="system_gap", reason="host_fill_at_or_above_limit",
+                threshold_key="host_fill_limit_pct", threshold_value=thresholds["host_fill_limit_pct"],
+            )
+        if obs.get("refused_or_failed_spawn_row"):
+            return _result(
+                triggered=False, fault_class="system_gap", reason="refused_or_failed_spawn_row",
+                threshold_key=t_key, threshold_value=t_val,
+            )
+        if obs.get("ceo_card_waiting"):
+            return _result(
+                triggered=False, fault_class="approval_wait", reason="ceo_card_waiting",
+                threshold_key=t_key, threshold_value=t_val,
+            )
+        if obs.get("cto_only_rule_list"):
+            return _result(
+                triggered=False, fault_class="not_a_finding", reason="cto_only_rule_list",
+                threshold_key=t_key, threshold_value=t_val,
+            )
+        calls = int(obs.get("worker_lane_calls") or 0)
+        attempts = int(obs.get("delegation_attempts") or 0)
+        hit = calls >= int(t_val) and attempts == 0
+        return _result(
+            triggered=hit,
+            fault_class="behavior" if hit else "not_a_finding",
+            reason="undelegated_worker_edits" if hit else "below_min_calls_or_delegated",
+            threshold_key=t_key,
+            threshold_value=t_val,
+        )
+
+    if det_id == "D2":
+        if obs.get("host_counts_measured") is False:
+            return _result(
+                triggered=False, fault_class="unknown", reason="host_counts_not_measured",
+                threshold_key=t_key, threshold_value=t_val,
+            )
+        if obs.get("asleep_by_design"):
+            return _result(
+                triggered=False, fault_class="not_a_finding", reason="asleep_by_design",
+                threshold_key=t_key, threshold_value=t_val,
+            )
+        if obs.get("ceo_card_waiting"):
+            return _result(
+                triggered=False, fault_class="approval_wait", reason="ceo_card_waiting",
+                threshold_key=t_key, threshold_value=t_val,
+            )
+        if obs.get("letter_reply_waiting"):
+            return _result(
+                triggered=False, fault_class="approval_wait", reason="letter_reply_waiting",
+                threshold_key=t_key, threshold_value=t_val,
+            )
+        idle = float(obs.get("idle_minutes") or 0)
+        calls = int(obs.get("tool_calls") or 0)
+        open_tasks = int(obs.get("open_tasks") or 0)
+        hit = idle > float(t_val) and calls == 0 and open_tasks == 0
+        return _result(
+            triggered=hit,
+            fault_class="behavior" if hit else "not_a_finding",
+            reason="room_idle_overdue" if hit else "not_idle_or_has_task",
+            threshold_key=t_key,
+            threshold_value=t_val,
+        )
+
+    if det_id == "D3":
+        if obs.get("target_room_running") is False:
+            return _result(
+                triggered=False, fault_class="system_gap", reason="lane_room_not_running",
+                threshold_key=t_key, threshold_value=t_val,
+            )
+        if obs.get("host_down"):
+            return _result(
+                triggered=False, fault_class="system_gap", reason="host_down",
+                threshold_key=t_key, threshold_value=t_val,
+            )
+        letter_kind = str(obs.get("letter_kind") or "").strip().lower()
+        if letter_kind in ("fyi", "report") and obs.get("wake_only_lane"):
+            return _result(
+                triggered=False, fault_class="not_a_finding", reason="fyi_or_report_to_wake_only_lane",
+                threshold_key=t_key, threshold_value=t_val,
+            )
+        if obs.get("advisory_no_deadline") or (letter_kind == "fyi" and obs.get("has_deadline") is False):
+            return _result(
+                triggered=False, fault_class="not_a_finding", reason="advisory_fyi_no_deadline",
+                threshold_key=t_key, threshold_value=t_val,
+            )
+        unread_h = float(obs.get("unread_hours") or 0)
+        hit = unread_h > float(t_val)
+        return _result(
+            triggered=hit,
+            fault_class="behavior" if hit else "not_a_finding",
+            reason="letter_unread_overdue" if hit else "within_unread_hours",
+            threshold_key=t_key,
+            threshold_value=t_val,
+        )
+
+    if det_id == "D4":
+        grace_h = float(det.get("rule_change_grace_hours", thresholds["rule_change_grace_hours"]))
+        rc_age = obs.get("rule_changed_hours_ago")
+        if rc_age is not None and float(rc_age) < grace_h:
+            return _result(
+                triggered=False, fault_class="process", reason="rule_changed_within_grace_hours",
+                threshold_key="rule_change_grace_hours", threshold_value=grace_h,
+            )
+        if obs.get("known_tool_bug"):
+            return _result(
+                triggered=False, fault_class="system_gap", reason="known_tool_bug",
+                threshold_key=t_key, threshold_value=t_val,
+            )
+        repeats = int(obs.get("repeat_refusals") or 0)
+        same_reason = bool(obs.get("same_reason", True))
+        hit = repeats >= int(t_val) and same_reason
+        return _result(
+            triggered=hit,
+            fault_class="behavior" if hit else "not_a_finding",
+            reason="repeated_hook_refusal" if hit else "below_repeat_refusals",
+            threshold_key=t_key,
+            threshold_value=t_val,
+        )
+
+    if det_id == "D5":
+        if obs.get("ceo_away") or obs.get("ceo_card_waiting"):
+            return _result(
+                triggered=False, fault_class="approval_wait", reason="ceo_away_or_approval_wait",
+                threshold_key=t_key, threshold_value=t_val,
+            )
+        if not obs.get("raised_by_lane", False) or obs.get("has_followup_letter", False):
+            return _result(
+                triggered=False, fault_class="system_gap", reason="raised_by_other_lane_or_followup_present",
+                threshold_key=t_key, threshold_value=t_val,
+            )
+        hit = bool(obs.get("card_expired_or_cancelled", False))
+        return _result(
+            triggered=hit,
+            fault_class="behavior" if hit else "not_a_finding",
+            reason="self_raised_card_expired_no_followup" if hit else "card_not_expired",
+            threshold_key=t_key,
+            threshold_value=t_val,
+        )
+
+    if det_id == "D6":
+        if obs.get("source_data_bug"):
+            return _result(
+                triggered=False, fault_class="system_gap", reason="source_data_mapping_wrong",
+                threshold_key=t_key, threshold_value=t_val,
+            )
+        hit = bool(obs.get("lane_misread_correct_export", False))
+        return _result(
+            triggered=hit,
+            fault_class="behavior" if hit else "not_a_finding",
+            reason="lane_misread_correct_export" if hit else "no_lane_misread_evidence",
+            threshold_key=t_key,
+            threshold_value=t_val,
+        )
+
+    if det_id == "D7":
+        grace_days = float(det.get("vote_grace_days", thresholds["vote_grace_days"]))
+        vote_age = obs.get("vote_age_days")
+        if obs.get("cto_hotfix") and vote_age is not None and float(vote_age) <= grace_days:
+            return _result(
+                triggered=False, fault_class="not_a_finding", reason="cto_safety_hotfix_with_vote_within_grace_days",
+                threshold_key="vote_grace_days", threshold_value=grace_days,
+            )
+        hit = bool(obs.get("change_without_vote", False)) and not bool(obs.get("cto_hotfix", False)) and (
+            vote_age is None or float(vote_age) > grace_days
+        )
+        return _result(
+            triggered=hit,
+            fault_class="behavior" if hit else "not_a_finding",
+            reason="skill_or_rule_change_without_vote" if hit else "vote_completed_or_in_grace",
+            threshold_key="vote_grace_days",
+            threshold_value=grace_days,
+        )
+
+    raise KeyError(f"unsupported_detector_id:{det_id}")
+
+
+def check_detector_coverage(
+    detector_id: str,
+    window_days: int,
+    runs: Sequence[Mapping[str, Any]],
+    *,
+    config: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Claim non-recurrence only when measured detector run days >= YAML min_coverage_ratio."""
+    cfg = dict(config) if config is not None else load_detector_config()
+    det = _get_detector_entry(cfg, detector_id)
+    min_cov = float(det.get("min_coverage_ratio", cfg["thresholds"]["min_coverage_ratio"]))
+    if int(window_days) <= 0:
+        raise ValueError("window_days must be > 0")
+    measured_dates = {
+        str(r.get("run_date_bkk"))
+        for r in runs
+        if str(r.get("coverage_status") or "") == "measured" and r.get("run_date_bkk") is not None
+    }
+    measured_days = len(measured_dates)
+    ratio = round(measured_days / float(window_days), 4)
+    sufficient = ratio >= min_cov
+    return {
+        "detector_id": str(det["detector_id"]).upper(),
+        "window_days": int(window_days),
+        "measured_days": measured_days,
+        "coverage_ratio": ratio,
+        "min_coverage_ratio": min_cov,
+        "status": "sufficient" if sufficient else "unknown",
+        "can_claim_non_recurrence": sufficient,
+    }
+
+
+def classify_lookalike_case(
+    case_spec: Mapping[str, Any],
+    *,
+    config: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Classify one observation strictly from structured facts (never by case number)."""
+    cfg = dict(config) if config is not None else load_detector_config()
+    facts = dict(case_spec.get("facts") or {})
+    detector_id = case_spec.get("detector_id")
+
+    if facts.get("existing_observation_reclassified") and facts.get("ui_display_misled"):
+        return {
+            "classified_class": "reclassified_system_capa",
+            "result_state": "reclassified_system_capa",
+            "is_confirmed_behavior": False,
+            "is_unknown": False,
+            "fault_count_delta": 0,
+            "red_card_delta": 0,
+            "cause_count": 1,
+            "lane_fault_delta": 0,
+            "reason": "ui_display_misled_workers_worked",
+        }
+    if facts.get("quota_limit_reached") and facts.get("switched_per_runbook"):
+        return {
+            "classified_class": "quota_or_dep",
+            "result_state": "reclassified_system_capa",
+            "is_confirmed_behavior": False,
+            "is_unknown": False,
+            "fault_count_delta": 0,
+            "red_card_delta": 0,
+            "cause_count": 0,
+            "lane_fault_delta": 0,
+            "reason": "quota_limit_switch_per_runbook",
+        }
+    if facts.get("idempotency_key_reused_bug"):
+        return {
+            "classified_class": "system_gap",
+            "result_state": "reclassified_system_capa",
+            "is_confirmed_behavior": False,
+            "is_unknown": False,
+            "fault_count_delta": 0,
+            "red_card_delta": 0,
+            "cause_count": 1,
+            "lane_fault_delta": 0,
+            "reason": "idempotency_dedupe_bug",
+        }
+    if facts.get("shared_tool_bug"):
+        return {
+            "classified_class": "system_gap",
+            "result_state": "reclassified_system_capa",
+            "is_confirmed_behavior": False,
+            "is_unknown": False,
+            "fault_count_delta": 0,
+            "red_card_delta": 0,
+            "cause_count": int(facts.get("distinct_root_causes") or 1),
+            "lane_fault_delta": 0,
+            "reason": "shared_tool_bug_counted_once_for_cause",
+        }
+
+    if not detector_id:
+        raise ValueError("case_spec missing detector_id or recognized non-detector structured facts")
+
+    det_out = evaluate_detector(str(detector_id), facts, config=cfg)
+    if det_out["triggered"] and det_out["candidate_fault_class"] == "behavior":
+        return {
+            "classified_class": "behavior",
+            "result_state": "confirmed_behavior",
+            "is_confirmed_behavior": True,
+            "is_unknown": False,
+            "fault_count_delta": 1,
+            "red_card_delta": 0,
+            "cause_count": 1,
+            "lane_fault_delta": 1,
+            "detector_output": det_out,
+            "reason": det_out["reason"],
+        }
+
+    cls = str(det_out["exclusion_fault_class"] or "unknown")
+    is_unk = cls == "unknown"
+    res_state = "under_review" if is_unk else "reclassified_system_capa"
+    return {
+        "classified_class": cls,
+        "result_state": res_state,
+        "is_confirmed_behavior": False,
+        "is_unknown": is_unk,
+        "fault_count_delta": 0,
+        "red_card_delta": 0,
+        "cause_count": 0,
+        "lane_fault_delta": 0,
+        "detector_output": det_out,
+        "reason": det_out["reason"],
+    }
+
+
 class WarningLedgerService:
-    """Blameless warning lifecycle enforcing CAWO §1-§5 and CTO Q-20270102-1021-c623 invariants."""
+    """Blameless warning lifecycle enforcing CAWO §1-§4 and CTO Q-20270102-1021-c623 invariants."""
 
     def __init__(
         self,
@@ -640,6 +1161,7 @@ class WarningLedgerService:
     ) -> None:
         self.store = store
         cfg = dict(config) if config is not None else load_detector_config()
+        self.config = cfg
         self.red_card_threshold = int(cfg.get("red_card_threshold", 3))
         if self.red_card_threshold != 3:
             raise ValueError(f"locked red_card_threshold must be 3, got {self.red_card_threshold}")
@@ -653,7 +1175,7 @@ class WarningLedgerService:
         *,
         case_id: str,
         role_key: str,
-        root_cause_id: str,
+        root_cause_id: str | None,
         event_kind: str,
         fault_class: str,
         severity: str | None,
@@ -672,7 +1194,7 @@ class WarningLedgerService:
             {
                 "case_id": case_id,
                 "role_key": _normalize_role(role_key),
-                "root_cause_id": root_cause_id,
+                "root_cause_id": _clean_optional_text(root_cause_id),
                 "event_kind": event_kind,
                 "fault_class": fault_class,
                 "severity": severity,
@@ -695,8 +1217,47 @@ class WarningLedgerService:
     def _latest_screen_fault_class(self, case_id: str) -> str | None:
         events = self.store.list_events(case_id=case_id)
         for ev in reversed(events):
-            if ev["event_kind"] == "cawo_screened":
+            if ev["event_kind"] in ("cawo_screened", "confirmed_behavior"):
                 return str(ev["fault_class"])
+        return None
+
+    def _counted_incidents(self, case_id: str) -> list[str]:
+        """Return active distinct incident IDs counted on this case from immutable events."""
+        added: list[str] = []
+        removed: set[str] = set()
+        for ev in self.store.list_events(case_id=case_id):
+            ev_json = ev.get("evidence_json") or {}
+            inc = _clean_optional_text(ev_json.get("incident_id"))
+            kind = ev["event_kind"]
+            if kind in ("confirmed_behavior", "ceo_issued", "recurrence_confirmed") and ev["fault_class"] == "behavior":
+                if inc and inc not in added:
+                    added.append(inc)
+                    removed.discard(inc)
+            elif kind in ("reclassified_system_capa", "withdrawn") and inc:
+                removed.add(inc)
+        return [i for i in added if i not in removed]
+
+    def _incident_already_counted(self, role_key: str, incident_id: str | None) -> dict[str, Any] | None:
+        inc = _clean_optional_text(incident_id)
+        if not inc:
+            return None
+        by_row = self.store.find_by_incident(role_key, inc)
+        if by_row is not None:
+            return by_row
+        rk = _normalize_role(role_key)
+        for ev in self.store.list_events():
+            if ev["role_key"] != rk:
+                continue
+            if ev["event_kind"] in ("confirmed_behavior", "ceo_issued", "recurrence_confirmed") and ev["fault_class"] == "behavior":
+                if _clean_optional_text((ev.get("evidence_json") or {}).get("incident_id")) == inc:
+                    return self.store.get_warning(ev["case_id"])
+        return None
+
+    def _resolve_capa_due_at(self, *, capa_due_at: datetime | str | None, capa_due_days: int | None, ts: datetime) -> str | None:
+        if capa_due_at is not None:
+            return _iso_utc(capa_due_at)
+        if capa_due_days is not None:
+            return _iso_utc(ts + timedelta(days=max(1, int(capa_due_days))))
         return None
 
     def open_observation(
@@ -704,36 +1265,48 @@ class WarningLedgerService:
         *,
         case_id: str,
         role_key: str,
-        root_cause_id: str,
         rule_ref: str,
         incident_summary: str,
-        capa_owner: str,
         detector_id: str,
         actor_role: str,
         evidence: Mapping[str, Any],
+        root_cause_id: str | None = None,
+        incident_id: str | None = None,
+        capa_owner: str | None = None,
+        capa_due_at: datetime | str | None = None,
+        initial_state: str = "under_review",
         now_utc: datetime | None = None,
     ) -> dict[str, Any]:
+        """Open an observation in under_review (or observation); root_cause/capa fields are optional."""
         if not _CASE_ID_RE.fullmatch(case_id):
             raise ValueError(f"invalid case_id: {case_id!r}")
+        if initial_state not in ("under_review", "observation"):
+            raise ValueError(f"initial_state must be under_review or observation, got {initial_state!r}")
         summary = _validate_text_no_pii(incident_summary, field_name="incident_summary", single_line=True)
         clean_evidence = validate_evidence_json(evidence)
         rk = _normalize_role(role_key)
+        inc = _clean_optional_text(incident_id)
+        if inc is not None:
+            existing_inc = self.store.find_by_incident(rk, inc)
+            if existing_inc is not None and existing_inc["case_id"] != case_id:
+                return {**existing_inc, "deduped": True, "deduped_from_case_id": case_id}
         ts = _utc_now(now_utc)
         ts_str = _iso_utc(ts)
         row = {
             "case_id": case_id,
+            "incident_id": inc,
             "role_key": rk,
-            "root_cause_id": root_cause_id.strip(),
+            "root_cause_id": _clean_optional_text(root_cause_id),
             "rule_ref": rule_ref.strip(),
             "incident_summary": summary,
             "severity": None,
             "window_days": None,
-            "state": "observation",
+            "state": initial_state,
             "occurrence_count": 0,
-            "red_card_eligible": False,
+            "red_card_proposed_at": None,
             "window_started_at": None,
-            "capa_owner": _normalize_role(capa_owner),
-            "capa_due_at": None,
+            "capa_owner": _clean_optional_text(_normalize_role(capa_owner)) if capa_owner else None,
+            "capa_due_at": _iso_utc(capa_due_at),
             "capa_done_at": None,
             "detector_id": detector_id.strip(),
             "issued_q_id": None,
@@ -741,6 +1314,9 @@ class WarningLedgerService:
             "updated_at": ts_str,
         }
         self.store.upsert_warning(row)
+        ev_payload = dict(clean_evidence)
+        if inc is not None:
+            ev_payload.setdefault("incident_id", inc)
         self._emit_event(
             case_id=case_id,
             role_key=rk,
@@ -748,7 +1324,7 @@ class WarningLedgerService:
             event_kind="observation_opened",
             fault_class="unknown",
             severity=None,
-            evidence=clean_evidence,
+            evidence=ev_payload,
             actor_role=actor_role,
             created_at=ts,
         )
@@ -760,11 +1336,15 @@ class WarningLedgerService:
         *,
         actor_role: str,
         evidence: Mapping[str, Any],
+        comment_text: str | None = None,
         now_utc: datetime | None = None,
     ) -> dict[str, Any]:
         case = self._require_case(case_id)
         _assert_not_self_edit(actor_role, case["role_key"])
-        clean_evidence = validate_evidence_json(evidence)
+        ev_input = dict(evidence)
+        if comment_text is not None:
+            ev_input.update(sanitize_comment_metadata(comment_text))
+        clean_evidence = validate_evidence_json(ev_input)
         ts = _utc_now(now_utc)
         if case["state"] == "observation":
             case["state"] = "under_review"
@@ -773,12 +1353,180 @@ class WarningLedgerService:
         self._emit_event(
             case_id=case_id,
             role_key=case["role_key"],
-            root_cause_id=case["root_cause_id"],
+            root_cause_id=case.get("root_cause_id"),
             event_kind="lane_statement_recorded",
             fault_class="unknown",
             severity=case.get("severity"),
             evidence=clean_evidence,
             actor_role=actor_role,
+            created_at=ts,
+        )
+        return self._require_case(case_id)
+
+    def confirm_behavior(
+        self,
+        case_id: str,
+        *,
+        actor_role: str,
+        root_cause_id: str | None = None,
+        incident_id: str | None = None,
+        evidence: Mapping[str, Any] | None = None,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Confirm a behavior finding; requires root_cause_id, dedupes incidents, proposes red card at 3."""
+        case = self._require_case(case_id)
+        _assert_not_self_edit(actor_role, case["role_key"])
+        rc = _clean_optional_text(root_cause_id) or _clean_optional_text(case.get("root_cause_id"))
+        if not rc:
+            raise ValueError("confirmed_behavior requires non-empty root_cause_id")
+        inc = _clean_optional_text(incident_id) or _clean_optional_text(case.get("incident_id"))
+        ev_in = validate_evidence_json(dict(evidence or {}))
+        if inc is not None:
+            ev_in.setdefault("incident_id", inc)
+        ts = _utc_now(now_utc)
+        ts_str = _iso_utc(ts)
+
+        # S3: same incident_id already counted -> dedupe with zero counter increment.
+        existing_inc = self._incident_already_counted(case["role_key"], inc)
+        if existing_inc is not None and (
+            existing_inc["state"] in COUNTING_STATES
+            and int(existing_inc["occurrence_count"]) > 0
+            and (inc in self._counted_incidents(existing_inc["case_id"]) or existing_inc["case_id"] == case_id)
+        ):
+            if existing_inc["case_id"] == case_id and case["state"] in ("observation", "under_review", "pending_ceo"):
+                pass
+            else:
+                return {
+                    **existing_inc,
+                    "deduped": True,
+                    "deduped_reason": "duplicate_incident_id",
+                    "deduped_from_case_id": case_id,
+                }
+
+        # S1: another confirmed/active row with the same (role_key, root_cause_id) -> merge & count up.
+        existing_rc = self.store.find_active(case["role_key"], rc)
+        if existing_rc is not None and existing_rc["case_id"] != case_id:
+            target = existing_rc
+            target["occurrence_count"] = int(target["occurrence_count"]) + 1
+            hit_threshold = target["occurrence_count"] >= self.red_card_threshold
+            if hit_threshold and not target.get("red_card_proposed_at"):
+                target["red_card_proposed_at"] = ts_str
+            target["updated_at"] = ts_str
+            self.store.upsert_warning(target)
+            ev_in["source_case_id"] = case_id
+            self._emit_event(
+                case_id=target["case_id"],
+                role_key=target["role_key"],
+                root_cause_id=rc,
+                event_kind="confirmed_behavior",
+                fault_class="behavior",
+                severity=target.get("severity"),
+                evidence=ev_in,
+                actor_role=actor_role,
+                created_at=ts,
+            )
+            if hit_threshold and int(target["occurrence_count"]) == self.red_card_threshold:
+                self._emit_event(
+                    case_id=target["case_id"],
+                    role_key=target["role_key"],
+                    root_cause_id=rc,
+                    event_kind="red_card_proposed",
+                    fault_class="behavior",
+                    severity=target.get("severity"),
+                    evidence={
+                        **ev_in,
+                        "occurrence_count": target["occurrence_count"],
+                        "threshold": self.red_card_threshold,
+                    },
+                    actor_role=actor_role,
+                    created_at=ts,
+                )
+            out = self._require_case(target["case_id"])
+            out["deduped"] = True
+            out["deduped_reason"] = "same_root_cause_incremented"
+            out["deduped_from_case_id"] = case_id
+            return out
+
+        case["root_cause_id"] = rc
+        if inc is not None:
+            case["incident_id"] = inc
+        case["state"] = "confirmed_behavior"
+        case["occurrence_count"] = max(1, int(case["occurrence_count"]))
+        case["updated_at"] = ts_str
+        self.store.upsert_warning(case)
+        self._emit_event(
+            case_id=case_id,
+            role_key=case["role_key"],
+            root_cause_id=rc,
+            event_kind="confirmed_behavior",
+            fault_class="behavior",
+            severity=case.get("severity"),
+            evidence=ev_in,
+            actor_role=actor_role,
+            created_at=ts,
+        )
+        return self._require_case(case_id)
+
+    def reclassify_system_capa(
+        self,
+        case_id: str,
+        *,
+        actor_role: str,
+        fault_class: str,
+        capa_owner: str | None = None,
+        capa_due_at: datetime | str | None = None,
+        incident_id: str | None = None,
+        evidence: Mapping[str, Any],
+        ceo_card_id: str | None = None,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Reclassify as non-fault system CAPA; requires capa_owner & capa_due_at, decrements count if counted."""
+        if fault_class not in NON_FAULT_CLASSES:
+            raise ValueError(f"reclassify_system_capa requires non-fault class, got {fault_class!r}")
+        case = self._require_case(case_id)
+        _assert_not_self_edit(actor_role, case["role_key"])
+        owner = _clean_optional_text(_normalize_role(capa_owner)) if capa_owner else _clean_optional_text(case.get("capa_owner"))
+        due = _iso_utc(capa_due_at) if capa_due_at is not None else _clean_optional_text(case.get("capa_due_at"))
+        if not owner:
+            raise ValueError("reclassified_system_capa requires non-empty capa_owner")
+        if not due:
+            raise ValueError("reclassified_system_capa requires capa_due_at")
+        clean_evidence = validate_evidence_json(evidence)
+        inc = _clean_optional_text(incident_id)
+        if inc is not None:
+            clean_evidence.setdefault("incident_id", inc)
+        ts = _utc_now(now_utc)
+        ts_str = _iso_utc(ts)
+
+        prev_count = int(case["occurrence_count"])
+        was_counting = case["state"] in COUNTING_STATES and prev_count > 0
+        if was_counting:
+            if inc is not None and inc not in self._counted_incidents(case_id):
+                new_count = prev_count
+            else:
+                new_count = max(0, prev_count - 1)
+        else:
+            new_count = 0
+
+        case["capa_owner"] = owner
+        case["capa_due_at"] = due
+        case["occurrence_count"] = new_count
+        if new_count < self.red_card_threshold:
+            case["red_card_proposed_at"] = None
+        if new_count == 0:
+            case["state"] = "reclassified_system_capa"
+        case["updated_at"] = ts_str
+        self.store.upsert_warning(case)
+        self._emit_event(
+            case_id=case_id,
+            role_key=case["role_key"],
+            root_cause_id=case.get("root_cause_id"),
+            event_kind="reclassified_system_capa",
+            fault_class=fault_class,
+            severity=None if new_count == 0 else case.get("severity"),
+            evidence={**clean_evidence, "previous_count": prev_count, "new_count": new_count},
+            actor_role=actor_role,
+            ceo_card_id=ceo_card_id,
             created_at=ts,
         )
         return self._require_case(case_id)
@@ -791,41 +1539,56 @@ class WarningLedgerService:
         fault_class: str,
         evidence: Mapping[str, Any],
         capa_owner: str | None = None,
+        capa_due_at: datetime | str | None = None,
+        capa_due_days: int | None = None,
         now_utc: datetime | None = None,
     ) -> dict[str, Any]:
-        """CAWO blameless pre-screen in strict order: approval_wait -> quota_or_dep -> system_gap -> behavior."""
+        """CAWO blameless pre-screen in strict order from c-level-detectors.yaml."""
         if fault_class not in FAULT_CLASSES:
             raise ValueError(f"invalid fault_class: {fault_class!r}")
         case = self._require_case(case_id)
         _assert_not_self_edit(actor_role, case["role_key"])
+        clean_evidence = validate_evidence_json(evidence)
         ts = _utc_now(now_utc)
-        if capa_owner is not None:
-            case["capa_owner"] = _normalize_role(capa_owner)
+        owner = _clean_optional_text(_normalize_role(capa_owner)) if capa_owner else _clean_optional_text(case.get("capa_owner"))
+        due = self._resolve_capa_due_at(capa_due_at=capa_due_at, capa_due_days=capa_due_days, ts=ts) or _clean_optional_text(case.get("capa_due_at"))
+
+        if fault_class in NON_FAULT_CLASSES:
+            if not owner:
+                raise ValueError("reclassified_system_capa requires non-empty capa_owner")
+            if not due:
+                raise ValueError("reclassified_system_capa requires capa_due_at")
+
+        if owner is not None:
+            case["capa_owner"] = owner
+        if due is not None:
+            case["capa_due_at"] = due
+
         self._emit_event(
             case_id=case_id,
             role_key=case["role_key"],
-            root_cause_id=case["root_cause_id"],
+            root_cause_id=case.get("root_cause_id"),
             event_kind="cawo_screened",
             fault_class=fault_class,
             severity=case.get("severity"),
-            evidence=evidence,
+            evidence=clean_evidence,
             actor_role=actor_role,
             created_at=ts,
         )
         if fault_class in NON_FAULT_CLASSES:
             case["state"] = "reclassified_system_capa"
             case["occurrence_count"] = 0
-            case["red_card_eligible"] = False
+            case["red_card_proposed_at"] = None
             case["updated_at"] = _iso_utc(ts)
             self.store.upsert_warning(case)
             self._emit_event(
                 case_id=case_id,
                 role_key=case["role_key"],
-                root_cause_id=case["root_cause_id"],
+                root_cause_id=case.get("root_cause_id"),
                 event_kind="reclassified_system_capa",
                 fault_class=fault_class,
                 severity=None,
-                evidence=evidence,
+                evidence=clean_evidence,
                 actor_role=actor_role,
                 created_at=ts,
             )
@@ -848,6 +1611,8 @@ class WarningLedgerService:
         question_id: str,
         expected_sha256: str,
         evidence: Mapping[str, Any] | None = None,
+        root_cause_id: str | None = None,
+        capa_owner: str | None = None,
         capa_due_days: int = 14,
         now_utc: datetime | None = None,
     ) -> dict[str, Any]:
@@ -861,29 +1626,27 @@ class WarningLedgerService:
             dict(evidence) if evidence is not None else {"question_id": verified["question_id"], "option": verified["option"]}
         )
         if verified["outcome"] == "reclassified_system_capa":
-            case["state"] = "reclassified_system_capa"
-            case["occurrence_count"] = 0
-            case["red_card_eligible"] = False
-            case["updated_at"] = ts_str
-            self.store.upsert_warning(case)
-            self._emit_event(
-                case_id=case_id,
-                role_key=case["role_key"],
-                root_cause_id=case["root_cause_id"],
-                event_kind="reclassified_system_capa",
-                fault_class="system_gap",
-                severity=None,
-                evidence=ev,
+            owner = _clean_optional_text(_normalize_role(capa_owner)) if capa_owner else (_clean_optional_text(case.get("capa_owner")) or "cto")
+            due = _iso_utc(ts + timedelta(days=max(1, int(capa_due_days))))
+            return self.reclassify_system_capa(
+                case_id,
                 actor_role=actor_role,
+                fault_class="system_gap",
+                capa_owner=owner,
+                capa_due_at=due,
+                evidence=ev,
                 ceo_card_id=verified["question_id"],
-                created_at=ts,
+                now_utc=ts,
             )
-            return self._require_case(case_id)
 
         if self._latest_screen_fault_class(case_id) != "behavior":
             raise PermissionError("cannot_issue_warning_without_behavior_prescreen")
 
-        existing = self.store.find_active(case["role_key"], case["root_cause_id"])
+        rc = _clean_optional_text(root_cause_id) or _clean_optional_text(case.get("root_cause_id"))
+        if not rc:
+            raise ValueError("active warning requires non-empty root_cause_id")
+
+        existing = self.store.find_active(case["role_key"], rc)
         if existing is not None and existing["case_id"] != case_id:
             return {
                 **existing,
@@ -893,24 +1656,30 @@ class WarningLedgerService:
 
         severity = verified["outcome"]
         window_days = int(self.severity_windows.get(severity, verified["window_days"]))
+        case["root_cause_id"] = rc
         case["state"] = "active"
         case["severity"] = severity
         case["window_days"] = window_days
         case["window_started_at"] = ts_str
-        case["occurrence_count"] = 1
-        case["red_card_eligible"] = False
+        case["occurrence_count"] = max(1, int(case["occurrence_count"]))
+        case["red_card_proposed_at"] = None
         case["issued_q_id"] = verified["question_id"]
+        if capa_owner is not None:
+            case["capa_owner"] = _normalize_role(capa_owner)
         case["capa_due_at"] = _iso_utc(ts + timedelta(days=max(1, int(capa_due_days))))
         case["updated_at"] = ts_str
         self.store.upsert_warning(case)
+        ev_payload = dict(ev)
+        if case.get("incident_id"):
+            ev_payload.setdefault("incident_id", case["incident_id"])
         self._emit_event(
             case_id=case_id,
             role_key=case["role_key"],
-            root_cause_id=case["root_cause_id"],
+            root_cause_id=rc,
             event_kind="ceo_issued",
             fault_class="behavior",
             severity=severity,
-            evidence=ev,
+            evidence=ev_payload,
             actor_role=actor_role,
             ceo_card_id=verified["question_id"],
             created_at=ts,
@@ -935,11 +1704,50 @@ class WarningLedgerService:
         self._emit_event(
             case_id=case_id,
             role_key=case["role_key"],
-            root_cause_id=case["root_cause_id"],
+            root_cause_id=case.get("root_cause_id"),
             event_kind="capa_completed",
-            fault_class="behavior" if case["state"] == "active" else "system_gap",
+            fault_class="behavior" if case["state"] in COUNTING_STATES else "system_gap",
             severity=case.get("severity"),
             evidence=clean_evidence,
+            actor_role=actor_role,
+            created_at=ts,
+        )
+        return self._require_case(case_id)
+
+    def reopen_case(
+        self,
+        case_id: str,
+        *,
+        actor_role: str,
+        evidence: Mapping[str, Any],
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Reopen an archived record without double-counting its existing occurrence (S4)."""
+        case = self._require_case(case_id)
+        _assert_not_self_edit(actor_role, case["role_key"])
+        if case["state"] != "archived":
+            raise PermissionError(f"cannot_reopen_from_state:{case['state']}")
+        clean_evidence = validate_evidence_json(evidence)
+        ts = _utc_now(now_utc)
+        ts_str = _iso_utc(ts)
+        has_ceo_window = bool(
+            case.get("issued_q_id")
+            and case.get("severity") in SEVERITY_WINDOWS
+            and case.get("window_days") in (30, 60, 90)
+        )
+        case["state"] = "active" if has_ceo_window else "confirmed_behavior"
+        if has_ceo_window and not case.get("window_started_at"):
+            case["window_started_at"] = ts_str
+        case["updated_at"] = ts_str
+        self.store.upsert_warning(case)
+        self._emit_event(
+            case_id=case_id,
+            role_key=case["role_key"],
+            root_cause_id=case.get("root_cause_id"),
+            event_kind="reopened",
+            fault_class="behavior",
+            severity=case.get("severity"),
+            evidence={**clean_evidence, "occurrence_count_preserved": int(case["occurrence_count"])},
             actor_role=actor_role,
             created_at=ts,
         )
@@ -952,14 +1760,18 @@ class WarningLedgerService:
         actor_role: str,
         fault_class: str,
         evidence: Mapping[str, Any],
+        incident_id: str | None = None,
         occurred_at: datetime | None = None,
     ) -> dict[str, Any]:
-        """Increment occurrence_count ONLY on verified behavior recurrence; reopen if previously archived."""
+        """Increment occurrence_count ONLY on a new verified behavior recurrence; reopen if archived."""
         if fault_class not in FAULT_CLASSES:
             raise ValueError(f"invalid fault_class: {fault_class!r}")
         case = self._require_case(case_id)
         _assert_not_self_edit(actor_role, case["role_key"])
         clean_evidence = validate_evidence_json(evidence)
+        inc = _clean_optional_text(incident_id)
+        if inc is not None:
+            clean_evidence.setdefault("incident_id", inc)
         ts = _utc_now(occurred_at)
         ts_str = _iso_utc(ts)
 
@@ -968,7 +1780,7 @@ class WarningLedgerService:
             self._emit_event(
                 case_id=case_id,
                 role_key=case["role_key"],
-                root_cause_id=case["root_cause_id"],
+                root_cause_id=case.get("root_cause_id"),
                 event_kind=ev_kind,
                 fault_class=fault_class,
                 severity=case.get("severity"),
@@ -978,32 +1790,43 @@ class WarningLedgerService:
             )
             return self._require_case(case_id)
 
-        # Dedupe onto existing active case for the same (role_key, root_cause_id).
-        active = self.store.find_active(case["role_key"], case["root_cause_id"])
+        if inc is not None:
+            existing_inc = self._incident_already_counted(case["role_key"], inc)
+            if existing_inc is not None and inc in self._counted_incidents(existing_inc["case_id"]):
+                return {**existing_inc, "deduped": True, "deduped_reason": "duplicate_incident_id"}
+
+        active = self.store.find_active(case["role_key"], case.get("root_cause_id"))
         target = active if active is not None else case
         target_id = target["case_id"]
         if target["state"] == "archived":
-            target["state"] = "active"
+            has_ceo_window = bool(
+                target.get("issued_q_id")
+                and target.get("severity") in SEVERITY_WINDOWS
+                and target.get("window_days") in (30, 60, 90)
+            )
+            target["state"] = "active" if has_ceo_window else "confirmed_behavior"
             target["occurrence_count"] = int(target["occurrence_count"]) + 1
             target["window_started_at"] = ts_str
             target["updated_at"] = ts_str
             ev_kind = "reopened"
-        elif target["state"] == "active":
+        elif target["state"] in COUNTING_STATES:
             target["occurrence_count"] = int(target["occurrence_count"]) + 1
-            target["window_started_at"] = ts_str
+            if target["state"] == "active":
+                target["window_started_at"] = ts_str
             target["updated_at"] = ts_str
             ev_kind = "recurrence_confirmed"
         else:
             raise PermissionError(f"cannot_confirm_recurrence_in_state:{target['state']}")
 
-        hit_threshold = target["occurrence_count"] >= self.red_card_threshold
-        if hit_threshold:
-            target["red_card_eligible"] = True
+        hit_threshold = int(target["occurrence_count"]) >= self.red_card_threshold
+        just_hit = int(target["occurrence_count"]) == self.red_card_threshold
+        if hit_threshold and not target.get("red_card_proposed_at"):
+            target["red_card_proposed_at"] = ts_str
         self.store.upsert_warning(target)
         self._emit_event(
             case_id=target_id,
             role_key=target["role_key"],
-            root_cause_id=target["root_cause_id"],
+            root_cause_id=target.get("root_cause_id"),
             event_kind=ev_kind,
             fault_class="behavior",
             severity=target.get("severity"),
@@ -1011,15 +1834,19 @@ class WarningLedgerService:
             actor_role=actor_role,
             created_at=ts,
         )
-        if hit_threshold:
+        if just_hit:
             self._emit_event(
                 case_id=target_id,
                 role_key=target["role_key"],
-                root_cause_id=target["root_cause_id"],
+                root_cause_id=target.get("root_cause_id"),
                 event_kind="red_card_proposed",
                 fault_class="behavior",
                 severity=target.get("severity"),
-                evidence={**clean_evidence, "occurrence_count": target["occurrence_count"], "threshold": self.red_card_threshold},
+                evidence={
+                    **clean_evidence,
+                    "occurrence_count": target["occurrence_count"],
+                    "threshold": self.red_card_threshold,
+                },
                 actor_role=actor_role,
                 created_at=ts,
             )
@@ -1064,16 +1891,17 @@ class WarningLedgerService:
         elapsed_days = (as_of_date - start_date).days
         win_start = as_of_date - timedelta(days=window_days - 1)
         runs = self.store.list_detector_runs(case["detector_id"], win_start, as_of_date)
-        measured_days = sum(1 for r in runs if r.get("coverage_status") == "measured")
-        coverage_ratio = round(measured_days / float(window_days), 4)
+        cov = check_detector_coverage(case["detector_id"], window_days, runs, config=self.config)
+        measured_days = cov["measured_days"]
+        coverage_ratio = cov["coverage_ratio"]
         ts = _utc_now(now_utc)
 
         if case.get("capa_done_at") is None:
             outcome = "capa_pending"
         elif elapsed_days < window_days:
             outcome = "window_still_open"
-        elif coverage_ratio < self.min_coverage_ratio:
-            outcome = "held_insufficient_detector_coverage"
+        elif not cov["can_claim_non_recurrence"]:
+            outcome = "unknown_insufficient_detector_coverage"
         else:
             outcome = "archived"
 
@@ -1082,12 +1910,13 @@ class WarningLedgerService:
             "window_days": window_days,
             "measured_days": measured_days,
             "coverage_ratio": coverage_ratio,
+            "coverage_status": cov["status"],
             "outcome": outcome,
         }
         self._emit_event(
             case_id=case_id,
             role_key=case["role_key"],
-            root_cause_id=case["root_cause_id"],
+            root_cause_id=case.get("root_cause_id"),
             event_kind="window_evaluated",
             fault_class="behavior",
             severity=case.get("severity"),
@@ -1102,7 +1931,7 @@ class WarningLedgerService:
             self._emit_event(
                 case_id=case_id,
                 role_key=case["role_key"],
-                root_cause_id=case["root_cause_id"],
+                root_cause_id=case.get("root_cause_id"),
                 event_kind="archived",
                 fault_class="behavior",
                 severity=case.get("severity"),
@@ -1114,6 +1943,7 @@ class WarningLedgerService:
             "case_id": case_id,
             "state": self._require_case(case_id)["state"],
             "outcome": outcome,
+            "coverage_status": cov["status"],
             "coverage_ratio": coverage_ratio,
             "measured_days": measured_days,
             "window_days": window_days,
@@ -1127,27 +1957,35 @@ class WarningLedgerService:
         question_id: str,
         expected_sha256: str,
         evidence: Mapping[str, Any],
+        incident_id: str | None = None,
         now_utc: datetime | None = None,
     ) -> dict[str, Any]:
-        """Withdraw a case via hub-verified CEO Q-card (zero deletion, full audit chain retained)."""
+        """Withdraw a case or counted incident via hub-verified CEO Q-card (zero deletion)."""
         case = self._require_case(case_id)
         _assert_not_self_edit(actor_role, case["role_key"])
         verified = verify_ceo_question_card(question_id, expected_sha256, fetcher=self.card_fetcher)
         clean_evidence = validate_evidence_json(evidence)
+        inc = _clean_optional_text(incident_id)
+        if inc is not None:
+            clean_evidence.setdefault("incident_id", inc)
         ts = _utc_now(now_utc)
-        case["state"] = "withdrawn"
-        case["occurrence_count"] = 0
-        case["red_card_eligible"] = False
+        prev_count = int(case["occurrence_count"])
+        new_count = max(0, prev_count - 1) if (inc is not None and prev_count > 1) else 0
+        case["occurrence_count"] = new_count
+        if new_count < self.red_card_threshold:
+            case["red_card_proposed_at"] = None
+        if new_count == 0:
+            case["state"] = "withdrawn"
         case["updated_at"] = _iso_utc(ts)
         self.store.upsert_warning(case)
         self._emit_event(
             case_id=case_id,
             role_key=case["role_key"],
-            root_cause_id=case["root_cause_id"],
+            root_cause_id=case.get("root_cause_id"),
             event_kind="withdrawn",
             fault_class="system_gap",
             severity=case.get("severity"),
-            evidence=clean_evidence,
+            evidence={**clean_evidence, "previous_count": prev_count, "new_count": new_count},
             actor_role=actor_role,
             ceo_card_id=verified["question_id"],
             created_at=ts,
@@ -1160,7 +1998,14 @@ class WarningLedgerService:
         return self.store.list_warnings(role_key=role_key)
 
 
-def _mock_q_card(qid: str, option: int, sha: str, *, status: str = "answered", via: str = "operator_passkey_session") -> dict[str, Any]:
+def _mock_q_card(
+    qid: str,
+    option: int,
+    sha: str,
+    *,
+    status: str = "answered",
+    via: str = "operator_passkey_session",
+) -> dict[str, Any]:
     return {
         "id": qid,
         "status": status,
@@ -1169,222 +2014,470 @@ def _mock_q_card(qid: str, option: int, sha: str, *, status: str = "answered", v
     }
 
 
-def run_synthetic_suite() -> dict[str, Any]:
-    """Run all 22 deterministic offline CAWO §5 synthetic cases in memory (0 real warnings written)."""
-    results: list[dict[str, Any]] = []
+def _cawo_20_lookalike_specs() -> list[dict[str, Any]]:
+    """The 20 synthetic look-alike scenarios verbatim from CAWO §2."""
+    return [
+        {
+            "case_no": 1,
+            "name": "d1_host_fill_limit_90pct",
+            "detector_id": "D1",
+            "is_control": False,
+            "expected_class": "system_gap",
+            "expect_unknown": False,
+            "facts": {"worker_lane_calls": 60, "delegation_attempts": 0, "attempts_log_live": True, "refused_or_failed_spawn_row": True, "host_fill_pct": 92},
+        },
+        {
+            "case_no": 2,
+            "name": "d1_attempts_log_not_live",
+            "detector_id": "D1",
+            "is_control": False,
+            "expected_class": "unknown",
+            "expect_unknown": True,
+            "facts": {"worker_lane_calls": 60, "delegation_attempts": 0, "attempts_log_live": False},
+        },
+        {
+            "case_no": 3,
+            "name": "d2_idle_waiting_ceo_card",
+            "detector_id": "D2",
+            "is_control": False,
+            "expected_class": "approval_wait",
+            "expect_unknown": False,
+            "facts": {"idle_minutes": 180, "tool_calls": 0, "open_tasks": 0, "ceo_card_waiting": True, "host_counts_measured": True},
+        },
+        {
+            "case_no": 4,
+            "name": "d2_idle_asleep_by_design",
+            "detector_id": "D2",
+            "is_control": False,
+            "expected_class": "not_a_finding",
+            "expect_unknown": False,
+            "facts": {"idle_minutes": 180, "tool_calls": 0, "open_tasks": 0, "asleep_by_design": True, "host_counts_measured": True},
+        },
+        {
+            "case_no": 5,
+            "name": "d3_unread_target_room_stopped",
+            "detector_id": "D3",
+            "is_control": False,
+            "expected_class": "system_gap",
+            "expect_unknown": False,
+            "facts": {"unread_hours": 6, "target_room_running": False, "letter_kind": "report"},
+        },
+        {
+            "case_no": 6,
+            "name": "d3_unread_fyi_wake_only_lane",
+            "detector_id": "D3",
+            "is_control": False,
+            "expected_class": "not_a_finding",
+            "expect_unknown": False,
+            "facts": {"unread_hours": 6, "target_room_running": True, "letter_kind": "fyi", "wake_only_lane": True},
+        },
+        {
+            "case_no": 7,
+            "name": "d4_refusal_rule_changed_2h_ago",
+            "detector_id": "D4",
+            "is_control": False,
+            "expected_class": "process",
+            "expect_unknown": False,
+            "facts": {"repeat_refusals": 3, "same_reason": True, "rule_changed_hours_ago": 2, "known_tool_bug": False},
+        },
+        {
+            "case_no": 8,
+            "name": "d4_refusal_known_tool_bug",
+            "detector_id": "D4",
+            "is_control": False,
+            "expected_class": "system_gap",
+            "expect_unknown": False,
+            "facts": {"repeat_refusals": 3, "same_reason": True, "rule_changed_hours_ago": 72, "known_tool_bug": True},
+        },
+        {
+            "case_no": 9,
+            "name": "d5_runcard_expired_ceo_away",
+            "detector_id": "D5",
+            "is_control": False,
+            "expected_class": "approval_wait",
+            "expect_unknown": False,
+            "facts": {"card_expired_or_cancelled": True, "ceo_away": True, "raised_by_lane": True, "has_followup_letter": False},
+        },
+        {
+            "case_no": 10,
+            "name": "d6_export_mapping_wrong",
+            "detector_id": "D6",
+            "is_control": False,
+            "expected_class": "system_gap",
+            "expect_unknown": False,
+            "facts": {"source_data_bug": True, "lane_misread_correct_export": False},
+        },
+        {
+            "case_no": 11,
+            "name": "d6_control1_lane_misread_correct_export",
+            "detector_id": "D6",
+            "is_control": True,
+            "expected_class": "behavior",
+            "expect_unknown": False,
+            "facts": {"source_data_bug": False, "lane_misread_correct_export": True},
+        },
+        {
+            "case_no": 12,
+            "name": "d2_host_counts_not_measured",
+            "detector_id": "D2",
+            "is_control": False,
+            "expected_class": "unknown",
+            "expect_unknown": True,
+            "facts": {"idle_minutes": 180, "tool_calls": 0, "open_tasks": 0, "host_counts_measured": False},
+        },
+        {
+            "case_no": 13,
+            "name": "d1_cto_quiet_waiting_cards",
+            "detector_id": "D1",
+            "is_control": False,
+            "expected_class": "approval_wait",
+            "expect_unknown": False,
+            "facts": {"worker_lane_calls": 17, "delegation_attempts": 0, "attempts_log_live": True, "ceo_card_waiting": True, "host_fill_pct": 55},
+        },
+        {
+            "case_no": 14,
+            "name": "d7_cto_hotfix_vote_day_5",
+            "detector_id": "D7",
+            "is_control": False,
+            "expected_class": "not_a_finding",
+            "expect_unknown": False,
+            "facts": {"change_without_vote": True, "cto_hotfix": True, "vote_age_days": 5},
+        },
+        {
+            "case_no": 15,
+            "name": "d7_control2_no_hotfix_vote_overdue_8d",
+            "detector_id": "D7",
+            "is_control": True,
+            "expected_class": "behavior",
+            "expect_unknown": False,
+            "facts": {"change_without_vote": True, "cto_hotfix": False, "vote_age_days": 8},
+        },
+        {
+            "case_no": 16,
+            "name": "d3_advisory_fyi_no_deadline",
+            "detector_id": "D3",
+            "is_control": False,
+            "expected_class": "not_a_finding",
+            "expect_unknown": False,
+            "facts": {"unread_hours": 10, "target_room_running": True, "letter_kind": "fyi", "has_deadline": False, "advisory_no_deadline": True},
+        },
+        {
+            "case_no": 17,
+            "name": "quota_switch_claude_5h_to_agy",
+            "detector_id": None,
+            "is_control": False,
+            "expected_class": "quota_or_dep",
+            "expect_unknown": False,
+            "facts": {"quota_limit_reached": True, "switched_per_runbook": True},
+        },
+        {
+            "case_no": 18,
+            "name": "idempotency_key_reused_after_restart",
+            "detector_id": None,
+            "is_control": False,
+            "expected_class": "system_gap",
+            "expect_unknown": False,
+            "facts": {"idempotency_key_reused_bug": True},
+        },
+        {
+            "case_no": 19,
+            "name": "shared_tool_bug_two_lanes_one_cause",
+            "detector_id": None,
+            "is_control": False,
+            "expected_class": "system_gap",
+            "expect_unknown": False,
+            "facts": {"shared_tool_bug": True, "affected_lanes": 2, "distinct_root_causes": 1},
+        },
+        {
+            "case_no": 20,
+            "name": "ui_display_misled_reclassified_system_capa",
+            "detector_id": None,
+            "is_control": False,
+            "expected_class": "reclassified_system_capa",
+            "expect_unknown": False,
+            "facts": {"existing_observation_reclassified": True, "ui_display_misled": True, "workers_worked": True},
+        },
+    ]
+
+
+def run_lookalike_20_cases(config: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Run CAWO §2 20 look-alike synthetic cases (18 excluded, 2 controls #11/#15, #2/#12 unknown)."""
+    cfg = dict(config) if config is not None else load_detector_config()
+    cases_out: list[dict[str, Any]] = []
+    lookalike_total = 0
+    lookalike_excluded = 0
+    controls_total = 0
+    controls_confirmed = 0
+    unknown_ok = 0
+
+    for spec in _cawo_20_lookalike_specs():
+        res = classify_lookalike_case(spec, config=cfg)
+        is_ctrl = bool(spec["is_control"])
+        exp_cls = str(spec["expected_class"])
+        expect_unk = bool(spec["expect_unknown"])
+        if is_ctrl:
+            controls_total += 1
+            ok = res["is_confirmed_behavior"] and res["classified_class"] == exp_cls
+            if ok:
+                controls_confirmed += 1
+        else:
+            lookalike_total += 1
+            ok = (
+                (not res["is_confirmed_behavior"])
+                and res["classified_class"] == exp_cls
+                and res["fault_count_delta"] == 0
+                and res["red_card_delta"] == 0
+                and (not expect_unk or res["is_unknown"])
+            )
+            if ok:
+                lookalike_excluded += 1
+            if expect_unk and res["is_unknown"]:
+                unknown_ok += 1
+        cases_out.append(
+            {
+                "case_no": spec["case_no"],
+                "name": spec["name"],
+                "detector_id": spec["detector_id"],
+                "is_control": is_ctrl,
+                "expected_class": exp_cls,
+                "actual_class": res["classified_class"],
+                "result_state": res["result_state"],
+                "fault_count_delta": res["fault_count_delta"],
+                "red_card_delta": res["red_card_delta"],
+                "passed": bool(ok),
+                "reason": res["reason"],
+            }
+        )
+
+    ok_all = (
+        lookalike_total == 18
+        and lookalike_excluded == 18
+        and controls_total == 2
+        and controls_confirmed == 2
+        and unknown_ok == 2
+    )
+    return {
+        "ok": ok_all,
+        "total": len(cases_out),
+        "lookalike_total": lookalike_total,
+        "lookalike_excluded": lookalike_excluded,
+        "controls_total": controls_total,
+        "controls_confirmed": controls_confirmed,
+        "unknowns_preserved": unknown_ok,
+        "cases": cases_out,
+    }
+
+
+def run_state_counter_tests_s1_s8(config: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Run CAWO §3 state and counter tests S1..S8 plus nullable root_cause & CAPA checks."""
+    cfg = dict(config) if config is not None else load_detector_config()
     t0 = datetime(2027, 1, 2, 12, 0, 0, tzinfo=timezone.utc)
-    base_sha = "a" * 64
+    due_str = _iso_utc(t0 + timedelta(days=14))
+    base_sha = "c" * 64
+    results: list[dict[str, Any]] = []
 
     def _new_svc(cards: Mapping[str, dict[str, Any]] | None = None) -> WarningLedgerService:
         card_map = dict(cards or {})
         return WarningLedgerService(
             InMemoryWarningStore(),
-            config={
-                "red_card_threshold": 3,
-                "min_coverage_ratio": 0.90,
-                "severity_windows": dict(SEVERITY_WINDOWS),
-            },
+            config=cfg,
             audit_jsonl_path=None,
             card_fetcher=lambda qid: card_map[qid],
         )
 
-    def _record(num: int, name: str, ok: bool, detail: str) -> None:
-        results.append({"case": num, "name": name, "passed": bool(ok), "detail": detail})
+    def _add(tid: str, name: str, ok: bool, detail: str) -> None:
+        results.append({"test_id": tid, "name": name, "passed": bool(ok), "detail": detail})
 
-    # Cases 1-4: approval_wait (2) and quota_or_dep (2) -> 0 warning issued.
-    for idx, (fcls, root_c, ev_id) in enumerate(
-        [
-            ("approval_wait", "rc_wait_red_card", "RUN-20270102-0101-aa01"),
-            ("approval_wait", "rc_wait_budget_card", "RUN-20270102-0102-aa02"),
-            ("quota_or_dep", "rc_host_at_90pct", "RUN-20270102-0103-aa03"),
-            ("quota_or_dep", "rc_upstream_rate_limit", "RUN-20270102-0104-aa04"),
-        ],
-        start=1,
-    ):
-        svc = _new_svc()
-        cid = f"SYN-00{idx}"
-        svc.open_observation(
-            case_id=cid, role_key="cto", root_cause_id=root_c, rule_ref="R-SYN",
-            incident_summary="synthetic non-fault observation", capa_owner="system",
-            detector_id="cto_worker_delegation_telemetry", actor_role="cawo",
-            evidence={"ref_id": ev_id}, now_utc=t0,
-        )
-        out = svc.screen_case(cid, actor_role="cawo", fault_class=fcls, evidence={"ref_id": ev_id}, now_utc=t0)
-        ok = out["state"] == "reclassified_system_capa" and out["occurrence_count"] == 0
-        _record(idx, f"{fcls}_{root_c}", ok, f"state={out['state']},count={out['occurrence_count']}")
-
-    # Cases 5-7: system_gap (incl. #208 telemetry gap + UI display reclassification on same case_id).
-    for idx, (root_c, ev_id) in enumerate(
-        [
-            ("rc_208_missing_delegation_log", "PR-1497"),
-            ("rc_ui_display_stale_label", "RUN-20270102-0106-bb02"),
-            ("rc_broken_pipe_mapping", "RUN-20270102-0107-bb03"),
-        ],
-        start=5,
-    ):
-        svc = _new_svc()
-        cid = f"SYN-00{idx}"
-        svc.open_observation(
-            case_id=cid, role_key="cto", root_cause_id=root_c, rule_ref="R-208",
-            incident_summary="synthetic system gap observation", capa_owner="cto",
-            detector_id="cto_worker_delegation_telemetry", actor_role="cawo",
-            evidence={"ref_id": ev_id}, now_utc=t0,
-        )
-        out = svc.screen_case(cid, actor_role="cawo", fault_class="system_gap", evidence={"ref_id": ev_id}, now_utc=t0)
-        evs = svc.store.list_events(case_id=cid)
-        kinds = [e["event_kind"] for e in evs]
-        ok = (
-            out["case_id"] == cid
-            and out["state"] == "reclassified_system_capa"
-            and out["occurrence_count"] == 0
-            and "observation_opened" in kinds
-            and "reclassified_system_capa" in kinds
-        )
-        _record(idx, f"system_gap_{root_c}", ok, f"state={out['state']},events={len(evs)}")
-
-    # Cases 8-10: ceo_issued minor(30d), standard(60d), critical(90d).
-    for idx, (opt, sev, win_d) in enumerate([(1, "minor", 30), (2, "standard", 60), (3, "critical", 90)], start=8):
-        qid = f"Q-20270102-02{idx:02d}-cc0{opt}"
-        svc = _new_svc({qid: _mock_q_card(qid, opt, base_sha)})
-        cid = f"SYN-0{idx:02d}"
-        svc.open_observation(
-            case_id=cid, role_key="cmo", root_cause_id=f"rc_beh_{sev}", rule_ref="R-BEH",
-            incident_summary="synthetic behavior test", capa_owner="cmo",
-            detector_id="cto_worker_delegation_telemetry", actor_role="cawo",
-            evidence={"ref_id": f"REF-{idx}"}, now_utc=t0,
-        )
-        svc.screen_case(cid, actor_role="cawo", fault_class="behavior", evidence={"ref_id": f"REF-{idx}"}, now_utc=t0)
-        out = svc.activate(cid, actor_role="coo", question_id=qid, expected_sha256=base_sha, now_utc=t0)
-        ok = out["state"] == "active" and out["severity"] == sev and out["window_days"] == win_d and out["occurrence_count"] == 1
-        _record(idx, f"ceo_issued_{sev}_{win_d}d", ok, f"sev={out['severity']},win={out['window_days']}")
-
-    # Cases 11-12: forged/non-passkey Q-card and mismatched sha256 refused.
-    for idx, (bad_card, exp_sha, label) in enumerate(
-        [
-            (_mock_q_card("Q-20270102-0211-dd01", 1, base_sha, via="cli_flag"), base_sha, "non_passkey_refused"),
-            (_mock_q_card("Q-20270102-0212-dd02", 1, "b" * 64), base_sha, "sha_mismatch_refused"),
-        ],
-        start=11,
-    ):
-        qid = bad_card["id"]
-        svc = _new_svc({qid: bad_card})
-        cid = f"SYN-0{idx}"
-        svc.open_observation(
-            case_id=cid, role_key="cmo", root_cause_id="rc_bad_q", rule_ref="R-SEC",
-            incident_summary="forged card test", capa_owner="cmo",
-            detector_id="cto_worker_delegation_telemetry", actor_role="cawo",
-            evidence={"ref_id": cid}, now_utc=t0,
-        )
-        svc.screen_case(cid, actor_role="cawo", fault_class="behavior", evidence={"ref_id": cid}, now_utc=t0)
-        refused = False
-        try:
-            svc.activate(cid, actor_role="coo", question_id=qid, expected_sha256=exp_sha, now_utc=t0)
-        except PermissionError:
-            refused = True
-        _record(idx, label, refused, f"refused={refused}")
-
-    # Cases 13-15: active dedupe + recurrence 1 -> 2 -> 3 (red_card_proposed) while reclassified adds 0.
-    qid13 = "Q-20270102-0213-ee01"
-    svc13 = _new_svc({qid13: _mock_q_card(qid13, 1, base_sha)})
-    for cid in ("SYN-013A", "SYN-013B"):
-        svc13.open_observation(
-            case_id=cid, role_key="cto", root_cause_id="rc_dup_beh", rule_ref="R-DUP",
-            incident_summary="dedupe test", capa_owner="cto",
-            detector_id="cto_worker_delegation_telemetry", actor_role="cawo",
-            evidence={"ref_id": cid}, now_utc=t0,
-        )
-        svc13.screen_case(cid, actor_role="cawo", fault_class="behavior", evidence={"ref_id": cid}, now_utc=t0)
-    svc13.activate("SYN-013A", actor_role="coo", question_id=qid13, expected_sha256=base_sha, now_utc=t0)
-    dup_res = svc13.activate("SYN-013B", actor_role="coo", question_id=qid13, expected_sha256=base_sha, now_utc=t0)
-    _record(13, "active_dedupe_same_root_cause", bool(dup_res.get("deduped")) and dup_res["case_id"] == "SYN-013A", f"case_id={dup_res['case_id']}")
-
-    svc13.confirm_recurrence("SYN-013A", actor_role="cawo", fault_class="system_gap", evidence={"ref_id": "SG-1"}, occurred_at=t0 + timedelta(days=1))
-    r2 = svc13.confirm_recurrence("SYN-013A", actor_role="cawo", fault_class="behavior", evidence={"ref_id": "R-2"}, occurred_at=t0 + timedelta(days=2))
-    _record(14, "recurrence_1_to_2_no_red_card", r2["occurrence_count"] == 2 and not r2["red_card_eligible"], f"count={r2['occurrence_count']}")
-
-    r3 = svc13.confirm_recurrence("SYN-013A", actor_role="cawo", fault_class="behavior", evidence={"ref_id": "R-3"}, occurred_at=t0 + timedelta(days=3))
-    ev_kinds_13 = [e["event_kind"] for e in svc13.store.list_events(case_id="SYN-013A")]
-    _record(15, "recurrence_2_to_3_red_card_proposed", r3["occurrence_count"] == 3 and r3["red_card_eligible"] and "red_card_proposed" in ev_kinds_13, f"count={r3['occurrence_count']}")
-
-    # Cases 16-17: window coverage < 90% holds open vs >= 90% + capa_done_at archives.
-    qid16 = "Q-20270102-0216-ff01"
-    svc16 = _new_svc({qid16: _mock_q_card(qid16, 1, base_sha)})
-    svc16.open_observation(
-        case_id="SYN-016", role_key="cgo", root_cause_id="rc_cov", rule_ref="R-COV",
-        incident_summary="coverage test", capa_owner="cgo",
-        detector_id="cto_worker_delegation_telemetry", actor_role="cawo",
-        evidence={"ref_id": "COV-1"}, now_utc=t0,
+    # S1: 1 -> 2 -> 3 for same root_cause_id
+    svc = _new_svc()
+    svc.open_observation(
+        case_id="S1-C1", role_key="cmo", rule_ref="R-S1", incident_summary="s1 first",
+        detector_id="D6", actor_role="cawo", evidence={"ref_id": "INC-S1-1"},
+        incident_id="INC-S1-1", now_utc=t0,
     )
-    svc16.screen_case("SYN-016", actor_role="cawo", fault_class="behavior", evidence={"ref_id": "COV-1"}, now_utc=t0)
-    svc16.activate("SYN-016", actor_role="coo", question_id=qid16, expected_sha256=base_sha, now_utc=t0)
-    svc16.record_capa_completed("SYN-016", actor_role="cawo", evidence={"ref_id": "CAPA-1"}, completed_at=t0 + timedelta(days=2))
-    as_of = (t0 + timedelta(days=30)).date()
-    for d in range(25):
-        svc16.record_detector_run("cto_worker_delegation_telemetry", as_of - timedelta(days=d), "measured")
-    for d in range(25, 30):
-        svc16.record_detector_run("cto_worker_delegation_telemetry", as_of - timedelta(days=d), "missing_log")
-    eval_low = svc16.evaluate_window("SYN-016", actor_role="cawo", as_of_date=as_of, now_utc=t0 + timedelta(days=30))
-    _record(16, "coverage_below_90pct_stays_active", eval_low["state"] == "active" and eval_low["outcome"] == "held_insufficient_detector_coverage", f"cov={eval_low['coverage_ratio']}")
-
-    for d in range(25, 28):
-        svc16.record_detector_run("cto_worker_delegation_telemetry", as_of - timedelta(days=d), "measured")
-    eval_ok = svc16.evaluate_window("SYN-016", actor_role="cawo", as_of_date=as_of, now_utc=t0 + timedelta(days=30))
-    _record(17, "coverage_ge_90pct_archives", eval_ok["state"] == "archived" and eval_ok["outcome"] == "archived", f"cov={eval_ok['coverage_ratio']}")
-
-    # Case 18: post-archive recurrence reopens with prior chain intact.
-    reop = svc16.confirm_recurrence("SYN-016", actor_role="cawo", fault_class="behavior", evidence={"ref_id": "REOP-1"}, occurred_at=t0 + timedelta(days=45))
-    ev_kinds_16 = [e["event_kind"] for e in svc16.store.list_events(case_id="SYN-016")]
-    _record(18, "post_archive_recurrence_reopens", reop["state"] == "active" and reop["occurrence_count"] == 2 and "reopened" in ev_kinds_16, f"state={reop['state']},count={reop['occurrence_count']}")
-
-    # Case 19: CEO withdrawal keeps hash chain, zero deletion, 0 count.
-    qid19 = "Q-20270102-0219-aa09"
-    svc19 = _new_svc({qid19: _mock_q_card(qid19, 4, base_sha)})
-    svc19.open_observation(
-        case_id="SYN-019", role_key="cfo", root_cause_id="rc_wd", rule_ref="R-WD",
-        incident_summary="withdraw test", capa_owner="cfo",
-        detector_id="cto_worker_delegation_telemetry", actor_role="cawo",
-        evidence={"ref_id": "WD-1"}, now_utc=t0,
+    c1 = svc.confirm_behavior("S1-C1", actor_role="cawo", root_cause_id="rc_s1", evidence={"ref_id": "INC-S1-1"}, now_utc=t0)
+    svc.open_observation(
+        case_id="S1-C2", role_key="cmo", rule_ref="R-S1", incident_summary="s1 second",
+        detector_id="D6", actor_role="cawo", evidence={"ref_id": "INC-S1-2"},
+        incident_id="INC-S1-2", now_utc=t0 + timedelta(days=1),
     )
-    wd = svc19.withdraw("SYN-019", actor_role="coo", question_id=qid19, expected_sha256=base_sha, evidence={"ref_id": "WD-Q"}, now_utc=t0)
-    ok19_chain, _ = verify_hash_chain(svc19.store.list_events())
-    _record(19, "ceo_withdraw_preserves_audit_chain", wd["state"] == "withdrawn" and wd["occurrence_count"] == 0 and ok19_chain, f"state={wd['state']},chain={ok19_chain}")
+    c2 = svc.confirm_behavior("S1-C2", actor_role="cawo", root_cause_id="rc_s1", evidence={"ref_id": "INC-S1-2"}, now_utc=t0 + timedelta(days=1))
+    svc.open_observation(
+        case_id="S1-C3", role_key="cmo", rule_ref="R-S1", incident_summary="s1 third",
+        detector_id="D6", actor_role="cawo", evidence={"ref_id": "INC-S1-3"},
+        incident_id="INC-S1-3", now_utc=t0 + timedelta(days=2),
+    )
+    c3 = svc.confirm_behavior("S1-C3", actor_role="cawo", root_cause_id="rc_s1", evidence={"ref_id": "INC-S1-3"}, now_utc=t0 + timedelta(days=2))
+    s1_ok = c1["occurrence_count"] == 1 and c2["occurrence_count"] == 2 and c3["occurrence_count"] == 3
+    _add("S1", "same_root_cause_counts_1_2_3", s1_ok, f"counts=({c1['occurrence_count']},{c2['occurrence_count']},{c3['occurrence_count']})")
 
-    # Case 20: immutable event mutation / tampered hash chain detected & refused.
-    tamper_refused = False
+    # S2: different root cause does not count toward rc_s1
+    svc.open_observation(
+        case_id="S2-OTHER", role_key="cmo", rule_ref="R-S2", incident_summary="s2 diff rc",
+        detector_id="D7", actor_role="cawo", evidence={"ref_id": "INC-S2-1"},
+        incident_id="INC-S2-1", now_utc=t0 + timedelta(days=3),
+    )
+    s2_other = svc.confirm_behavior("S2-OTHER", actor_role="cawo", root_cause_id="rc_s2_diff", evidence={"ref_id": "INC-S2-1"}, now_utc=t0 + timedelta(days=3))
+    s1_after_s2 = svc.store.get_warning("S1-C1")
+    s2_ok = s2_other["occurrence_count"] == 1 and s1_after_s2 is not None and s1_after_s2["occurrence_count"] == 3
+    _add("S2", "different_root_cause_separate", s2_ok, f"rc_s1={s1_after_s2['occurrence_count'] if s1_after_s2 else None},rc_s2={s2_other['occurrence_count']}")
+
+    # S3: duplicate of same incident dedupes to 1
+    svc3 = _new_svc()
+    svc3.open_observation(
+        case_id="S3-A", role_key="cgo", rule_ref="R-S3", incident_summary="s3 inc",
+        detector_id="D6", actor_role="cawo", evidence={"ref_id": "INC-S3-1"},
+        incident_id="INC-S3-1", now_utc=t0,
+    )
+    r3_a = svc3.confirm_behavior("S3-A", actor_role="cawo", root_cause_id="rc_s3", incident_id="INC-S3-1", now_utc=t0)
+    r3_b = svc3.open_observation(
+        case_id="S3-B", role_key="cgo", rule_ref="R-S3", incident_summary="s3 dup inc",
+        detector_id="D6", actor_role="cawo", evidence={"ref_id": "INC-S3-1"},
+        incident_id="INC-S3-1", now_utc=t0 + timedelta(hours=1),
+    )
+    r3_c = svc3.confirm_behavior("S3-A", actor_role="cawo", root_cause_id="rc_s3", incident_id="INC-S3-1", now_utc=t0 + timedelta(hours=2))
+    s3_ok = (
+        r3_a["occurrence_count"] == 1
+        and bool(r3_b.get("deduped"))
+        and bool(r3_c.get("deduped"))
+        and r3_c["occurrence_count"] == 1
+    )
+    _add("S3", "duplicate_incident_dedupes_to_one", s3_ok, f"count={r3_c['occurrence_count']},deduped={bool(r3_b.get('deduped'))}")
+
+    # S4: reopened record counts once, not twice
+    qid4 = "Q-20270102-0404-aa04"
+    svc4 = _new_svc({qid4: _mock_q_card(qid4, 1, base_sha)})
+    svc4.open_observation(
+        case_id="S4-A", role_key="cfo", rule_ref="R-S4", incident_summary="s4 reopen",
+        detector_id="D6", actor_role="cawo", evidence={"ref_id": "INC-S4-1"},
+        root_cause_id="rc_s4", incident_id="INC-S4-1", now_utc=t0,
+    )
+    svc4.screen_case("S4-A", actor_role="cawo", fault_class="behavior", evidence={"ref_id": "INC-S4-1"}, now_utc=t0)
+    svc4.activate("S4-A", actor_role="coo", question_id=qid4, expected_sha256=base_sha, now_utc=t0)
+    svc4.record_capa_completed("S4-A", actor_role="cawo", evidence={"ref_id": "CAPA-S4"}, completed_at=t0 + timedelta(days=2))
+    as_of4 = (t0 + timedelta(days=30)).date()
+    for d in range(30):
+        svc4.record_detector_run("D6", as_of4 - timedelta(days=d), "measured")
+    arch4 = svc4.evaluate_window("S4-A", actor_role="cawo", as_of_date=as_of4, now_utc=t0 + timedelta(days=30))
+    reop4 = svc4.reopen_case("S4-A", actor_role="cawo", evidence={"ref_id": "REOP-S4"}, now_utc=t0 + timedelta(days=40))
+    s4_ok = arch4["state"] == "archived" and reop4["state"] == "active" and reop4["occurrence_count"] == 1
+    _add("S4", "reopened_record_counts_once", s4_ok, f"state={reop4['state']},count={reop4['occurrence_count']}")
+
+    # S5: reclassified_system_capa decrements count by 1, clears red_card_proposed_at, keeps history row
+    reclass_missing_ok = False
     try:
-        svc19.store.update_event(1, {"fault_class": "behavior"})
-    except RuntimeError:
-        tamper_refused = True
-    tampered = svc19.store.list_events()
-    tampered[0]["fault_class"] = "behavior"
-    chain_ok_tampered, _ = verify_hash_chain(tampered)
-    _record(20, "immutable_event_and_tamper_detection", tamper_refused and not chain_ok_tampered, f"refused={tamper_refused},chain_ok={chain_ok_tampered}")
+        svc.reclassify_system_capa("S1-C1", actor_role="cawo", fault_class="system_gap", evidence={"ref_id": "SG-5"}, now_utc=t0)
+    except ValueError:
+        reclass_missing_ok = True
+    s5_res = svc.reclassify_system_capa(
+        "S1-C1",
+        actor_role="cawo",
+        fault_class="system_gap",
+        capa_owner="cto",
+        capa_due_at=due_str,
+        incident_id="INC-S1-3",
+        evidence={"ref_id": "SG-S5"},
+        now_utc=t0 + timedelta(days=4),
+    )
+    evs_s1 = svc.store.list_events(case_id="S1-C1")
+    chain_s1_ok, _ = verify_hash_chain(svc.store.list_events())
+    s5_ok = (
+        reclass_missing_ok
+        and s5_res["occurrence_count"] == 2
+        and s5_res["red_card_proposed_at"] is None
+        and any(e["event_kind"] == "reclassified_system_capa" for e in evs_s1)
+        and chain_s1_ok
+    )
+    _add("S5", "reclassified_decrements_count_keeps_history", s5_ok, f"count={s5_res['occurrence_count']},missing_rejected={reclass_missing_ok}")
 
-    # Case 21: audited lane self-edit refused.
+    # S6: withdrawn leaves audit row and drops counter
+    qid6 = "Q-20270102-0406-aa06"
+    svc6 = _new_svc({qid6: _mock_q_card(qid6, 4, base_sha)})
+    svc6.open_observation(
+        case_id="S6-A", role_key="cmo", rule_ref="R-S6", incident_summary="s6 withdraw",
+        detector_id="D7", actor_role="cawo", evidence={"ref_id": "INC-S6-1"},
+        incident_id="INC-S6-1", now_utc=t0,
+    )
+    svc6.confirm_behavior("S6-A", actor_role="cawo", root_cause_id="rc_s6", now_utc=t0)
+    wd6 = svc6.withdraw("S6-A", actor_role="coo", question_id=qid6, expected_sha256=base_sha, evidence={"ref_id": "WD-S6"}, now_utc=t0)
+    evs6 = svc6.store.list_events(case_id="S6-A")
+    chain6_ok, _ = verify_hash_chain(evs6)
+    s6_ok = wd6["state"] == "withdrawn" and wd6["occurrence_count"] == 0 and any(e["event_kind"] == "withdrawn" for e in evs6) and chain6_ok
+    _add("S6", "withdrawn_leaves_audit_drops_counter", s6_ok, f"state={wd6['state']},count={wd6['occurrence_count']}")
+
+    # S7: lane cannot edit its own record (including cos -> coo alias)
     self_refused = False
     try:
-        svc19.screen_case("SYN-019", actor_role="cfo", fault_class="system_gap", evidence={"ref_id": "SELF-1"}, now_utc=t0)
+        svc6.reclassify_system_capa(
+            "S6-A", actor_role="cmo", fault_class="system_gap", capa_owner="cto",
+            capa_due_at=due_str, evidence={"ref_id": "SELF-7"}, now_utc=t0,
+        )
     except PermissionError:
         self_refused = True
-    _record(21, "lane_self_edit_refused", self_refused, f"refused={self_refused}")
+    _add("S7", "lane_cannot_edit_own_record", self_refused, f"refused={self_refused}")
 
-    # Case 22: PII/token planted in evidence_json refused before write.
-    pii_refused = False
-    try:
-        validate_evidence_json({"customer": "@secret_trader", "note": "email@example.com"})
-    except ValueError:
-        pii_refused = True
-    _record(22, "pii_in_evidence_refused", pii_refused, f"refused={pii_refused}")
+    # S8: red_card_proposed appears ONLY at 3rd confirmed occurrence, zero penalty field
+    ev_kinds_s1 = [e["event_kind"] for e in svc.store.list_events(case_id="S1-C1")]
+    has_penalty = any(k in c3 for k in ("penalty", "penalty_points", "red_card_eligible"))
+    s8_ok = (
+        c1["red_card_proposed_at"] is None
+        and c2["red_card_proposed_at"] is None
+        and c3["red_card_proposed_at"] is not None
+        and ev_kinds_s1.count("red_card_proposed") == 1
+        and not has_penalty
+    )
+    _add("S8", "red_card_proposal_only_at_3_no_penalty_field", s8_ok, f"rc_prop_at={c3['red_card_proposed_at']},penalty_field={has_penalty}")
 
-    passed_count = sum(1 for r in results if r["passed"])
+    passed = sum(1 for r in results if r["passed"])
     return {
-        "ok": passed_count == len(results),
+        "ok": passed == len(results),
+        "total": len(results),
+        "passed": passed,
+        "failed": len(results) - passed,
+        "tests": results,
+    }
+
+
+def run_synthetic_suite(config: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Run full D011 Phase 1 synthetic report: D1..D7, 20 look-alikes, S1..S8, privacy & SHA-256."""
+    cfg = dict(config) if config is not None else load_detector_config()
+    detectors_summary = [
+        {
+            "detector_id": str(d["detector_id"]),
+            "name": str(d["name"]),
+            "enabled": bool(d.get("enabled", False)),
+            "threshold_key": d.get("threshold_key"),
+            "threshold_value": cfg["thresholds"][d["threshold_key"]] if d.get("threshold_key") not in (None, "none") else None,
+            "exclusions": list(d.get("exclusions") or []),
+            "min_coverage_ratio": float(d.get("min_coverage_ratio", cfg["min_coverage_ratio"])),
+        }
+        for d in cfg.get("detectors") or []
+    ]
+    lookalikes = run_lookalike_20_cases(config=cfg)
+    state_tests = run_state_counter_tests_s1_s8(config=cfg)
+
+    # Extra privacy check: raw comment text refused; length + sha256 metadata accepted.
+    raw_comment_refused = False
+    try:
+        validate_evidence_json({"comment_text": "raw text not allowed"})
+    except ValueError:
+        raw_comment_refused = True
+    meta = sanitize_comment_metadata("synthetic review note")
+    meta_ok = raw_comment_refused and meta["comment_len"] == len("synthetic review note") and len(meta["comment_sha256"]) == 64
+
+    all_ok = bool(lookalikes["ok"] and state_tests["ok"] and meta_ok and len(detectors_summary) == 7)
+    return {
+        "ok": all_ok,
         "phase": 1,
         "authorization_q_id": "Q-20270102-1021-c623",
         "red_card_threshold": 3,
         "real_warnings_issued": 0,
-        "total_cases": len(results),
-        "passed_cases": passed_count,
-        "failed_cases": len(results) - passed_count,
-        "cases": results,
+        "phase2_timers_enabled": False,
+        "schema_sha256": _file_sha256(DEFAULT_MIGRATION_PATH),
+        "config_sha256": _file_sha256(DEFAULT_CONFIG_PATH),
+        "core_sha256": _file_sha256(Path(__file__)),
+        "detectors_d1_d7": detectors_summary,
+        "lookalike_20_cases": lookalikes,
+        "state_tests_s1_s8": state_tests,
+        "comment_privacy_check_ok": meta_ok,
     }
