@@ -149,9 +149,9 @@ def test_telemetry_normalizes_rates_flags_low_sample_classifies_and_strips_pii(t
     # 10 calls, 3 errors (permission, quota, chat_truncation) -> 300.0 per 1000, low_sample=True
     agy_rows = [
         {"ts": "2027-01-02T05:00:00Z", "model": "gemini-helium", "job_type": "code", "tool_calls": ["read_file"] * 7},
-        {"ts": "2027-01-02T05:01:00Z", "model": "gemini-helium", "job_type": "code", "tool_calls": 1, "is_error": True, "error": f"permission denied for {fake_token} user@example.invalid"},
-        {"ts": "2027-01-02T05:02:00Z", "model": "gemini-helium", "job_type": "code", "tool_calls": 1, "is_error": True, "error": "429 quota resource_exhausted"},
-        {"ts": "2027-01-02T05:03:00Z", "model": "gemini-helium", "job_type": "code", "tool_calls": 1, "is_error": True, "error": "context length truncated @cust_999 089-123-4567"},
+        {"ts": "2027-01-02T05:01:00Z", "model": "gemini-helium", "job_type": "code", "tool_calls": 1, "status": "ERROR", "error": f"permission denied for {fake_token} user@example.invalid"},
+        {"ts": "2027-01-02T05:02:00Z", "model": "gemini-helium", "job_type": "code", "tool_calls": 1, "status": "ERROR", "error": "429 quota resource_exhausted"},
+        {"ts": "2027-01-02T05:03:00Z", "model": "gemini-helium", "job_type": "code", "tool_calls": 1, "status": "ERROR", "error": "context length truncated @cust_999 089-123-4567"},
         {"ts": "2027-01-01T05:00:00Z", "model": "gemini-helium", "job_type": "code", "tool_calls": 50},  # filtered out by --date
     ]
     (agy_dir / "transcript_full.jsonl").write_text(
@@ -175,7 +175,9 @@ def test_telemetry_normalizes_rates_flags_low_sample_classifies_and_strips_pii(t
     assert rc == 0
     raw_out = out_file.read_text(encoding="utf-8")
     data = json.loads(raw_out)
+    assert data["date_timezone"] == "UTC"
     assert data["skipped_bad_lines"] == 1
+    assert "error_counting_rules" in data
     assert fake_token not in raw_out
     assert "user@example.invalid" not in raw_out
     assert "@cust_999" not in raw_out
@@ -186,15 +188,18 @@ def test_telemetry_normalizes_rates_flags_low_sample_classifies_and_strips_pii(t
     assert agy_row["tool_calls"] == 10
     assert agy_row["error_calls"] == 3
     assert agy_row["errors_per_1000_calls"] == 300.0
+    assert agy_row["rate_reason"] == "measured"
     assert agy_row["low_sample"] is True
     assert agy_row["sample_note"] == "low_sample_under_30_calls"
     assert agy_row["errors_by_cause_class"] == {"chat_truncation": 1, "permission": 1, "quota": 1}
+    assert agy_row["other_error_signals"] == 0
     assert "model_behavior" not in agy_row["errors_by_cause_class"]
 
     cl_row = by_harness["claude"]
     assert cl_row["tool_calls"] == 40
     assert cl_row["error_calls"] == 1
     assert cl_row["errors_per_1000_calls"] == 25.0
+    assert cl_row["rate_reason"] == "measured"
     assert cl_row["low_sample"] is False
     assert cl_row["sample_note"] is None
     assert cl_row["errors_by_cause_class"] == {"unclassified": 1}
@@ -202,3 +207,270 @@ def test_telemetry_normalizes_rates_flags_low_sample_classifies_and_strips_pii(t
 
     # Refuse writing outside /tmp or /opt/MoonieXHQ/Work/
     assert tel.main(["--out", "/opt/MoonieXHQ/Agents/Core/state/bad_tel.json"]) == 2
+
+
+def test_agy_multifile_canonical_dedup_no_error_call_inflation_and_not_measured(tmp_path: Path) -> None:
+    logs_dir = tmp_path / "conv1" / ".system_generated" / "logs"
+    chunks_dir = logs_dir / "chunks" / "transcript_full"
+    chunks_dir.mkdir(parents=True)
+
+    # 87 tool calls across PLANNER_RESPONSE steps (model present), 3 ERROR GENERIC steps (no model),
+    # 2 non-ERROR refusal/non-zero signals (tracked separately in other_error_signals),
+    # plus 1 previous-day UTC step that flips to 2027-01-02 in Asia/Bangkok.
+    lines = [
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "status": "DONE",
+            "created_at": "2027-01-02T01:00:00Z",
+            "model": "gemini-helium-xhigh",
+            "tool_calls": [{"name": "read_file", "args": {"Path": "/x"}}] * 50,
+        },
+        {
+            "step_index": 2,
+            "type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "status": "DONE",
+            "created_at": "2027-01-02T02:00:00Z",
+            "model": "gemini-helium-xhigh",
+            "tool_calls": [{"name": "grep", "args": {}}] * 37,
+        },
+        {
+            "step_index": 3,
+            "type": "GENERIC",
+            "source": "MODEL",
+            "status": "ERROR",
+            "created_at": "2027-01-02T02:01:00Z",
+            "error": "permission denied SECRET_PROSE_SHOULD_NOT_APPEAR",
+            "content": "PROMPT_LEAK_GUARD",
+        },
+        {
+            "step_index": 4,
+            "type": "GENERIC",
+            "source": "MODEL",
+            "status": "ERROR",
+            "created_at": "2027-01-02T02:02:00Z",
+            "error": "429 quota exceeded",
+        },
+        {
+            "step_index": 5,
+            "type": "GENERIC",
+            "source": "MODEL",
+            "status": "ERROR",
+            "created_at": "2027-01-02T02:03:00Z",
+            "error": "transient failure",
+        },
+        {
+            "step_index": 6,
+            "type": "GENERIC",
+            "source": "MODEL",
+            "status": "DONE",
+            "created_at": "2027-01-02T02:04:00Z",
+            "content": "REFUSED: command outside allow-list",
+        },
+        {
+            "step_index": 7,
+            "type": "GENERIC",
+            "source": "MODEL",
+            "status": "DONE",
+            "created_at": "2027-01-02T02:05:00Z",
+            "exit_code": 2,
+            "content": "Showing lines 1-2",
+        },
+        {
+            "step_index": 8,
+            "type": "GENERIC",
+            "source": "MODEL",
+            "status": "DONE",
+            "created_at": "2027-01-02T02:06:00Z",
+            "exit_code": 0,
+            "content": "Showing lines 1-20 permission denied text inside source file",
+        },
+        {
+            "step_index": 9,
+            "type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "status": "DONE",
+            "created_at": "2027-01-01T20:00:00Z",
+            "model": "gemini-helium-xhigh",
+            "tool_calls": [{"name": "read_file", "args": {}}] * 5,
+        },
+    ]
+    payload = "\n".join(json.dumps(r) for r in lines) + "\n"
+    (logs_dir / "transcript_full.jsonl").write_text(payload, encoding="utf-8")
+    # Duplicate summary and chunk copies that MUST be ignored.
+    (logs_dir / "transcript.jsonl").write_text(payload, encoding="utf-8")
+    (chunks_dir / "00000000.jsonl").write_text(payload, encoding="utf-8")
+
+    # Symlink duplicate must also be ignored.
+    sym_dir = tmp_path / "conv_sym"
+    sym_dir.symlink_to(tmp_path / "conv1")
+
+    report_utc = tel.collect_telemetry(agy_dir=tmp_path, date_filter="2027-01-02", tz_name="UTC")
+    raw_utc = json.dumps(report_utc, ensure_ascii=False)
+    assert "SECRET_PROSE_SHOULD_NOT_APPEAR" not in raw_utc
+    assert "PROMPT_LEAK_GUARD" not in raw_utc
+    assert report_utc["date_timezone"] == "UTC"
+    assert report_utc["files_read"] == 1
+
+    by_model = {r["model"]: r for r in report_utc["rows"]}
+    assert set(by_model.keys()) == {"gemini-helium-xhigh", "unknown"}
+
+    main_row = by_model["gemini-helium-xhigh"]
+    assert main_row["tool_calls"] == 87
+    assert main_row["error_calls"] == 0
+    assert main_row["errors_per_1000_calls"] is None
+    assert main_row["rate_reason"] == "not_measured"
+    assert main_row["low_sample"] is False
+
+    unk_row = by_model["unknown"]
+    assert unk_row["tool_calls"] == 0
+    assert unk_row["error_calls"] == 3
+    assert unk_row["errors_per_1000_calls"] is None
+    assert unk_row["rate_reason"] == "not_measured"
+    assert unk_row["errors_by_cause_class"] == {"permission": 1, "quota": 1, "unclassified": 1}
+    assert unk_row["other_error_signals"] == 2
+    assert unk_row["other_errors_by_cause_class"] == {"permission": 1, "unclassified": 1}
+
+    assert len(report_utc["harness_summaries"]) == 1
+    hs = report_utc["harness_summaries"][0]
+    assert hs["harness"] == "agy"
+    assert hs["tool_calls"] == 87
+    assert hs["error_calls"] == 3
+    assert hs["errors_per_1000_calls"] == 34.48
+    assert hs["rate_reason"] == "measured"
+    assert hs["other_error_signals"] == 2
+    assert hs["models_seen"] == ["gemini-helium-xhigh", "unknown"]
+
+    # Confirm --tz Asia/Bangkok includes 2027-01-01T20:00:00Z (= 2027-01-02 03:00 +07:00)
+    report_bkk = tel.collect_telemetry(agy_dir=tmp_path, date_filter="2027-01-02", tz_name="Asia/Bangkok")
+    assert report_bkk["date_timezone"] == "Asia/Bangkok"
+    assert report_bkk["harness_summaries"][0]["tool_calls"] == 92
+
+
+def test_claude_real_shape_jsonl_counts_tool_use_and_tool_result_errors(tmp_path: Path) -> None:
+    proj = tmp_path / "claude" / "proj-a"
+    sub = proj / "subagents"
+    sub.mkdir(parents=True)
+
+    rows = [
+        {
+            "type": "assistant",
+            "timestamp": "2027-01-02T09:00:00Z",
+            "message": {
+                "model": "claude-opus-4-20260101",
+                "content": [
+                    {"type": "text", "text": "CLAUDE_PROSE_NEVER_EMIT"},
+                    {"type": "tool_use", "id": "tu_1", "name": "Read", "input": {}},
+                    {"type": "tool_use", "id": "tu_2", "name": "Bash", "input": {}},
+                ],
+            },
+        },
+        {
+            "type": "user",
+            "timestamp": "2027-01-02T09:00:05Z",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tu_2",
+                        "is_error": True,
+                        "content": "permission denied for CLAUDE_USER_SECRET_EMAIL user@secret.invalid",
+                    },
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tu_1",
+                        "is_error": False,
+                        "content": "ok",
+                    },
+                ],
+            },
+        },
+    ]
+    payload = "\n".join(json.dumps(r) for r in rows) + "\n"
+    (proj / "session-1.jsonl").write_text(payload, encoding="utf-8")
+    (sub / "agent-dup.jsonl").write_text(payload, encoding="utf-8")
+
+    rep = tel.collect_telemetry(claude_dir=tmp_path / "claude", date_filter="2027-01-02")
+    raw = json.dumps(rep, ensure_ascii=False)
+    assert "CLAUDE_PROSE_NEVER_EMIT" not in raw
+    assert "CLAUDE_USER_SECRET_EMAIL" not in raw
+    assert "user@secret.invalid" not in raw
+    assert rep["files_read"] == 1
+
+    by_model = {r["model"]: r for r in rep["rows"]}
+    assert by_model["claude-opus-4-20260101"]["tool_calls"] == 2
+    assert by_model["claude-opus-4-20260101"]["error_calls"] == 0
+    assert by_model["claude-opus-4-20260101"]["errors_per_1000_calls"] is None
+    assert by_model["claude-opus-4-20260101"]["rate_reason"] == "not_measured"
+
+    assert by_model["unknown"]["tool_calls"] == 0
+    assert by_model["unknown"]["error_calls"] == 1
+    assert by_model["unknown"]["errors_per_1000_calls"] is None
+    assert by_model["unknown"]["rate_reason"] == "not_measured"
+    assert by_model["unknown"]["errors_by_cause_class"] == {"permission": 1}
+
+    hs = rep["harness_summaries"][0]
+    assert hs["tool_calls"] == 2
+    assert hs["error_calls"] == 1
+    assert hs["errors_per_1000_calls"] == 500.0
+    assert hs["rate_reason"] == "measured"
+
+
+def test_codex_real_shape_jsonl_counts_calls_and_failures_without_inflation(tmp_path: Path) -> None:
+    sess = tmp_path / "codex" / "2027" / "01" / "02"
+    chunks = sess / "chunks"
+    chunks.mkdir(parents=True)
+
+    rows = [
+        {
+            "type": "response_item",
+            "timestamp": "2027-01-02T10:00:00Z",
+            "payload": {"type": "function_call", "model": "gpt-5-codex", "name": "shell"},
+        },
+        {
+            "type": "item.completed",
+            "timestamp": "2027-01-02T10:00:05Z",
+            "model": "gpt-5-codex",
+            "item": {"type": "command_execution", "status": "completed", "exit_code": 0},
+        },
+        {
+            "type": "item.completed",
+            "timestamp": "2027-01-02T10:00:10Z",
+            "item": {"type": "command_execution", "status": "failed", "exit_code": 1, "error": "CODEX_SECRET_CMD denied"},
+        },
+        {
+            "type": "turn.failed",
+            "timestamp": "2027-01-02T10:00:15Z",
+            "error": {"message": "429 rate_limit reached CODEX_TOKEN_PROSE"},
+        },
+    ]
+    payload = "\n".join(json.dumps(r) for r in rows) + "\n"
+    (sess / "rollout-001.jsonl").write_text(payload, encoding="utf-8")
+    (chunks / "chunk_00.jsonl").write_text(payload, encoding="utf-8")
+
+    rep = tel.collect_telemetry(codex_dir=tmp_path / "codex", date_filter="2027-01-02")
+    raw = json.dumps(rep, ensure_ascii=False)
+    assert "CODEX_SECRET_CMD" not in raw
+    assert "CODEX_TOKEN_PROSE" not in raw
+    assert rep["files_read"] == 1
+
+    by_model = {r["model"]: r for r in rep["rows"]}
+    assert by_model["gpt-5-codex"]["tool_calls"] == 2
+    assert by_model["gpt-5-codex"]["error_calls"] == 0
+    assert by_model["gpt-5-codex"]["errors_per_1000_calls"] is None
+    assert by_model["gpt-5-codex"]["rate_reason"] == "not_measured"
+
+    # item.completed command_execution failed counts 1 call + 1 error; turn.failed adds 0 calls + 1 error!
+    assert by_model["unknown"]["tool_calls"] == 1
+    assert by_model["unknown"]["error_calls"] == 2
+    assert by_model["unknown"]["errors_per_1000_calls"] == 2000.0
+    assert by_model["unknown"]["rate_reason"] == "measured"
+    assert by_model["unknown"]["errors_by_cause_class"] == {"permission": 1, "quota": 1}
+
+    hs = rep["harness_summaries"][0]
+    assert hs["tool_calls"] == 3
+    assert hs["error_calls"] == 2
+    assert hs["errors_per_1000_calls"] == 666.67
+    assert hs["rate_reason"] == "measured"
