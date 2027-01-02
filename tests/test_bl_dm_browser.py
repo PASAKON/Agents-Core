@@ -729,3 +729,60 @@ def test_control_labels_and_composer_text_pass_fast_timeout_with_stub_fallback()
     # 0-kwarg synthetic stubs still work via TypeError fallback.
     assert dm_browser.control_labels(_LegacyStub()) == ["Legacy text", "Legacy aria"]
     assert b._composer_text(_LegacyStub()) == "Legacy text"
+
+
+def test_insert_bubble_skips_poll_when_paste_evaluate_raises() -> None:
+    calls: list[str] = []
+
+    class _SendBtn:
+        def count(self) -> int:
+            return 1
+
+        @property
+        def last(self):
+            return self
+
+        def evaluate(self, _js: str):
+            calls.append("poll_send_btn")
+            return True
+
+    class _Editor:
+        def count(self) -> int:
+            return 1
+
+    class _Page:
+        def __init__(self) -> None:
+            self.keyboard = type(
+                "_K", (), {"insert_text": lambda _s, text: calls.append(f"insert:{text}")}
+            )()
+
+        def locator(self, sel: str):
+            if "dm-new-input-editor" in sel:
+                return _Editor()
+            if "dm-new-send-btn" in sel:
+                return _SendBtn()
+            return type("_E", (), {"count": lambda _s: 0})()
+
+        def wait_for_timeout(self, _ms: int) -> None:
+            calls.append("wait")
+
+    class _Field:
+        def click(self, timeout=None) -> None:
+            return None
+
+        def inner_text(self, timeout=None) -> str:
+            return ""
+
+        def get_attribute(self, _name: str, timeout=None):
+            return None
+
+        def evaluate(self, _js: str):
+            # 1-arg stub raises TypeError when _insert_bubble_verified passes (js, bubble).
+            return None
+
+    b = dm_browser.BlDmBrowser.__new__(dm_browser.BlDmBrowser)
+    b.page = _Page()
+    b.pace = 1.0
+    b._insert_bubble_verified(b.page, b.page, _Field(), "สเปรด01")
+    assert "insert:สเปรด01" in calls
+    assert calls.index("insert:สเปรด01") < calls.index("poll_send_btn")

@@ -2742,6 +2742,7 @@ class BlDmBrowser:
         """Insert one bubble using a Draft.js-safe paste-first ladder on `dm-new-input-editor` pages."""
         if callable(getattr(field, "evaluate", None)) and self._is_dm_new_input_editor_page(scope, root):
             # Rung 1: pure-React ClipboardEvent paste (zero Blink DOM mutation or execCommand).
+            paste_ok = False
             try:
                 field.evaluate(
                     "(el, text) => { el.focus(); "
@@ -2749,9 +2750,10 @@ class BlDmBrowser:
                     "el.dispatchEvent(new ClipboardEvent('paste', {clipboardData: dt, bubbles: true, cancelable: true})); }",
                     bubble,
                 )
+                paste_ok = True
             except Exception:
-                pass
-            if self._poll_dm_send_btn_ready(scope, root, polls=6, slice_ms=250.0):
+                paste_ok = False
+            if paste_ok and self._poll_dm_send_btn_ready(scope, root, polls=6, slice_ms=250.0):
                 return
 
             # Rung 2: trusted per-key keyboard.type when paste did not update React editorState.
