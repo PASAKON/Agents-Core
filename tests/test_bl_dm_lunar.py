@@ -733,7 +733,7 @@ def test_draftjs_composer_clears_blocked_bubble_before_standalone_code_bubble(tm
         def locator(self, sel: str):
             if "message-input-area" in sel or "contenteditable" in sel:
                 return self.composer
-            if "send" in sel:
+            if "send" in sel and "fail" not in sel:
                 return self.send_btn
 
             class _Empty:
@@ -857,7 +857,7 @@ def test_svg_send_dispatch_noop_recovers_via_bbox_click_or_enter(tmp_path) -> No
         def locator(self, sel: str):
             if "message-input-area" in sel or "contenteditable" in sel:
                 return self.composer
-            if "send" in sel:
+            if "send" in sel and "fail" not in sel:
                 return self.send_btn
 
             class _Empty:
