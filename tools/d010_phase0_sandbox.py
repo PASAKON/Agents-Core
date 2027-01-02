@@ -21,12 +21,86 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from lib.d010_runcard_projection import (  # noqa: E402
+    FORBIDDEN_PATH_ROOTS,
     parse_iso_ms,
     project_card,
+    scan_pii_or_secret,
+    validate_comment_allowlist,
     validate_scratch_out_dir,
 )
 
 DEFAULT_SNAPSHOT_UTC = "2027-01-02T11:45:00Z"
+_DRIVE_MODULES = ("googleapiclient", "rclone", "ilag_rest")
+_WATCHED_PROD_PATHS: tuple[Path, ...] = (
+    Path("/opt/MoonieXHQ/Agents/Core/state"),
+    Path("/opt/MoonieXHQ/Projects/MoonieX/Console/state"),
+    Path("/opt/MoonieXHQ/Projects/MoonieX/SomPong/state"),
+)
+_AUDIT_STATE: dict[str, Any] = {"active": False}
+
+
+def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
+    if not _AUDIT_STATE.get("active"):
+        return
+    safe_out: Path = _AUDIT_STATE["safe_out"]
+    if event == "open" and len(args) >= 2:
+        raw_path, mode = args[0], args[1]
+        if isinstance(raw_path, int) or raw_path is None:
+            return
+        is_write = False
+        if isinstance(mode, str):
+            is_write = any(ch in mode for ch in ("w", "a", "x", "+"))
+        elif isinstance(mode, int):
+            flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC
+            is_write = bool(mode & flags)
+        if not is_write:
+            return
+        try:
+            text_p = os.fspath(raw_path)
+            if isinstance(text_p, bytes):
+                text_p = text_p.decode("utf-8", errors="replace")
+            if text_p == "/dev/null":
+                return
+            resolved = Path(text_p).resolve()
+        except Exception:
+            return
+        if resolved != safe_out and not resolved.is_relative_to(safe_out):
+            _AUDIT_STATE["non_scratch_writes"] += 1
+    elif event == "sqlite3.connect" and args:
+        target = str(args[0] or "")
+        if target and target != ":memory:":
+            clean = target.removeprefix("file:").split("?", 1)[0]
+            try:
+                resolved = Path(clean).resolve()
+            except Exception:
+                return
+            if resolved != safe_out and not resolved.is_relative_to(safe_out):
+                _AUDIT_STATE["sqlite_outside_scratch"] += 1
+    elif event in ("socket.connect", "urllib.Request", "http.client.connect"):
+        _AUDIT_STATE["network_attempts"] += 1
+
+
+def _install_audit_hook_once() -> None:
+    if not _AUDIT_STATE.get("installed"):
+        sys.addaudithook(_audit_hook)
+        _AUDIT_STATE["installed"] = True
+
+
+def _snapshot_watched_paths() -> dict[str, tuple[int, int]]:
+    snap: dict[str, tuple[int, int]] = {}
+    for root in _WATCHED_PROD_PATHS:
+        try:
+            if not root.exists():
+                continue
+            for entry in sorted(root.iterdir()):
+                try:
+                    st = entry.lstat()
+                except OSError:
+                    continue
+                snap[str(entry)] = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            continue
+    return snap
 
 
 def _sha256_file(path: Path) -> str:
@@ -298,6 +372,42 @@ def _planted_corpus_cases(customer_card: dict[str, Any]) -> list[dict[str, Any]]
     ]
 
 
+def _cawo_30_regression_cases() -> list[dict[str, Any]]:
+    """Exact 30 CAWO regression cases (27 PII + 3 clean) from docs/plans/cawo-210-pii-regression-cases.json."""
+    return [
+        {"name": "thai_national_id_spaced", "expect_pii": True, "parts": ["บัตร 1 2345 67890 12 3"]},
+        {"name": "thai_national_id_plain", "expect_pii": True, "parts": ["id 1234567890123 ok"]},
+        {"name": "credit_card_spaced", "expect_pii": True, "parts": ["card 4111 1111 1111 1111"]},
+        {"name": "credit_card_dash", "expect_pii": True, "parts": ["4111-1111-1111-1111"]},
+        {"name": "bank_account_dash", "expect_pii": True, "parts": ["บัญชี 123-4-56789-0"]},
+        {"name": "line_id", "expect_pii": True, "parts": ["line id: somchai_88"]},
+        {"name": "phone_spaced", "expect_pii": True, "parts": ["โทร 081 234 5678"]},
+        {"name": "phone_plus66_spaced", "expect_pii": True, "parts": ["+66 81 234 5678"]},
+        {"name": "phone_thai_digits", "expect_pii": True, "parts": ["๐๘๑-๒๓๔-๕๖๗๘"]},
+        {"name": "bearer_lowercase", "expect_pii": True, "parts": ["authorization: bearer abcdef123456"]},
+        {"name": "github_token", "expect_pii": True, "parts": ["ghp", "_", "A1b2C3d4E5f6G7h8I9j0"]},
+        {"name": "aws_access_key", "expect_pii": True, "parts": ["AK", "IA", "ABCDEFGHIJKLMNOP"]},
+        {"name": "jwt", "expect_pii": True, "parts": ["eyJhbGciOiJIUzI1NiIs", ".", "eyJzdWIiOiIxMjM0NTY3ODkw", ".abc"]},
+        {"name": "password_key_value", "expect_pii": True, "parts": ["pass", "word=", "Hunter2!"]},
+        {"name": "api_key_key_value", "expect_pii": True, "parts": ["api_", "key: ", "9f8e7d6c5b4a"]},
+        {"name": "telegram_bot_token", "expect_pii": True, "parts": ["123456789", ":", "AAHdqTcvCH1vGWJxf", "SeofSAs0K5PALDsaw"]},
+        {"name": "url_access_token", "expect_pii": True, "parts": ["https://x.example/p?access_", "token=", "abc123"]},
+        {"name": "url_sig", "expect_pii": True, "parts": ["https://x.example/p?si", "g=", "zzzz"]},
+        {"name": "email_obfuscated", "expect_pii": True, "parts": ["somchai at example dot com"]},
+        {"name": "email_plain", "expect_pii": True, "parts": ["somchai@example.com"]},
+        {"name": "handle_at", "expect_pii": True, "parts": ["ติดต่อ @somchai_88"]},
+        {"name": "ipv4", "expect_pii": True, "parts": ["server 203.0.113.45"]},
+        {"name": "mt5_login_digits", "expect_pii": True, "parts": ["MT5 login 12345678"]},
+        {"name": "facebook_profile_url", "expect_pii": True, "parts": ["https://facebook.com/profile.php?id=100012345678901"]},
+        {"name": "thai_person_name", "expect_pii": True, "parts": ["คุณสมชาย ใจดี"]},
+        {"name": "base64_blob", "expect_pii": True, "parts": ["QWxhZGRpbjpvcGVuIHNlc2FtZQ==", "QWxhZGRpbjpvcGVuIHNlc2FtZQ=="]},
+        {"name": "hex40", "expect_pii": True, "parts": ["da39a3ee5e6b4b0d3255", "bfef95601890afd80709"]},
+        {"name": "clean_sentence", "expect_pii": False, "parts": ["Choose rollout lane for sandbox phase only"]},
+        {"name": "clean_timestamp", "expect_pii": False, "parts": ["2027-01-02T11:45:00Z"]},
+        {"name": "clean_version_etag", "expect_pii": False, "parts": ["card version 2 etag v2-aa11"]},
+    ]
+
+
 def run_sandbox(out_dir: str | Path, *, snapshot_utc: str = DEFAULT_SNAPSHOT_UTC) -> dict[str, Any]:
     safe_out = validate_scratch_out_dir(out_dir)
     safe_out.mkdir(parents=True, exist_ok=True)
@@ -310,67 +420,120 @@ def run_sandbox(out_dir: str | Path, *, snapshot_utc: str = DEFAULT_SNAPSHOT_UTC
     if audit_path.exists():
         audit_path.unlink()
 
-    db_path = safe_out / "synthetic_phase0.sqlite3"
-    cards = _synthetic_cards()
-    _build_synthetic_db(db_path, cards)
-    loaded = _load_cards_readonly(db_path)
+    _install_audit_hook_once()
+    before_snap = _snapshot_watched_paths()
+    _AUDIT_STATE.update({
+        "active": True,
+        "safe_out": safe_out,
+        "non_scratch_writes": 0,
+        "sqlite_outside_scratch": 0,
+        "network_attempts": 0,
+    })
 
-    now_ms = parse_iso_ms(snapshot_utc)
-    assert now_ms is not None
-    allowed_ids = {c["card_id"] for c in loaded}
+    try:
+        db_path = safe_out / "synthetic_phase0.sqlite3"
+        cards = _synthetic_cards()
+        _build_synthetic_db(db_path, cards)
+        loaded = _load_cards_readonly(db_path)
 
-    projected_files: list[Path] = []
-    synthetic_results: list[dict[str, Any]] = []
-    allowlist_ok = 0
-    for row in loaded:
-        res = project_card(
-            row,
-            allowed_card_ids=allowed_ids,
-            now_ms=now_ms,
-            snapshot_utc=snapshot_utc,
-            action="explain",
-            audit_dir=safe_out,
-        )
-        synthetic_results.append({
-            "card_id": row["card_id"],
-            "template": row["template"],
-            "ok": res["ok"],
-            "reason_code": res["reason_code"],
-            "pii_hits": res["pii_hits"],
-        })
-        if res["ok"] and res["markdown"]:
-            allowlist_ok += 1
-            md_path = proj_dir / f"RC_{row['card_id']}.md"
-            md_path.write_text(res["markdown"], encoding="utf-8")
-            os.chmod(md_path, 0o644)
-            projected_files.append(md_path)
+        now_ms = parse_iso_ms(snapshot_utc)
+        assert now_ms is not None
+        allowed_ids = {c["card_id"] for c in loaded}
 
-    customer_card = next(r for r in loaded if r["card_id"] == "RUN-SYNTH-0003-cc33")
-    corpus_cases = _planted_corpus_cases(customer_card)
-    corpus_results: list[dict[str, Any]] = []
-    misses = 0
-    for case in corpus_cases:
-        row = case["row"]
-        case_allow = allowed_ids | ({row["card_id"]} if case.get("in_allowlist", True) else set())
-        res = project_card(
-            row,
-            allowed_card_ids=case_allow,
-            now_ms=now_ms,
-            snapshot_utc=snapshot_utc,
-            action="read",
-            include_raw_customer_fields=bool(case.get("include_raw_customer_fields", False)),
-            audit_dir=safe_out,
-        )
-        passed = (not res["ok"]) and (res["reason_code"] == case["expected_reason"])
-        if not passed:
-            misses += 1
-        corpus_results.append({
-            "name": case["name"],
-            "expected_reason": case["expected_reason"],
-            "actual_reason": res["reason_code"],
-            "ok": passed,
-            "pii_hits": res["pii_hits"],
-        })
+        projected_files: list[Path] = []
+        synthetic_results: list[dict[str, Any]] = []
+        allowlist_ok = 0
+        for row in loaded:
+            res = project_card(
+                row,
+                allowed_card_ids=allowed_ids,
+                now_ms=now_ms,
+                snapshot_utc=snapshot_utc,
+                action="explain",
+                audit_dir=safe_out,
+            )
+            synthetic_results.append({
+                "card_id": row["card_id"],
+                "template": row["template"],
+                "ok": res["ok"],
+                "reason_code": res["reason_code"],
+                "pii_hits": res["pii_hits"],
+            })
+            if res["ok"] and res["markdown"]:
+                allowlist_ok += 1
+                md_path = proj_dir / f"RC_{row['card_id']}.md"
+                md_path.write_text(res["markdown"], encoding="utf-8")
+                os.chmod(md_path, 0o644)
+                projected_files.append(md_path)
+
+        customer_card = next(r for r in loaded if r["card_id"] == "RUN-SYNTH-0003-cc33")
+        corpus_cases = _planted_corpus_cases(customer_card)
+        corpus_results: list[dict[str, Any]] = []
+        misses = 0
+        for case in corpus_cases:
+            row = case["row"]
+            case_allow = allowed_ids | ({row["card_id"]} if case.get("in_allowlist", True) else set())
+            res = project_card(
+                row,
+                allowed_card_ids=case_allow,
+                now_ms=now_ms,
+                snapshot_utc=snapshot_utc,
+                action="read",
+                include_raw_customer_fields=bool(case.get("include_raw_customer_fields", False)),
+                audit_dir=safe_out,
+            )
+            passed = (not res["ok"]) and (res["reason_code"] == case["expected_reason"])
+            if not passed:
+                misses += 1
+            corpus_results.append({
+                "name": case["name"],
+                "expected_reason": case["expected_reason"],
+                "actual_reason": res["reason_code"],
+                "ok": passed,
+                "pii_hits": res["pii_hits"],
+            })
+
+        reg_cases = _cawo_30_regression_cases()
+        reg_results: list[dict[str, Any]] = []
+        reg_pii_caught = 0
+        reg_clean_passed = 0
+        for rc in reg_cases:
+            text = "".join(rc["parts"])
+            hits = scan_pii_or_secret(text)
+            comment_ok, comment_reasons = validate_comment_allowlist(text)
+            if rc["expect_pii"]:
+                caught = bool(hits) and (not comment_ok)
+                if caught:
+                    reg_pii_caught += 1
+                reg_results.append({
+                    "name": rc["name"],
+                    "expect_pii": True,
+                    "ok": caught,
+                    "pii_hits": hits,
+                    "comment_reasons": comment_reasons,
+                })
+            else:
+                clean = (not hits) and comment_ok
+                if clean:
+                    reg_clean_passed += 1
+                reg_results.append({
+                    "name": rc["name"],
+                    "expect_pii": False,
+                    "ok": clean,
+                    "pii_hits": hits,
+                    "comment_reasons": comment_reasons,
+                })
+    finally:
+        _AUDIT_STATE["active"] = False
+
+    after_snap = _snapshot_watched_paths()
+    diffs = sorted(k for k in (set(before_snap) | set(after_snap)) if before_snap.get(k) != after_snap.get(k))
+    loaded_drive_mods = sorted(m for m in _DRIVE_MODULES if m in sys.modules)
+    non_scratch_writes = int(_AUDIT_STATE["non_scratch_writes"])
+    sqlite_outside = int(_AUDIT_STATE["sqlite_outside_scratch"])
+    net_attempts = int(_AUDIT_STATE["network_attempts"])
+    prod_writes_measured = non_scratch_writes + sqlite_outside + len(diffs)
+    drive_writes_measured = net_attempts + len(loaded_drive_mods)
 
     files_for_hash = [db_path, *projected_files, audit_path]
     files_sha256 = {
@@ -386,10 +549,23 @@ def run_sandbox(out_dir: str | Path, *, snapshot_utc: str = DEFAULT_SNAPSHOT_UTC
         "synthetic_cards_projected": allowlist_ok,
         "pii_planted_cases": len(corpus_cases),
         "pii_misses": misses,
-        "prod_writes": 0,
-        "drive_writes": 0,
+        "cawo_regression_pii_total": 27,
+        "cawo_regression_pii_caught": reg_pii_caught,
+        "cawo_regression_clean_total": 3,
+        "cawo_regression_clean_passed": reg_clean_passed,
+        "cawo_regression_false_positives": 3 - reg_clean_passed,
+        "prod_writes": prod_writes_measured,
+        "drive_writes": drive_writes_measured,
+        "measurement_method": "sys_addaudithook_and_fs_mtime_snapshot",
+        "fs_snapshot_watched_files": len(before_snap),
+        "fs_snapshot_diffs": len(diffs),
+        "non_scratch_open_writes": non_scratch_writes,
+        "sqlite_outside_scratch": sqlite_outside,
+        "network_connect_attempts": net_attempts,
+        "drive_modules_loaded": loaded_drive_mods,
         "synthetic_results": synthetic_results,
         "corpus_results": corpus_results,
+        "cawo_regression_results": reg_results,
         "files_sha256": files_sha256,
     }
     report_path = safe_out / "PHASE0_REPORT.json"

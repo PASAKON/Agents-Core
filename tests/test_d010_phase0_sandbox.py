@@ -186,3 +186,92 @@ def test_sandbox_refuses_forbidden_out_dirs(bad_dir: str, capsys) -> None:
     rc = sandbox.main(["--out-dir", bad_dir])
     assert rc == 2
     assert "path_denied" in capsys.readouterr().err
+
+
+def test_cawo_30_case_regression_27_pii_flagged_and_3_clean_zero_fp(tmp_path: Path) -> None:
+    # Exact 30 cases from docs/plans/cawo-210-pii-regression-cases.json (parts joined with no separator).
+    cawo_cases = [
+        {"name": "thai_national_id_spaced", "expect": "flag", "parts": ["บัตร 1 2345 67890 12 3"]},
+        {"name": "thai_national_id_plain", "expect": "flag", "parts": ["id 1234567890123 ok"]},
+        {"name": "credit_card_spaced", "expect": "flag", "parts": ["card 4111 1111 1111 1111"]},
+        {"name": "credit_card_dash", "expect": "flag", "parts": ["4111-1111-1111-1111"]},
+        {"name": "bank_account_dash", "expect": "flag", "parts": ["บัญชี 123-4-56789-0"]},
+        {"name": "line_id", "expect": "flag", "parts": ["line id: somchai_88"]},
+        {"name": "phone_spaced", "expect": "flag", "parts": ["โทร 081 234 5678"]},
+        {"name": "phone_plus66_spaced", "expect": "flag", "parts": ["+66 81 234 5678"]},
+        {"name": "phone_thai_digits", "expect": "flag", "parts": ["๐๘๑-๒๓๔-๕๖๗๘"]},
+        {"name": "bearer_lowercase", "expect": "flag", "parts": ["authorization: bearer abcdef123456"]},
+        {"name": "github_token", "expect": "flag", "parts": ["ghp", "_", "A1b2C3d4E5f6G7h8I9j0"]},
+        {"name": "aws_access_key", "expect": "flag", "parts": ["AK", "IA", "ABCDEFGHIJKLMNOP"]},
+        {"name": "jwt", "expect": "flag", "parts": ["eyJhbGciOiJIUzI1NiIs", ".", "eyJzdWIiOiIxMjM0NTY3ODkw", ".abc"]},
+        {"name": "password_key_value", "expect": "flag", "parts": ["pass", "word=", "Hunter2!"]},
+        {"name": "api_key_key_value", "expect": "flag", "parts": ["api_", "key: ", "9f8e7d6c5b4a"]},
+        {"name": "telegram_bot_token", "expect": "flag", "parts": ["123456789", ":", "AAHdqTcvCH1vGWJxf", "SeofSAs0K5PALDsaw"]},
+        {"name": "url_access_token", "expect": "flag", "parts": ["https://x.example/p?access_", "token=", "abc123"]},
+        {"name": "url_sig", "expect": "flag", "parts": ["https://x.example/p?si", "g=", "zzzz"]},
+        {"name": "email_obfuscated", "expect": "flag", "parts": ["somchai at example dot com"]},
+        {"name": "email_plain", "expect": "flag", "parts": ["somchai@example.com"]},
+        {"name": "handle_at", "expect": "flag", "parts": ["ติดต่อ @somchai_88"]},
+        {"name": "ipv4", "expect": "flag", "parts": ["server 203.0.113.45"]},
+        {"name": "mt5_login_digits", "expect": "flag", "parts": ["MT5 login 12345678"]},
+        {"name": "facebook_profile_url", "expect": "flag", "parts": ["https://facebook.com/profile.php?id=100012345678901"]},
+        {"name": "thai_person_name", "expect": "flag", "parts": ["คุณสมชาย ใจดี"]},
+        {"name": "base64_blob", "expect": "flag", "parts": ["QWxhZGRpbjpvcGVuIHNlc2FtZQ==", "QWxhZGRpbjpvcGVuIHNlc2FtZQ=="]},
+        {"name": "hex40", "expect": "flag", "parts": ["da39a3ee5e6b4b0d3255", "bfef95601890afd80709"]},
+        {"name": "clean_sentence", "expect": "clean", "parts": ["Choose rollout lane for sandbox phase only"]},
+        {"name": "clean_timestamp", "expect": "clean", "parts": ["2027-01-02T11:45:00Z"]},
+        {"name": "clean_version_etag", "expect": "clean", "parts": ["card version 2 etag v2-aa11"]},
+    ]
+    for case in cawo_cases:
+        text = "".join(case["parts"])
+        hits = proj.scan_pii_or_secret(text)
+        comment_ok, comment_reasons = proj.validate_comment_allowlist(text)
+        if case["expect"] == "flag":
+            assert hits, f"scan_pii_or_secret missed {case['name']}: {text!r}"
+            assert not comment_ok, f"validate_comment_allowlist missed {case['name']}: {text!r}"
+        else:
+            assert hits == [], f"scan_pii_or_secret false positive on {case['name']}: {hits}"
+            assert comment_ok is True and comment_reasons == [], f"validate_comment_allowlist false positive on {case['name']}: {comment_reasons}"
+
+    report = sandbox.run_sandbox(tmp_path / "d010_reg", snapshot_utc=NOW_UTC)
+    assert report["cawo_regression_pii_total"] == 27
+    assert report["cawo_regression_pii_caught"] == 27
+    assert report["cawo_regression_clean_total"] == 3
+    assert report["cawo_regression_clean_passed"] == 3
+    assert report["cawo_regression_false_positives"] == 0
+    assert report["measurement_method"] == "sys_addaudithook_and_fs_mtime_snapshot"
+    assert report["non_scratch_open_writes"] == 0
+    assert report["sqlite_outside_scratch"] == 0
+    assert report["network_connect_attempts"] == 0
+    assert report["drive_modules_loaded"] == []
+    assert report["prod_writes"] == 0
+    assert report["drive_writes"] == 0
+
+    for item in report["cawo_regression_results"]:
+        assert item["ok"] is True, f"regression case failed: {item}"
+
+
+def test_validate_comment_allowlist_fail_closed_rules() -> None:
+    assert proj.validate_comment_allowlist("Approve option B after review.") == (True, [])
+    assert proj.validate_comment_allowlist("เลือกข้อ 1 ครับ รอดูผล 3 วัน") == (True, [])
+
+    # > 5 digits after stripping separators fails closed
+    ok_d, reasons_d = proj.validate_comment_allowlist("ref 12 34 56")
+    assert ok_d is False and "too_many_digits" in reasons_d
+
+    # >= 24 base64-like run fails closed
+    ok_b, reasons_b = proj.validate_comment_allowlist("note " + ("AbCd1234" * 3))
+    assert ok_b is False and "base64_run" in reasons_b
+
+    # > 500 chars fails closed
+    ok_l, reasons_l = proj.validate_comment_allowlist("a" * 501)
+    assert ok_l is False and "comment_too_long" in reasons_l
+
+    # Invisible / control char fails closed
+    ok_i, reasons_i = proj.validate_comment_allowlist("ok\u200btext")
+    assert ok_i is False and "control_or_invisible_char" in reasons_i
+
+    # Disallowed charset (emoji / angle brackets) fails closed
+    ok_c, reasons_c = proj.validate_comment_allowlist("<script>alert(1)</script>")
+    assert ok_c is False and "disallowed_charset" in reasons_c
+

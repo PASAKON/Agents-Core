@@ -73,6 +73,23 @@ _ISO_TS_RE = re.compile(
     r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?\b"
 )
 _ISO_DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+_RUNCARD_ID_RE = re.compile(
+    r"\b(?:Q|QG|RUN|O)-(?:SYNTH-\d{4}-[A-Za-z0-9]{4}|\d{8}-\d{4}-[0-9a-fA-F]{4})\b"
+)
+_THAI_DIGIT_TRANS = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
+_DIGIT_SEP_RE = re.compile(r"(?<=\d)[ .\-]+(?=\d)")
+_GROUPED_ID_RE = re.compile(
+    r"(?<!\d)(?:\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{4}|\d[ -]\d{4}[ -]\d{5}[ -]\d{2}[ -]\d|\d{3}[ -]\d[ -]\d{5}[ -]\d)(?!\d)"
+)
+_INVISIBLE_CHARS = frozenset({
+    0x200B, 0x200C, 0x200D, 0x200E, 0x200F,
+    0x202A, 0x202B, 0x202C, 0x202D, 0x202E,
+    0x2060, 0x2066, 0x2067, 0x2068, 0x2069, 0xFEFF,
+})
+_COMMENT_ALLOWED_RE = re.compile(r"^[ก-๙A-Za-z0-9.,;:!?()/\-_ '\" \t\n]+$")
+_COMMENT_BASE64_RUN_RE = re.compile(r"[A-Za-z0-9+/=]{24,}")
+_COMMENT_MAX_CHARS = 500
+_COMMENT_MAX_DIGITS = 5
 
 _PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("bearer_token", re.compile(r"\bBearer\s+\S+", re.IGNORECASE)),
@@ -83,16 +100,54 @@ _PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("run_inbox_token", re.compile(r"RUN_INBOX_TOKEN")),
     ("sha256_hex64", re.compile(r"(?<![A-Za-z0-9])[0-9a-fA-F]{64}(?![A-Za-z0-9])")),
+    ("sha1_hex40", re.compile(r"(?<![A-Za-z0-9])[0-9a-fA-F]{40}(?![A-Za-z0-9])")),
     (
         "url_query_token",
         re.compile(r"https?://[^\s\"'<>]+\?[^\s\"'<>]*(?:token|key|sig|secret|auth|code|jwt)=", re.IGNORECASE),
     ),
     ("qr_payload", re.compile(r"(?:00020101\d{10,}|\bQR_PAYLOAD\b)")),
     ("email", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")),
-    ("phone_th", re.compile(r"(?:\+66|(?<!\d)0)[689]\d[- ]?\d{3}[- ]?\d{4}(?!\d)")),
+    (
+        "email_obfuscated",
+        re.compile(
+            r"[A-Za-z0-9._%+-]+\s*(?:\bat\b|\[at\]|\(at\))\s*[A-Za-z0-9.-]+\s*(?:\bdot\b|\[dot\]|\(dot\))\s*[A-Za-z]{2,}",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "phone_th",
+        re.compile(r"(?:\+66[\s.\-]*(?:\(0\)[\s.\-]*)?|(?<!\d)0)[2689](?:[\s.\-]*\d){7,8}(?!\d)"),
+    ),
     ("handle", re.compile(r"(?<![A-Za-z0-9._%+-])@[A-Za-z0-9_.]{3,}")),
+    (
+        "line_id",
+        re.compile(r"\bline\s*(?:id\s*[:=]?\s*|[:=]\s*)@?[A-Za-z0-9._-]{3,}\b", re.IGNORECASE),
+    ),
+    (
+        "kv_secret",
+        re.compile(
+            r"\b(?:password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|token|key)\s*[:=]\s*['\"]?[^\s'\",;]{4,}",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "ipv4_address",
+        re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b"),
+    ),
+    (
+        "base64_blob",
+        re.compile(
+            r"(?<![A-Za-z0-9_/.-])(?:[A-Za-z0-9+/=]{24,}={1,2}|(?=[A-Za-z0-9+/=]*[a-z])(?=[A-Za-z0-9+/=]*[A-Z])(?=[A-Za-z0-9+/=]*\d)[A-Za-z0-9+/=]{24,})(?![A-Za-z0-9_/.-])"
+        ),
+    ),
+    (
+        "person_name",
+        re.compile(
+            r"(?:(?:คุณ|นาย|นางสาว|นาง|น\.ส\.|ด\.ช\.|ด\.ญ\.)\s*[ก-๙A-Za-z]{2,}(?:\s+[ก-๙A-Za-z]{2,})?|\b(?:Mr|Mrs|Ms|Miss|Dr|Khun)\.?\s+[A-Z][a-z]{1,}(?:\s+[A-Z][a-z]{1,})?\b|\b(?:full\s*name|customer\s*name|name)\s*[:=]\s*[A-Z][a-z]{1,}(?:\s+[A-Z][a-z]{1,})?|(?:ชื่อ-นามสกุล|ชื่อ)\s*[:=]?\s*[ก-๙]{2,}\s+[ก-๙]{2,})"
+        ),
+    ),
 )
-_LONG_DIGITS_RE = re.compile(r"(?<!\d)\d{8,20}(?!\d)")
+_LONG_DIGITS_RE = re.compile(r"(?<!\d)\d{8,}(?!\d)")
 
 
 def parse_iso_ms(value: Any) -> int | None:
@@ -125,18 +180,55 @@ def effective_card_status(row: dict[str, Any], now_ms: int) -> tuple[str, bool]:
     return (raw_status or "unknown"), False
 
 
+def _strip_safe_tokens(text: str) -> str:
+    """Strip valid ISO timestamps, ISO dates, and RunCard IDs before digit-group checks."""
+    out = _ISO_TS_RE.sub("<ISO_TS>", text)
+    out = _ISO_DATE_RE.sub("<ISO_DATE>", out)
+    return _RUNCARD_ID_RE.sub("<CARD_ID>", out)
+
+
 def scan_pii_or_secret(text: str) -> list[str]:
     """Return matched rule tags (never matched values). Empty list means clean."""
     if not text:
         return []
+    # Normalize Thai digits to ASCII before running phone, grouped-ID, and long-digit checks.
+    norm = text.translate(_THAI_DIGIT_TRANS)
     hits: list[str] = []
     for name, pat in _PII_PATTERNS:
-        if pat.search(text):
+        if pat.search(norm):
             hits.append(name)
-    scrubbed = _ISO_DATE_RE.sub("<ISO_DATE>", _ISO_TS_RE.sub("<ISO_TS>", text))
-    if _LONG_DIGITS_RE.search(scrubbed):
+    scrubbed = _strip_safe_tokens(norm)
+    if _GROUPED_ID_RE.search(scrubbed):
+        hits.append("grouped_id")
+    collapsed = _DIGIT_SEP_RE.sub("", scrubbed)
+    if _LONG_DIGITS_RE.search(collapsed):
         hits.append("long_digits")
     return sorted(set(hits))
+
+
+def validate_comment_allowlist(text: Any) -> tuple[bool, list[str]]:
+    """Fail-closed allow-list validator for free-text draft comments (CAWO Condition #5)."""
+    if not isinstance(text, str):
+        return False, ["invalid_type"]
+    if not text.strip():
+        return False, ["empty_comment"]
+    reasons: list[str] = []
+    if len(text) > _COMMENT_MAX_CHARS:
+        reasons.append("comment_too_long")
+    if any((ord(ch) < 32 and ch not in ("\n", "\t")) or ord(ch) in _INVISIBLE_CHARS for ch in text):
+        reasons.append("control_or_invisible_char")
+    if not _COMMENT_ALLOWED_RE.fullmatch(text):
+        reasons.append("disallowed_charset")
+    norm = text.translate(_THAI_DIGIT_TRANS)
+    scrubbed = _strip_safe_tokens(norm)
+    collapsed = _DIGIT_SEP_RE.sub("", scrubbed)
+    if re.search(rf"\d{{{_COMMENT_MAX_DIGITS + 1},}}", collapsed):
+        reasons.append("too_many_digits")
+    if _COMMENT_BASE64_RUN_RE.search(scrubbed):
+        reasons.append("base64_run")
+    for tag in scan_pii_or_secret(text):
+        reasons.append(f"pii:{tag}")
+    return (len(reasons) == 0), sorted(set(reasons))
 
 
 def validate_scratch_out_dir(
