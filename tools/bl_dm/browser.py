@@ -634,6 +634,13 @@ def pick(scope: Any, key: str) -> Any:
     return last if last is not None else scope.locator(SEL[key][0])
 
 
+def _fast_call(fn: Callable[..., Any], *args: Any, timeout_ms: int = 1200) -> Any:
+    try:
+        return fn(*args, timeout=timeout_ms)
+    except TypeError:
+        return fn(*args)
+
+
 def control_labels(loc: Any) -> list[str]:
     """EVERY label a control carries: its text, its aria-label and its title.
 
@@ -643,9 +650,9 @@ def control_labels(loc: Any) -> list[str]:
     """
     labels: list[str] = []
     for read in (
-        lambda: loc.inner_text(),
-        lambda: loc.get_attribute("aria-label"),
-        lambda: loc.get_attribute("title"),
+        lambda: _fast_call(loc.inner_text, timeout_ms=1200),
+        lambda: _fast_call(loc.get_attribute, "aria-label", timeout_ms=1200),
+        lambda: _fast_call(loc.get_attribute, "title", timeout_ms=1200),
     ):
         try:
             text = read()
@@ -1184,6 +1191,7 @@ class BlDmBrowser:
         if callable(getattr(field, "click", None)):
             try:
                 self._click(field, "dm_composer", timeout=ROW_CLICK_TIMEOUT_MS)
+                self._pump_ms(150.0)
                 return
             except NeverClick:
                 raise
@@ -1194,11 +1202,12 @@ class BlDmBrowser:
         mouse = getattr(self.page, "mouse", None)
         if callable(bbox_fn) and mouse is not None and callable(getattr(mouse, "click", None)):
             try:
-                rect = bbox_fn()
+                rect = _fast_call(bbox_fn, timeout_ms=1500)
                 if isinstance(rect, dict) and rect.get("width", 0) > 0 and rect.get("height", 0) > 0:
                     cx = float(rect["x"]) + float(rect["width"]) / 2.0
                     cy = float(rect["y"]) + float(rect["height"]) / 2.0
                     mouse.click(cx, cy)
+                    self._pump_ms(150.0)
                     return
             except Exception:
                 pass
@@ -1212,6 +1221,7 @@ class BlDmBrowser:
                     "r.selectNodeContents(el); r.collapse(false); s.removeAllRanges(); s.addRange(r); } "
                     "catch (_) {} }"
                 )
+                self._pump_ms(150.0)
                 return
             except Exception:
                 pass
@@ -2635,8 +2645,8 @@ class BlDmBrowser:
     def _composer_text(self, field: Any) -> str:
         """Current text still sitting inside DraftJS `dm_composer` ('' when empty or synthetic)."""
         for reader in (
-            lambda: field.inner_text(),
-            lambda: field.input_value(),
+            lambda: _fast_call(field.inner_text, timeout_ms=1200),
+            lambda: _fast_call(field.input_value, timeout_ms=1200),
         ):
             try:
                 val = reader()
@@ -2649,29 +2659,22 @@ class BlDmBrowser:
         return ""
 
     def _clear_composer(self, field: Any) -> None:
-        """Clear unsent / TikTok-blocked text stuck in DraftJS so subsequent bubbles never append to it."""
+        """Clear unsent text via keyboard events only (never document.execCommand on Draft.js)."""
         if not self._composer_text(field):
             return
         self._focus_composer(field)
-        evaluate = getattr(field, "evaluate", None)
-        if evaluate is not None:
-            try:
-                evaluate(
-                    "el => { el.focus(); "
-                    "document.execCommand('selectAll', false, null); "
-                    "document.execCommand('delete', false, null); }"
-                )
-            except Exception:
-                pass
-        if not self._composer_text(field):
-            return
         keyboard = getattr(self.page, "keyboard", None)
-        if keyboard is not None and getattr(keyboard, "press", None) is not None:
-            for combo in ("Control+A", "Backspace", "Meta+A", "Backspace"):
+        if keyboard is None or not callable(getattr(keyboard, "press", None)):
+            return
+        for select_key in ("Control+A", "Meta+A"):
+            for key in (select_key, "Backspace"):
                 try:
-                    keyboard.press(combo)
+                    keyboard.press(key)
                 except Exception:
                     continue
+            self._pump_ms(100.0)
+            if not self._composer_text(field):
+                return
 
     def _composer_has_unsent_text(self, field: Any, baseline_txt: str = "") -> bool:
         cur_txt = self._composer_text(field)
@@ -2726,48 +2729,57 @@ class BlDmBrowser:
         if callable(wait_fn):
             wait_fn(int(max(0.0, ms) * self.pace))
 
+    def _poll_dm_send_btn_ready(
+        self, scope: Any, root: Any, *, polls: int = 6, slice_ms: float = 250.0
+    ) -> bool:
+        for _ in range(max(1, int(polls))):
+            self._pump_ms(slice_ms)
+            if self._count_enabled_dm_new_send_btn(scope, root) > 0:
+                return True
+        return False
+
     def _insert_bubble_verified(self, scope: Any, root: Any, field: Any, bubble: str) -> None:
-        """Insert one bubble and fall back to ClipboardEvent paste / execCommand / keyboard.type
-        if `[data-e2e='dm-new-send-btn']` stays absent/disabled on a `dm-new-input-editor` page."""
-        # Step A: single-call insert preserves Thai combining marks in TikTok composers.
+        """Insert one bubble using a Draft.js-safe paste-first ladder on `dm-new-input-editor` pages."""
+        if callable(getattr(field, "evaluate", None)) and self._is_dm_new_input_editor_page(scope, root):
+            # Rung 1: pure-React ClipboardEvent paste (zero Blink DOM mutation or execCommand).
+            paste_ok = False
+            try:
+                field.evaluate(
+                    "(el, text) => { el.focus(); "
+                    "const dt = new DataTransfer(); dt.setData('text/plain', text); "
+                    "el.dispatchEvent(new ClipboardEvent('paste', {clipboardData: dt, bubbles: true, cancelable: true})); }",
+                    bubble,
+                )
+                paste_ok = True
+            except Exception:
+                paste_ok = False
+            if paste_ok and self._poll_dm_send_btn_ready(scope, root, polls=6, slice_ms=250.0):
+                return
+
+            # Rung 2: trusted per-key keyboard.type when paste did not update React editorState.
+            keyboard = getattr(self.page, "keyboard", None)
+            type_fn = getattr(keyboard, "type", None) if keyboard is not None else None
+            if callable(type_fn):
+                self._clear_composer(field)
+                self._focus_composer(field)
+                try:
+                    type_fn(bubble, delay=35)
+                except TypeError:
+                    type_fn(bubble)
+                if self._poll_dm_send_btn_ready(scope, root, polls=6, slice_ms=250.0):
+                    return
+
+            # Rung 3: last-resort keyboard.insert_text.
+            insert_fn = getattr(keyboard, "insert_text", None) if keyboard is not None else None
+            if callable(insert_fn):
+                self._clear_composer(field)
+                self._focus_composer(field)
+                insert_fn(bubble)
+                self._poll_dm_send_btn_ready(scope, root, polls=4, slice_ms=250.0)
+            return
+
         self.page.keyboard.insert_text(bubble)
         self._pump_ms(250.0)
-        if not callable(getattr(field, "evaluate", None)):
-            return
-        if not self._is_dm_new_input_editor_page(scope, root):
-            return
-        if self._count_enabled_dm_new_send_btn(scope, root) > 0:
-            return
-
-        # Step B: synthetic ClipboardEvent paste (or execCommand insertText) to trigger React editorState.
-        self._clear_composer(field)
-        self._focus_composer(field)
-        try:
-            field.evaluate(
-                "(el, text) => { el.focus(); "
-                "try { const dt = new DataTransfer(); dt.setData('text/plain', text); "
-                "el.dispatchEvent(new ClipboardEvent('paste', {clipboardData: dt, bubbles: true, cancelable: true})); } "
-                "catch (_) {} "
-                "if (!(el.innerText || '').trim()) { document.execCommand('insertText', false, text); } }",
-                bubble,
-            )
-        except Exception:
-            pass
-        self._pump_ms(300.0)
-        if self._count_enabled_dm_new_send_btn(scope, root) > 0:
-            return
-
-        # Step C: real per-key events (keydown/keypress/beforeinput/input/keyup) when paste didn't update React.
-        keyboard = getattr(self.page, "keyboard", None)
-        type_fn = getattr(keyboard, "type", None) if keyboard is not None else None
-        if callable(type_fn):
-            self._clear_composer(field)
-            self._focus_composer(field)
-            try:
-                type_fn(bubble, delay=25)
-            except TypeError:
-                type_fn(bubble)
-            self._pump_ms(300.0)
 
     def _count_out_bubbles(self, scope: Any, root: Any) -> int | None:
         try:

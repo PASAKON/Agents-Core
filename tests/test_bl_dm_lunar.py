@@ -676,9 +676,7 @@ def test_draftjs_composer_clears_blocked_bubble_before_standalone_code_bubble(tm
             return None
 
         def evaluate(self, script: str):
-            if "delete" in script:
-                self.page.draft_buffer = ""
-                self.page.clear_count += 1
+            assert "execCommand" not in script
 
     class _SendBtn:
         def __init__(self, page):
@@ -710,6 +708,7 @@ def test_draftjs_composer_clears_blocked_bubble_before_standalone_code_bubble(tm
         def __init__(self):
             self.draft_buffer = ""
             self.clear_count = 0
+            self.selected_all = False
             self.transmitted = []
             self.composer = _DraftJsComposer(self)
             self.send_btn = _SendBtn(self)
@@ -718,8 +717,15 @@ def test_draftjs_composer_clears_blocked_bubble_before_standalone_code_bubble(tm
         def insert_text(self, text: str):
             self.draft_buffer += text
 
-        def press(self, _key: str):
-            pass
+        def press(self, key: str):
+            if key in ("Control+A", "Meta+A"):
+                self.selected_all = True
+            elif key == "Backspace" and self.selected_all:
+                self.draft_buffer = ""
+                self.selected_all = False
+                self.clear_count += 1
+            else:
+                self.selected_all = False
 
         def wait_for_timeout(self, _ms: int):
             pass

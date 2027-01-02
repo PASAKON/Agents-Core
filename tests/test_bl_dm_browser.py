@@ -465,8 +465,8 @@ def test_trusted_focus_react_insert_fallback_and_send_ancestor_click() -> None:
     b._focus_composer(f_js)
     assert any("createRange" in js and "getSelection" in js for js in f_js.evals)
 
-    # 2. _insert_bubble_verified runs ClipboardEvent paste then keyboard.type(delay=25) when
-    #    dm-new-input-editor is mounted and dm-new-send-btn stays 0.
+    # 2. _insert_bubble_verified runs Draft.js paste-first (no execCommand), then keyboard.type(delay=35),
+    #    then keyboard.insert_text when dm-new-input-editor is mounted and dm-new-send-btn stays 0.
     calls.clear()
     send_ready = {"enabled": False}
 
@@ -490,17 +490,20 @@ def test_trusted_focus_react_insert_fallback_and_send_ancestor_click() -> None:
 
     f_react = _Field()
     b._insert_bubble_verified(_Scope(), _Scope(), f_react, "สเปรด01")
+    assert any("ClipboardEvent('paste'" in js for js in f_react.evals)
+    assert not any("execCommand" in js for js in f_react.evals)
+    assert "type:สเปรด01:35" in calls
     assert "insert:สเปรด01" in calls
-    assert any("ClipboardEvent('paste'" in js and "execCommand('insertText'" in js for js in f_react.evals)
-    assert "type:สเปรด01:25" in calls
+    assert calls.index("type:สเปรด01:35") < calls.index("insert:สเปรด01")
 
-    # When dm-new-send-btn IS active after Step A, neither paste nor keyboard.type runs.
+    # When dm-new-send-btn IS active after Rung 1 paste, neither keyboard.type nor insert_text runs.
     calls.clear()
     send_ready["enabled"] = True
     f_fast = _Field()
     b._insert_bubble_verified(_Scope(), _Scope(), f_fast, "สเปรด01")
-    assert calls == ["insert:สเปรด01"]
-    assert f_fast.evals == []
+    assert len(f_fast.evals) == 1 and "ClipboardEvent('paste'" in f_fast.evals[0]
+    assert not any("execCommand" in js for js in f_fast.evals)
+    assert calls == ["js_eval"]
 
     # 3. _click_send JS fallback dispatches pointer/mouse sequence on closest button/[role='button'].
     send_evals: list[str] = []
@@ -627,3 +630,159 @@ def test_type_and_send_parts_baseline_placeholder_and_out_bubble_confirmation() 
         sent2 = b._type_and_send_parts(b.page, ["สเปรด01"])
     assert sent2 == 1
     assert "send_click_raw" in events
+
+
+def test_clear_composer_never_uses_exec_command_and_uses_keyboard() -> None:
+    eval_calls: list[str] = []
+    pressed: list[str] = []
+    pumps: list[int] = []
+    state = {"text": "stuck text"}
+
+    class _Field:
+        def click(self, timeout=None) -> None:
+            return None
+
+        def inner_text(self, timeout=None) -> str:
+            return state["text"]
+
+        def get_attribute(self, _name: str, timeout=None):
+            return None
+
+        def evaluate(self, js: str, arg=None):
+            eval_calls.append(js)
+            return None
+
+    def _press(key: str) -> None:
+        pressed.append(key)
+        # Simulate Control+A + Backspace leaving text once, then Meta+A + Backspace clearing it.
+        if pressed == ["Meta+A", "Backspace"] or pressed == ["Control+A", "Backspace", "Meta+A", "Backspace"]:
+            state["text"] = ""
+
+    b = dm_browser.BlDmBrowser.__new__(dm_browser.BlDmBrowser)
+    b.pace = 1.0
+    b.page = type(
+        "_P",
+        (),
+        {
+            "keyboard": type("_K", (), {"press": lambda _s, k: _press(k)})(),
+            "wait_for_timeout": lambda _s, ms: pumps.append(ms),
+        },
+    )()
+
+    b._clear_composer(_Field())
+    assert eval_calls == []
+    assert pressed == ["Control+A", "Backspace", "Meta+A", "Backspace"]
+    assert 150 in pumps  # _focus_composer 150ms pump
+    assert pumps.count(100) == 2
+
+    # When Control+A + Backspace clears on the first try, Meta+A is skipped.
+    pressed.clear()
+    eval_calls.clear()
+    state["text"] = "first try"
+
+    def _press_first(key: str) -> None:
+        pressed.append(key)
+        if pressed == ["Control+A", "Backspace"]:
+            state["text"] = ""
+
+    b.page.keyboard = type("_K2", (), {"press": lambda _s, k: _press_first(k)})()
+    b._clear_composer(_Field())
+    assert eval_calls == []
+    assert pressed == ["Control+A", "Backspace"]
+
+
+def test_control_labels_and_composer_text_pass_fast_timeout_with_stub_fallback() -> None:
+    seen_timeouts: list[tuple[str, int | None]] = []
+
+    class _ModernLoc:
+        def inner_text(self, timeout=None) -> str:
+            seen_timeouts.append(("inner_text", timeout))
+            return "Draft text"
+
+        def get_attribute(self, name: str, timeout=None):
+            seen_timeouts.append((name, timeout))
+            return "Send" if name == "aria-label" else "Tip"
+
+        def input_value(self, timeout=None) -> str:
+            seen_timeouts.append(("input_value", timeout))
+            return ""
+
+    class _LegacyStub:
+        def inner_text(self) -> str:
+            return "Legacy text"
+
+        def get_attribute(self, name: str):
+            return "Legacy aria" if name == "aria-label" else None
+
+        def input_value(self) -> str:
+            return ""
+
+    labels = dm_browser.control_labels(_ModernLoc())
+    assert labels == ["Draft text", "Send", "Tip"]
+    assert seen_timeouts == [("inner_text", 1200), ("aria-label", 1200), ("title", 1200)]
+
+    b = dm_browser.BlDmBrowser.__new__(dm_browser.BlDmBrowser)
+    seen_timeouts.clear()
+    assert b._composer_text(_ModernLoc()) == "Draft text"
+    assert seen_timeouts == [("inner_text", 1200)]
+
+    # 0-kwarg synthetic stubs still work via TypeError fallback.
+    assert dm_browser.control_labels(_LegacyStub()) == ["Legacy text", "Legacy aria"]
+    assert b._composer_text(_LegacyStub()) == "Legacy text"
+
+
+def test_insert_bubble_skips_poll_when_paste_evaluate_raises() -> None:
+    calls: list[str] = []
+
+    class _SendBtn:
+        def count(self) -> int:
+            return 1
+
+        @property
+        def last(self):
+            return self
+
+        def evaluate(self, _js: str):
+            calls.append("poll_send_btn")
+            return True
+
+    class _Editor:
+        def count(self) -> int:
+            return 1
+
+    class _Page:
+        def __init__(self) -> None:
+            self.keyboard = type(
+                "_K", (), {"insert_text": lambda _s, text: calls.append(f"insert:{text}")}
+            )()
+
+        def locator(self, sel: str):
+            if "dm-new-input-editor" in sel:
+                return _Editor()
+            if "dm-new-send-btn" in sel:
+                return _SendBtn()
+            return type("_E", (), {"count": lambda _s: 0})()
+
+        def wait_for_timeout(self, _ms: int) -> None:
+            calls.append("wait")
+
+    class _Field:
+        def click(self, timeout=None) -> None:
+            return None
+
+        def inner_text(self, timeout=None) -> str:
+            return ""
+
+        def get_attribute(self, _name: str, timeout=None):
+            return None
+
+        def evaluate(self, _js: str):
+            # 1-arg stub raises TypeError when _insert_bubble_verified passes (js, bubble).
+            return None
+
+    b = dm_browser.BlDmBrowser.__new__(dm_browser.BlDmBrowser)
+    b.page = _Page()
+    b.pace = 1.0
+    b._insert_bubble_verified(b.page, b.page, _Field(), "สเปรด01")
+    assert "insert:สเปรด01" in calls
+    assert calls.index("insert:สเปรด01") < calls.index("poll_send_btn")
