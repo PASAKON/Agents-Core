@@ -745,6 +745,9 @@ def _shape_keys(value: Any) -> list[str]:
     return []
 
 
+_SEND_API_PATH_RE = re.compile(r"/im/.*(?:message/send|send)", re.I)
+
+
 @dataclass
 class NetworkCensus:
     """Every response the page made whose path looks like a chat call, as shape only.
@@ -758,6 +761,39 @@ class NetworkCensus:
     matched: int = 0
     unreadable: int = 0
     peeks: int = 0
+    last_send_api_error: str | None = None
+
+    def clear_send_api_error(self) -> None:
+        self.last_send_api_error = None
+
+    def _record_send_api_error(self, code: str) -> None:
+        if code == "dm_privacy_blocked" or self.last_send_api_error != "dm_privacy_blocked":
+            self.last_send_api_error = code
+
+    def _check_send_api_response(self, response: Any, path: str, payload: Any = None) -> None:
+        if not _SEND_API_PATH_RE.search(path):
+            return
+        status = _status_of(response)
+        if isinstance(status, int) and status >= 400:
+            self._record_send_api_error("send_failure_detected")
+            return
+        if not isinstance(payload, dict):
+            return
+        for key in ("status_code", "check_code"):
+            raw_val = payload.get(key)
+            if raw_val is None or isinstance(raw_val, bool):
+                continue
+            try:
+                if int(raw_val) == 0:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            msg = " ".join(
+                str(payload.get(mk) or "") for mk in ("status_msg", "message", "check_msg")
+            )
+            code = "dm_privacy_blocked" if _PRIVACY_BLOCK_RE.search(msg) else "send_failure_detected"
+            self._record_send_api_error(code)
+            return
 
     def note(self, response: Any) -> None:
         """A Playwright `response` event handler. Never raises: a probe must not die on a response."""
@@ -768,7 +804,18 @@ class NetworkCensus:
         path = urlsplit(url).path or ""
         matched_by = "path" if NETWORK_PATH_RE.search(path) else (
             "path_wide" if NETWORK_PATH_RE_WIDE.search(path) else "")
-        keys = _json_keys(response) if matched_by else []
+        is_send_api = bool(_SEND_API_PATH_RE.search(path))
+        payload: Any = None
+        keys: list[str] = []
+        if (matched_by or is_send_api) and _looks_json(response):
+            try:
+                payload = response.json()
+                keys = _shape_keys(payload)
+            except Exception:
+                payload = None
+                keys = []
+        if is_send_api:
+            self._check_send_api_response(response, path, payload)
         if not matched_by and self.peeks < NETWORK_PEEK_MAX and _peekable(path):
             # Not a chat-looking path — but the list may live on one anyway (the first live run
             # proved the documented filter misses it). Read the SHAPE only, and keep it only when
@@ -926,6 +973,8 @@ class BlDmBrowser:
         self._net_attached = False
         self._pumped_urls: set[str] = set()
         self._last_blocked_bubbles: list[str] = []
+        self._last_send_failure: tuple[str, str] | None = None
+        self._last_send_api_error: str | None = None
         self._did_live_send: bool = False
         self._video_share_supported: bool | None = None
 
@@ -1267,14 +1316,41 @@ class BlDmBrowser:
             raise click_err
         self._click(field, "dm_composer", timeout=ROW_CLICK_TIMEOUT_MS)
 
-    @staticmethod
-    def _send_target_bounding_box(send_btn: Any) -> dict[str, float] | None:
-        """Prefer the clickable `<button>` / `[role='button']` ancestor rect when `send_btn` is an `<svg>`."""
+    _SEND_TARGET_RESOLVER_JS = (
+        "const resolveSendTarget = (el) => { "
+        "const btn = el.closest && el.closest('button, [role=\"button\"]'); "
+        "if (btn) return btn; "
+        "const tag = (el.tagName || '').toLowerCase(); "
+        "if (tag === 'svg' || tag === 'path') { "
+        "let cur = el.parentElement; "
+        "for (let depth = 0; depth < 2 && cur; depth++) { "
+        "if (cur.closest && !cur.closest(\"[data-e2e='message-input-area'], [data-e2e='dm-new-chat-bottom']\")) break; "
+        "const ctag = (cur.tagName || '').toLowerCase(); "
+        "if (ctag === 'div' || ctag === 'span') { "
+        "let isPointer = false; "
+        "try { isPointer = window.getComputedStyle(cur).cursor === 'pointer'; } catch (_) {} "
+        "let hasReactClick = false; "
+        "try { "
+        "for (const k of Object.keys(cur)) { "
+        "if ((k.startsWith('__reactProps$') || k.startsWith('__reactEventHandlers$')) "
+        "&& cur[k] && typeof cur[k].onClick === 'function') { hasReactClick = true; break; } "
+        "} } catch (_) {} "
+        "if (isPointer || hasReactClick) return cur; "
+        "} "
+        "cur = cur.parentElement; "
+        "} } "
+        "return el; }; "
+    )
+
+    @classmethod
+    def _send_target_bounding_box(cls, send_btn: Any) -> dict[str, float] | None:
+        """Prefer the clickable `<button>`, `[role='button']`, or pointer/onClick ancestor rect for `<svg>`."""
         evaluate = getattr(send_btn, "evaluate", None)
         if callable(evaluate):
             try:
                 rect = evaluate(
-                    "el => { const t = (el.closest && el.closest('button, [role=\"button\"]')) || el; "
+                    "el => { " + cls._SEND_TARGET_RESOLVER_JS +
+                    "const t = resolveSendTarget(el); "
                     "const r = t.getBoundingClientRect(); "
                     "return {x: r.x, y: r.y, width: r.width, height: r.height}; }"
                 )
@@ -1295,7 +1371,7 @@ class BlDmBrowser:
     def _click_send(self, send_btn: Any) -> None:
         """Click the DM Send control (`<svg data-e2e='dm-new-send-btn'>` live, `<button>` in fixtures).
         Enforces `refuse_never_click` first, tries bounded Playwright click, and falls back to full
-        pointer/mouse events on the closest button/[role='button'] ancestor or Enter."""
+        pointer/mouse events on the closest button/[role='button']/pointer ancestor or Enter."""
         refuse_never_click(*control_labels(send_btn))
         try:
             self._click(send_btn, "dm_send", timeout=ROW_CLICK_TIMEOUT_MS)
@@ -1309,7 +1385,8 @@ class BlDmBrowser:
         if evaluate is not None:
             try:
                 evaluate(
-                    "el => { const t = (el.closest && el.closest('button, [role=\"button\"]')) || el; "
+                    "el => { " + self._SEND_TARGET_RESOLVER_JS +
+                    "const t = resolveSendTarget(el); "
                     "const opts = {bubbles: true, cancelable: true, composed: true}; "
                     "for (const ev of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) { "
                     "try { t.dispatchEvent(new (ev.startsWith('pointer') ? PointerEvent : MouseEvent)(ev, opts)); } "
@@ -2863,13 +2940,100 @@ class BlDmBrowser:
             except Exception:
                 pass
 
+    def _clear_send_latches(self) -> None:
+        self._last_send_failure = None
+        self._last_send_api_error = None
+        net = getattr(self, "network", None)
+        clear_fn = getattr(net, "clear_send_api_error", None)
+        if callable(clear_fn):
+            clear_fn()
+
+    def _current_send_api_error(self) -> str | None:
+        local_err = getattr(self, "_last_send_api_error", None)
+        if local_err in ("dm_privacy_blocked", "send_failure_detected"):
+            return local_err
+        net_err = getattr(getattr(self, "network", None), "last_send_api_error", None)
+        if net_err in ("dm_privacy_blocked", "send_failure_detected"):
+            return net_err
+        return None
+
+    def _transient_privacy_toast(self, scope: Any, root: Any) -> bool:
+        for check_scope in (scope, root, getattr(self, "page", None)):
+            if check_scope is None:
+                continue
+            try:
+                alert_texts = pick(check_scope, "notice").all_inner_texts()
+            except Exception:
+                continue
+            joined = " ".join(" ".join(str(t).split()) for t in alert_texts)[:500]
+            if joined and _PRIVACY_BLOCK_RE.search(joined):
+                return True
+        return False
+
+    def _latch_send_failure(self, scope: Any, root: Any) -> tuple[str, str] | None:
+        existing = getattr(self, "_last_send_failure", None)
+        if existing is not None:
+            return existing
+        api_err = self._current_send_api_error()
+        if api_err == "dm_privacy_blocked":
+            self._last_send_failure = ("dm_privacy_blocked", "dm_privacy_blocked")
+            return self._last_send_failure
+        if api_err == "send_failure_detected":
+            self._last_send_failure = ("send_blocked_by_tiktok", "send_failure_detected")
+            return self._last_send_failure
+        if self._transient_privacy_toast(scope, root):
+            self._last_send_failure = ("dm_privacy_blocked", "dm_privacy_blocked")
+            return self._last_send_failure
+        try:
+            fail_reason = self.detect_send_failure(root)
+        except Exception:
+            fail_reason = None
+        if fail_reason:
+            self._last_send_failure = ("send_blocked_by_tiktok", "send_failure_detected")
+            return self._last_send_failure
+        try:
+            blocked = self._detect_privacy_or_closed_dm(root, allow_locked_bottom=True)
+        except Exception:
+            blocked = None
+        if blocked is not None:
+            self._last_send_failure = (blocked[0], blocked[1])
+            return self._last_send_failure
+        return None
+
+    def _poll_after_send(
+        self,
+        field: Any,
+        baseline_txt: str,
+        scope: Any,
+        root: Any,
+        *,
+        polls: int = 4,
+        slice_ms: float = 450.0,
+    ) -> None:
+        for _ in range(max(1, int(polls))):
+            self._pump_ms(slice_ms)
+            if self._latch_send_failure(scope, root) is not None:
+                return
+            if not self._composer_has_unsent_text(field, baseline_txt):
+                return
+
     def _ensure_parts_transmitted(self, sent_parts: int, total_parts: int = 0, root: Any | None = None) -> None:
         """Never claim `status='sent'` when 0 bubbles were actually transmitted."""
         del total_parts  # partial sends (`0 < sent_parts < total_parts`) are reported as `partial_send_blocked`
         if sent_parts > 0:
             return
+        latched = getattr(self, "_last_send_failure", None)
+        if latched is not None and latched[0] == "dm_privacy_blocked":
+            raise DmRefused(latched[0], latched[1])
+        api_err = self._current_send_api_error()
+        if api_err == "dm_privacy_blocked":
+            raise DmRefused("dm_privacy_blocked", "dm_privacy_blocked")
         if self._last_blocked_bubbles and all(re.search(r"https?://", b, re.I) for b in self._last_blocked_bubbles):
             raise DmRefused("blocked", "0 parts transmitted: TikTok blocked outbound URL bubble(s)")
+        if latched is not None:
+            raise DmRefused(latched[0], latched[1])
+        if api_err == "send_failure_detected":
+            raise DmRefused("send_blocked_by_tiktok", "send_failure_detected")
         fail_reason = None
         try:
             fail_reason = self.detect_send_failure(root)
@@ -2951,6 +3115,7 @@ class BlDmBrowser:
         #    blocked URL stuck inside DraftJS, corrupting subsequent bubbles unless cleared immediately.
         bubbles = [line.strip() for part in parts for line in part.split("\n") if line.strip()]
         self._last_blocked_bubbles = []
+        self._clear_send_latches()
         sent_parts = 0
         for i, bubble in enumerate(bubbles):
             if i:
@@ -2970,11 +3135,45 @@ class BlDmBrowser:
                 raise DmRefused("blocked", "no send control in the thread")
             self.send_clicked = True
             self._click_send(send.last)
-            self._wait(1600.0, 3200.0)
-            if self._composer_has_unsent_text(field, baseline_txt) and not re.search(r"https?://", bubble, re.I):
+            self._poll_after_send(field, baseline_txt, scope, root)
+            is_url = bool(re.search(r"https?://", bubble, re.I))
+            if not self._last_send_failure and self._composer_has_unsent_text(field, baseline_txt) and not is_url:
                 self._retry_send_if_stuck(field, send.last, baseline_txt=baseline_txt)
-            transmitted = not self._composer_has_unsent_text(field, baseline_txt)
-            if not transmitted and out_before is not None:
+                self._latch_send_failure(scope, root)
+            # Fix 1: if synthetic ClipboardEvent paste left text stuck in Draft.js on a cold thread,
+            # clear and retry once via trusted keyboard.type(delay=35) + click/Enter before failing.
+            if (
+                not self._last_send_failure
+                and self._composer_has_unsent_text(field, baseline_txt)
+                and not is_url
+                and self._is_dm_new_input_editor_page(scope, root)
+            ):
+                keyboard = getattr(self.page, "keyboard", None)
+                type_fn = getattr(keyboard, "type", None) if keyboard is not None else None
+                if callable(type_fn):
+                    self._clear_composer(field)
+                    self._focus_composer(field)
+                    try:
+                        type_fn(bubble, delay=35)
+                    except TypeError:
+                        type_fn(bubble)
+                    self._poll_dm_send_btn_ready(scope, root, polls=6, slice_ms=250.0)
+                    send_retry = pick(scope, "dm_send")
+                    if not send_retry.count():
+                        send_retry = pick(root, "dm_send")
+                    if send_retry.count():
+                        self._click_send(send_retry.last)
+                        self._poll_after_send(field, baseline_txt, scope, root)
+                    if not self._last_send_failure and self._composer_has_unsent_text(field, baseline_txt):
+                        if keyboard is not None and callable(getattr(keyboard, "press", None)):
+                            try:
+                                self._focus_composer(field)
+                                keyboard.press("Enter")
+                            except Exception:
+                                pass
+                            self._poll_after_send(field, baseline_txt, scope, root)
+            transmitted = (not self._last_send_failure) and (not self._composer_has_unsent_text(field, baseline_txt))
+            if not transmitted and not self._last_send_failure and out_before is not None:
                 out_after = self._count_out_bubbles(scope, root)
                 if out_after is not None and out_after > out_before:
                     transmitted = True
@@ -2984,6 +3183,8 @@ class BlDmBrowser:
             else:
                 self._last_blocked_bubbles.append(bubble)
                 self._clear_composer(field)
+                if self._last_send_failure is not None:
+                    break
         return sent_parts
 
     def send_dm(

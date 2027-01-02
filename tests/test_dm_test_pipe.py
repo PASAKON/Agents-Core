@@ -533,6 +533,11 @@ def test_step_failed_and_dm_refused_stage_allowlist_and_send_log_status(tmp_path
             pipe.EXIT_FAILED,
         ),
         (
+            dm_browser.DmRefused("dm_privacy_blocked", "dm_privacy_blocked"),
+            {"error": "DmRefused", "kind": "dm_privacy_blocked", "stage": "dm_privacy_blocked"},
+            pipe.EXIT_REFUSED,
+        ),
+        (
             dm_browser.DmRefused("dm_privacy_blocked", "privacy_settings_block_dm"),
             {"error": "DmRefused", "kind": "dm_privacy_blocked", "stage": "privacy_settings_block_dm"},
             pipe.EXIT_REFUSED,

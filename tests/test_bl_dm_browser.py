@@ -943,3 +943,313 @@ def test_open_thread_label_hydration_retry_and_vetoes() -> None:
         pytest.raises(dm_browser.NeverClick),
     ):
         b6._open_thread("synth_user")
+
+
+def test_rung1_paste_stuck_retries_with_trusted_keyboard_type_on_dm_new_editor() -> None:
+    """Fix 1: When Rung-1 ClipboardEvent paste mounts dm-new-send-btn but submit leaves text stuck
+    in DraftJS, _type_and_send_parts clears, inserts via trusted keyboard.type(delay=35), and submits."""
+    state = {"text": "", "mode": "", "send_clicks": 0, "typed": [], "pressed": [], "pumps": []}
+
+    class _Comp:
+        def __init__(self) -> None:
+            self.last = self
+
+        def count(self) -> int:
+            return 1
+
+        def click(self, timeout=None) -> None:
+            return None
+
+        def inner_text(self, timeout=None) -> str:
+            return state["text"]
+
+        def get_attribute(self, _name: str, timeout=None):
+            return None
+
+        def evaluate(self, js: str, arg=None):
+            if "ClipboardEvent('paste'" in js:
+                state["text"] = str(arg or "")
+                state["mode"] = "paste"
+                return None
+            if "el.textContent" in js:
+                return ["", "", "", ""]
+            return None
+
+    class _SendBtn:
+        def __init__(self) -> None:
+            self.last = self
+
+        def count(self) -> int:
+            return 1 if state["text"] else 0
+
+        def click(self, timeout=None) -> None:
+            state["send_clicks"] += 1
+            # Cold DraftJS thread ignores submit for synthetic paste, accepts trusted keyboard.type!
+            if state["mode"] == "typed":
+                state["text"] = ""
+
+        def inner_text(self, timeout=None) -> str:
+            return "Send"
+
+        def get_attribute(self, _name: str, timeout=None):
+            return None
+
+        def evaluate(self, _js: str):
+            return bool(state["text"])
+
+    class _Keyboard:
+        def press(self, key: str) -> None:
+            state["pressed"].append(key)
+            if key == "Backspace":
+                state["text"] = ""
+            elif key == "Enter" and state["mode"] == "typed":
+                state["text"] = ""
+
+        def type(self, text: str, delay: int = 0) -> None:
+            state["typed"].append((text, delay))
+            state["text"] = text
+            state["mode"] = "typed"
+
+        def insert_text(self, text: str) -> None:
+            state["text"] = text
+
+    class _Editor:
+        def count(self) -> int:
+            return 1
+
+    class _Page:
+        keyboard = _Keyboard()
+
+        def bring_to_front(self) -> None:
+            return None
+
+        def locator(self, sel: str):
+            if "dm-new-input-editor" in sel:
+                return _Editor()
+            if "dm-new-send-btn" in sel:
+                return sbtn
+            return type("_E", (), {"count": lambda _s: 0})()
+
+        def wait_for_timeout(self, ms: int) -> None:
+            state["pumps"].append(ms)
+
+    b = dm_browser.BlDmBrowser.__new__(dm_browser.BlDmBrowser)
+    b.page = _Page()
+    b._chat = {}
+    b.pace = 1.0
+    b.channel = type("_Ch", (), {"slug": "black_liquidity"})()
+    b.self_handle = "synth_viewer"
+    b._last_blocked_bubbles = []
+    b.network = dm_browser.NetworkCensus()
+    b._count_out_bubbles = lambda _s, _r: None
+    b.detect_send_failure = lambda _r=None: None
+    b._detect_privacy_or_closed_dm = lambda _r, allow_locked_bottom=False: None
+
+    comp = _Comp()
+    sbtn = _SendBtn()
+
+    def _p(_root, key: str):
+        if key == "dm_composer":
+            return comp
+        if key == "dm_send":
+            return sbtn
+        return type("_E", (), {"count": lambda _s: 0, "all_inner_texts": lambda _s: []})()
+
+    with patch.object(dm_browser, "pick", side_effect=_p):
+        sent = b._type_and_send_parts(b.page, ["สเปรด01"])
+    assert sent == 1
+    assert state["typed"] == [("สเปรด01", 35)]
+    assert state["send_clicks"] >= 2
+    assert state["text"] == ""
+
+
+def test_send_target_resolver_walks_to_pointer_or_react_onclick_ancestor() -> None:
+    """Fix 2: Both _send_target_bounding_box and _click_send walk up 2 div/span ancestors within
+    message-input-area / dm-new-chat-bottom for cursor:pointer or React onClick when send_btn is svg."""
+    captured: list[str] = []
+
+    class _SvgSend:
+        def click(self, timeout=None) -> None:
+            raise TimeoutError("inert svg")
+
+        def evaluate(self, js: str):
+            if "el.textContent" in js:
+                return ["", "", "", ""]
+            captured.append(js)
+            if "getBoundingClientRect" in js:
+                return {"x": 100.0, "y": 200.0, "width": 24.0, "height": 24.0}
+            return None
+
+    b = dm_browser.BlDmBrowser.__new__(dm_browser.BlDmBrowser)
+    b.page = type("_P", (), {})()
+    rect = b._send_target_bounding_box(_SvgSend())
+    assert rect == {"x": 100.0, "y": 200.0, "width": 24.0, "height": 24.0}
+    b._click_send(_SvgSend())
+    assert len(captured) == 2
+    for js in captured:
+        assert "closest('button, [role=\"button\"]')" in js
+        assert "dm-new-chat-bottom" in js
+        assert "message-input-area" in js
+        assert "cursor === 'pointer'" in js
+        assert "__reactProps$" in js
+        assert "__reactEventHandlers$" in js
+        assert "depth < 2" in js
+        assert "onClick" in js
+
+
+def test_post_send_polls_4x450_and_maps_api_error_or_transient_toast_to_dm_refused() -> None:
+    """Fix 3: /im/ send API non-zero status_code/check_code, HTTP >=400, and transient toast alerts
+    latch closed DmRefused stages during 4x450ms post-send polling with zero raw payload leakage."""
+
+    class _Resp:
+        def __init__(self, url: str, status: int, payload: dict | None = None) -> None:
+            self.url = url
+            self.status = status
+            self._payload = payload
+            self.request = type("_Req", (), {"method": "POST"})()
+
+        def header_value(self, name: str):
+            return "application/json" if name.lower() == "content-type" and self._payload is not None else None
+
+        def json(self):
+            return self._payload
+
+    # 1. NetworkCensus maps privacy status_code -> dm_privacy_blocked, never stores raw text.
+    net = dm_browser.NetworkCensus()
+    net.note(
+        _Resp(
+            "https://www.tiktok.com/tiktok/v1/im/message/send?aid=1988",
+            200,
+            {"status_code": 7, "status_msg": "Unable to send due to receiver privacy settings SECRET_TOKEN_123"},
+        )
+    )
+    assert net.last_send_api_error == "dm_privacy_blocked"
+    assert "SECRET_TOKEN_123" not in repr(net.to_dict())
+
+    # 2. HTTP 429 and non-zero check_code map to send_failure_detected with zero raw text leaked.
+    net2 = dm_browser.NetworkCensus()
+    net2.note(_Resp("https://www.tiktok.com/im/v1/message/send", 429, None))
+    assert net2.last_send_api_error == "send_failure_detected"
+    net3 = dm_browser.NetworkCensus()
+    net3.note(
+        _Resp(
+            "https://www.tiktok.com/im/message/send",
+            200,
+            {"status_code": 0, "check_code": 4001, "check_msg": "too fast @secret_handle"},
+        )
+    )
+    assert net3.last_send_api_error == "send_failure_detected"
+    assert "secret_handle" not in repr(net3.to_dict())
+
+    # 3. _type_and_send_parts polls 450ms slices, breaks early on transient privacy toast that later vanishes,
+    #    and _ensure_parts_transmitted raises closed DmRefused("dm_privacy_blocked", "dm_privacy_blocked").
+    pumps: list[int] = []
+    state = {"text": ""}
+
+    class _Comp:
+        def __init__(self) -> None:
+            self.last = self
+
+        def count(self) -> int:
+            return 1
+
+        def click(self, timeout=None) -> None:
+            return None
+
+        def inner_text(self, timeout=None) -> str:
+            return state["text"]
+
+        def get_attribute(self, _name: str, timeout=None):
+            return None
+
+    class _SendBtn:
+        def __init__(self) -> None:
+            self.last = self
+
+        def count(self) -> int:
+            return 1
+
+        def click(self, timeout=None) -> None:
+            return None
+
+        def inner_text(self, timeout=None) -> str:
+            return "Send"
+
+        def get_attribute(self, _name: str, timeout=None):
+            return None
+
+    class _NoticeLoc:
+        def count(self) -> int:
+            return 1 if sum(1 for ms in pumps if ms == 450) == 1 else 0
+
+        def all_inner_texts(self) -> list[str]:
+            # Present only on post-send 450ms slice 1, vanishes by slice 2!
+            if sum(1 for ms in pumps if ms == 450) == 1:
+                return ["Unable to send message due to privacy settings @private_user"]
+            return []
+
+    class _Page:
+        keyboard = type(
+            "_K",
+            (),
+            {
+                "insert_text": lambda _s, t: state.__setitem__("text", t),
+                "press": lambda _s, k: state.__setitem__("text", "") if k == "Backspace" else None,
+            },
+        )()
+
+        def bring_to_front(self) -> None:
+            return None
+
+        def wait_for_timeout(self, ms: int) -> None:
+            pumps.append(ms)
+
+    b = dm_browser.BlDmBrowser.__new__(dm_browser.BlDmBrowser)
+    b.page = _Page()
+    b._chat = {}
+    b.pace = 1.0
+    b.channel = type("_Ch", (), {"slug": "black_liquidity"})()
+    b.self_handle = "synth_viewer"
+    b._last_blocked_bubbles = []
+    b.network = dm_browser.NetworkCensus()
+    b._count_out_bubbles = lambda _s, _r: None
+    b.detect_send_failure = lambda _r=None: None
+    b._detect_privacy_or_closed_dm = lambda _r, allow_locked_bottom=False: None
+
+    def _p(_root, key: str):
+        if key == "dm_composer":
+            return _Comp()
+        if key == "dm_send":
+            return _SendBtn()
+        if key == "notice":
+            return _NoticeLoc()
+        return type("_E", (), {"count": lambda _s: 0, "all_inner_texts": lambda _s: []})()
+
+    with patch.object(dm_browser, "pick", side_effect=_p):
+        sent = b._type_and_send_parts(b.page, ["สเปรด01"])
+        assert sent == 0
+        assert 450 in pumps
+        with pytest.raises(dm_browser.DmRefused) as exc_info:
+            b._ensure_parts_transmitted(sent, 1, root=b.page)
+    assert exc_info.value.kind == "dm_privacy_blocked"
+    assert exc_info.value.detail == "dm_privacy_blocked"
+    assert "private_user" not in str(exc_info.value)
+
+    # 4. API error captured in NetworkCensus during slice 1 raises closed send_failure_detected immediately.
+    pumps.clear()
+    state["text"] = ""
+    b._clear_send_latches()
+
+    def _api_on_wait(ms: int) -> None:
+        pumps.append(ms)
+        if ms == 450:
+            b.network.note(_Resp("https://www.tiktok.com/im/message/send", 500, None))
+
+    b.page.wait_for_timeout = _api_on_wait
+    with patch.object(dm_browser, "pick", side_effect=_p):
+        sent2 = b._type_and_send_parts(b.page, ["สเปรด01"])
+        assert sent2 == 0
+        with pytest.raises(dm_browser.DmRefused) as exc_api:
+            b._ensure_parts_transmitted(sent2, 1, root=b.page)
+    assert exc_api.value.kind == "send_blocked_by_tiktok"
+    assert exc_api.value.detail == "send_failure_detected"
