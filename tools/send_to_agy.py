@@ -57,7 +57,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from lib import config as org_config  # noqa: E402
-from lib import db, mailbox, mesh, notify  # noqa: E402
+from lib import db, delegation_audit, mailbox, mesh, notify  # noqa: E402
 from lib.config import display_for, is_c_level  # noqa: E402
 from lib.roles import PH_ROLE, c_level_roles  # noqa: E402
 from tools import agent_transport, agy_card_run, agy_resume_queue, live_sessions, mail_wake, ph_brain, send_to_cxo  # noqa: E402
@@ -1625,6 +1625,15 @@ def _deliver_mesh_letter(
     }
 
 
+def _audit_agy_wake_outcome(woke: Any, detail: str = "") -> tuple[str, str]:
+    if woke is True:
+        return "ok", "wake_succeeded"
+    low = (detail or "").lower()
+    if "timeout" in low or "timed out" in low:
+        return "wake_failed", "wake_reload_timeout"
+    return "wake_failed", "wake_failed_other"
+
+
 def send(
     target: str,
     message: str,
@@ -1640,70 +1649,236 @@ def send(
     inbox_root: Path | None = None,
     cto_log_path: Path | None = None,
     agy_bin: str | None = None,
+    task_id: str | None = None,
     env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Queue a letter to `state/inbox/<box>/` and resume the target AGY conversation on its own host."""
-    clean_msg = (message or "").strip()
-    if not clean_msg:
-        raise ValueError("message cannot be empty")
-
-    resolved_from_box, from_role, from_sid = resolve_sender(from_box, env=env)
+    clean_task_id = delegation_audit.validate_task_id(task_id)
     here = current_host(env)
+    resolved_from_box: str | None = None
+    audit_target: str | None = target
+    audit_host: str | None = str(host or here).lower()
+    try:
+        clean_msg = (message or "").strip()
+        if not clean_msg:
+            raise ValueError("message cannot be empty")
 
-    info = resolve_target(
-        target,
-        host=host,
-        sessions_dir=sessions_dir,
-        brains_dir=brains_dir,
-        home_dir=home_dir,
-        env=env,
-    )
-    box = str(info["box"])
-    conv_id = str(info["conversation_id"]).lower()
-    target_host = str(host or info.get("host") or here).lower()
-    target_cwd = str(cwd or info.get("cwd") or HOST_MAP.get(target_host, {}).get("agents_root") or ROOT)
-    target_model = str(model or info.get("model") or agy_card_run.DEFAULT_MODEL)
-    target_mode = str(mode or info.get("mode") or agy_card_run.DEFAULT_MODE)
-    surface = str(info.get("app_vs_cli") or info.get("surface") or "CLI")
-    app_data_dir = info.get("app_data_dir")
+        resolved_from_box, from_role, from_sid = resolve_sender(from_box, env=env)
 
-    to_role, sep, to_sid = box.partition("-")
-    if not sep or not to_sid:
-        to_role, to_sid = "cto", box
+        info = resolve_target(
+            target,
+            host=host,
+            sessions_dir=sessions_dir,
+            brains_dir=brains_dir,
+            home_dir=home_dir,
+            env=env,
+        )
+        box = str(info["box"])
+        audit_target = box
+        conv_id = str(info["conversation_id"]).lower()
+        target_host = str(host or info.get("host") or here).lower()
+        audit_host = target_host
+        target_cwd = str(cwd or info.get("cwd") or HOST_MAP.get(target_host, {}).get("agents_root") or ROOT)
+        target_model = str(model or info.get("model") or agy_card_run.DEFAULT_MODEL)
+        target_mode = str(mode or info.get("mode") or agy_card_run.DEFAULT_MODE)
+        surface = str(info.get("app_vs_cli") or info.get("surface") or "CLI")
+        app_data_dir = info.get("app_data_dir")
 
-    route = route_for(target_host, here=here, env=env)
-    prompt = format_send_prompt(
-        box=box,
-        from_box=resolved_from_box,
-        message=message,
-        from_host=here,
-        target_host=target_host,
-    )
+        to_role, sep, to_sid = box.partition("-")
+        if not sep or not to_sid:
+            to_role, to_sid = "cto", box
 
-    if route == "mesh":
+        route = route_for(target_host, here=here, env=env)
+        prompt = format_send_prompt(
+            box=box,
+            from_box=resolved_from_box,
+            message=message,
+            from_host=here,
+            target_host=target_host,
+        )
+
+        if route == "mesh":
+            _log_cto_event(
+                f"[send_to_agy] {resolved_from_box} ({here}) -> {box} ({target_host} {surface} conv={conv_id}): "
+                f"{' '.join(clean_msg.split())[:120]}",
+                cto_log_path=cto_log_path,
+            )
+            mesh_res = _deliver_mesh_letter(
+                target_host=target_host,
+                to_role=to_role,
+                to_sid=to_sid,
+                from_role=from_role,
+                from_sid=from_sid,
+                from_host=here,
+                message=message,
+                require_agy_box=True,
+                resume_agy=True,
+            )
+            queued = (mesh_res.get("result") or {}).get("queued") is True
+            method = mesh_res.get("method") or (mesh_res.get("result") or {}).get("method")
+            out: dict[str, Any] = {
+                "ok": bool(mesh_res.get("ok") and (mesh_res.get("woke") or queued)),
+                "delivered": bool(mesh_res.get("delivered")),
+                "status": "woke" if mesh_res.get("woke") else ("queued_gui" if queued else "room_idle"),
+                "method": method or ("queued_gui" if queued else None),
+                "box": box,
+                "to_role": to_role,
+                "to_sid": to_sid,
+                "from_box": resolved_from_box,
+                "from_role": from_role,
+                "from_sid": from_sid,
+                "host": target_host,
+                "conversation_id": conv_id,
+                "app_vs_cli": surface,
+                "letter_id": mesh_res.get("letter_id"),
+                "letter_path": None,
+                "woke": mesh_res.get("woke"),
+                "prompt": prompt,
+                "pid": mesh_res.get("result", {}).get("pid"),
+                "remote": True,
+            }
+            if clean_task_id:
+                out["task_id"] = clean_task_id
+            if not out["ok"]:
+                out["error"] = mesh_res.get("error") or mesh_res.get("why") or "room_idle"
+            elif mesh_res.get("why"):
+                out["why"] = mesh_res["why"]
+            if mesh_res.get("woke") is True:
+                audit_outcome, audit_reason = "ok", "wake_succeeded"
+            elif queued:
+                audit_outcome, audit_reason = "wake_held", "wake_held_debounce_or_fyi"
+            else:
+                audit_outcome, audit_reason = _audit_agy_wake_outcome(
+                    False, str(out.get("error") or out.get("why") or "")
+                )
+            delegation_audit.record_attempt(
+                action="send_to_agy",
+                outcome=audit_outcome,
+                reason_code=audit_reason,
+                actor=resolved_from_box,
+                target=box,
+                host=target_host,
+                task_id=clean_task_id,
+                letter_id=str(mesh_res.get("letter_id")) if mesh_res.get("letter_id") is not None else None,
+            )
+            return out
+
+        # 1. Write the letter to local state/inbox/<box>/ (same letter shape as send_to_cxo)
+        chain = [f"{from_role}:{from_sid}", f"{to_role}:{to_sid}"]
+        letter_path = mailbox.send(
+            to_role,
+            to_sid,
+            message,
+            from_role,
+            from_sid,
+            chain=chain,
+            root=inbox_root,
+            **send_to_cxo._envelope_kw(None),
+        )
+
+        # 2. Register/update state/agy-sessions/<box>.json
+        sdir = Path(sessions_dir or agy_card_run.AGY_SESSIONS_DIR)
+        rec = agy_card_run.register_session(
+            box=box,
+            role=to_role,
+            conversation_id=conv_id,
+            model=target_model,
+            mode=target_mode,
+            cwd=target_cwd,
+            sessions_dir=sdir,
+            env={**(os.environ if env is None else env), "ORG_HOST": target_host},
+        )
+        rec["host"] = target_host
+        rec["last_from"] = resolved_from_box
+        rec["last_from_host"] = here
+        if app_data_dir:
+            rec["app_data_dir"] = app_data_dir
+        try:
+            spath = agy_card_run.session_path(box, sessions_dir=sdir)
+            spath.write_text(json.dumps(rec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
+        # 3. Log to CTO event log
         _log_cto_event(
             f"[send_to_agy] {resolved_from_box} ({here}) -> {box} ({target_host} {surface} conv={conv_id}): "
             f"{' '.join(clean_msg.split())[:120]}",
             cto_log_path=cto_log_path,
         )
-        mesh_res = _deliver_mesh_letter(
-            target_host=target_host,
-            to_role=to_role,
-            to_sid=to_sid,
-            from_role=from_role,
-            from_sid=from_sid,
-            from_host=here,
-            message=message,
-            require_agy_box=True,
-            resume_agy=True,
+
+        # 4. Resume the conversation ON ITS OWN HOST (local if target_host == here, else over SSH)
+        pid: int | None = None
+        remote_res: dict[str, Any] | None = None
+        woke_via_app = False
+        if route == "local":
+            if surface == "App" and rec.get("ls_address") and rec.get("csrf_token") and agy_bin is None:
+                wake_res = agy_card_run.wake_session(
+                    box,
+                    sessions_dir=sdir,
+                    inbox_root=inbox_root,
+                )
+                if wake_res.get("ok") and wake_res.get("woke"):
+                    woke_via_app = True
+            if not woke_via_app:
+                fallback_models = ph_brain.select_model_chain(target_model)
+                chosen_model = fallback_models[0] if fallback_models else target_model
+                pid = _spawn_detached_local_agy(
+                    prompt,
+                    box=box,
+                    to_role=to_role,
+                    to_sid=to_sid,
+                    conversation_id=conv_id,
+                    model=chosen_model,
+                    mode=target_mode,
+                    cwd=target_cwd,
+                    add_dirs=rec.get("add_dirs"),
+                    app_data_dir=app_data_dir,
+                    surface=surface,
+                    sessions_dir=sdir,
+                    agy_bin=agy_bin,
+                    env=env,
+                )
+        else:
+            remote_res = _resume_remote_agy(
+                target_host=target_host,
+                box=box,
+                to_role=to_role,
+                to_sid=to_sid,
+                from_box=resolved_from_box,
+                from_role=from_role,
+                from_sid=from_sid,
+                from_host=here,
+                message=message,
+                prompt=prompt,
+                conversation_id=conv_id,
+                model=target_model,
+                mode=target_mode,
+                cwd=target_cwd,
+                surface=surface,
+                app_data_dir=app_data_dir,
+            )
+            pid = remote_res.get("pid") if isinstance(remote_res, dict) else None
+
+        local_woke = bool(woke_via_app or pid or (isinstance(remote_res, dict) and remote_res.get("ok")))
+        local_method = "agentapi" if woke_via_app else ("ssh" if route != "local" else "cli")
+        audit_outcome, audit_reason = _audit_agy_wake_outcome(
+            local_woke, str((remote_res or {}).get("error") or "")
         )
-        queued = (mesh_res.get("result") or {}).get("queued") is True
-        method = mesh_res.get("method") or (mesh_res.get("result") or {}).get("method")
-        out: dict[str, Any] = {
-            "ok": bool(mesh_res.get("ok") and (mesh_res.get("woke") or queued)),
-            "delivered": bool(mesh_res.get("delivered")),
-            "status": "woke" if mesh_res.get("woke") else ("queued_gui" if queued else "room_idle"),
-            "method": method or ("queued_gui" if queued else None),
+        delegation_audit.record_attempt(
+            action="send_to_agy",
+            outcome=audit_outcome,
+            reason_code=audit_reason,
+            actor=resolved_from_box,
+            target=box,
+            host=target_host,
+            task_id=clean_task_id,
+            letter_id=letter_path.stem if isinstance(letter_path, Path) else None,
+        )
+        result: dict[str, Any] = {
+            "ok": True,
+            "status": "woke" if local_woke else "room_idle",
+            "woke": local_woke,
+            "method": local_method,
             "box": box,
             "to_role": to_role,
             "to_sid": to_sid,
@@ -1713,136 +1888,33 @@ def send(
             "host": target_host,
             "conversation_id": conv_id,
             "app_vs_cli": surface,
-            "letter_id": mesh_res.get("letter_id"),
-            "letter_path": None,
-            "woke": mesh_res.get("woke"),
+            "letter_path": str(letter_path),
             "prompt": prompt,
-            "pid": mesh_res.get("result", {}).get("pid"),
-            "remote": True,
+            "pid": pid,
+            "remote": target_host != here,
         }
-        if not out["ok"]:
-            out["error"] = mesh_res.get("error") or mesh_res.get("why") or "room_idle"
-        elif mesh_res.get("why"):
-            out["why"] = mesh_res["why"]
-        return out
-
-    # 1. Write the letter to local state/inbox/<box>/ (same letter shape as send_to_cxo)
-    chain = [f"{from_role}:{from_sid}", f"{to_role}:{to_sid}"]
-    letter_path = mailbox.send(
-        to_role,
-        to_sid,
-        message,
-        from_role,
-        from_sid,
-        chain=chain,
-        root=inbox_root,
-        **send_to_cxo._envelope_kw(None),
-    )
-
-    # 2. Register/update state/agy-sessions/<box>.json
-    sdir = Path(sessions_dir or agy_card_run.AGY_SESSIONS_DIR)
-    rec = agy_card_run.register_session(
-        box=box,
-        role=to_role,
-        conversation_id=conv_id,
-        model=target_model,
-        mode=target_mode,
-        cwd=target_cwd,
-        sessions_dir=sdir,
-        env={**(os.environ if env is None else env), "ORG_HOST": target_host},
-    )
-    rec["host"] = target_host
-    rec["last_from"] = resolved_from_box
-    rec["last_from_host"] = here
-    if app_data_dir:
-        rec["app_data_dir"] = app_data_dir
-    try:
-        spath = agy_card_run.session_path(box, sessions_dir=sdir)
-        spath.write_text(json.dumps(rec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    except OSError:
-        pass
-
-    # 3. Log to CTO event log
-    _log_cto_event(
-        f"[send_to_agy] {resolved_from_box} ({here}) -> {box} ({target_host} {surface} conv={conv_id}): "
-        f"{' '.join(clean_msg.split())[:120]}",
-        cto_log_path=cto_log_path,
-    )
-
-    # 4. Resume the conversation ON ITS OWN HOST (local if target_host == here, else over SSH)
-    pid: int | None = None
-    remote_res: dict[str, Any] | None = None
-    woke_via_app = False
-    if route == "local":
-        if surface == "App" and rec.get("ls_address") and rec.get("csrf_token") and agy_bin is None:
-            wake_res = agy_card_run.wake_session(
-                box,
-                sessions_dir=sdir,
-                inbox_root=inbox_root,
-            )
-            if wake_res.get("ok") and wake_res.get("woke"):
-                woke_via_app = True
-        if not woke_via_app:
-            fallback_models = ph_brain.select_model_chain(target_model)
-            chosen_model = fallback_models[0] if fallback_models else target_model
-            pid = _spawn_detached_local_agy(
-                prompt,
-                box=box,
-                to_role=to_role,
-                to_sid=to_sid,
-                conversation_id=conv_id,
-                model=chosen_model,
-                mode=target_mode,
-                cwd=target_cwd,
-                add_dirs=rec.get("add_dirs"),
-                app_data_dir=app_data_dir,
-                surface=surface,
-                sessions_dir=sdir,
-                agy_bin=agy_bin,
-                env=env,
-            )
-    else:
-        remote_res = _resume_remote_agy(
-            target_host=target_host,
-            box=box,
-            to_role=to_role,
-            to_sid=to_sid,
-            from_box=resolved_from_box,
-            from_role=from_role,
-            from_sid=from_sid,
-            from_host=here,
-            message=message,
-            prompt=prompt,
-            conversation_id=conv_id,
-            model=target_model,
-            mode=target_mode,
-            cwd=target_cwd,
-            surface=surface,
-            app_data_dir=app_data_dir,
+        if clean_task_id:
+            result["task_id"] = clean_task_id
+        return result
+    except Exception as exc:
+        if isinstance(exc, TargetNotFoundError):
+            outcome, reason = "refused", "target_not_found"
+        elif isinstance(exc, PermissionError):
+            outcome, reason = "refused", "unauthorized_hop_or_owner"
+        elif isinstance(exc, ValueError):
+            outcome, reason = "refused", delegation_audit.classify_exception_reason(exc)
+        else:
+            outcome, reason = "error", delegation_audit.classify_exception_reason(exc)
+        delegation_audit.record_attempt(
+            action="send_to_agy",
+            outcome=outcome,
+            reason_code=reason,
+            actor=resolved_from_box or from_box,
+            target=audit_target,
+            host=audit_host,
+            task_id=clean_task_id,
         )
-        pid = remote_res.get("pid") if isinstance(remote_res, dict) else None
-
-    local_woke = bool(woke_via_app or pid or (isinstance(remote_res, dict) and remote_res.get("ok")))
-    local_method = "agentapi" if woke_via_app else ("ssh" if route != "local" else "cli")
-    return {
-        "ok": True,
-        "status": "woke" if local_woke else "room_idle",
-        "woke": local_woke,
-        "method": local_method,
-        "box": box,
-        "to_role": to_role,
-        "to_sid": to_sid,
-        "from_box": resolved_from_box,
-        "from_role": from_role,
-        "from_sid": from_sid,
-        "host": target_host,
-        "conversation_id": conv_id,
-        "app_vs_cli": surface,
-        "letter_path": str(letter_path),
-        "prompt": prompt,
-        "pid": pid,
-        "remote": target_host != here,
-    }
+        raise
 
 
 def _claude_box_live_locally(role: str, sid: str, *, locks_dir: Path | None = None) -> bool:
@@ -1905,186 +1977,263 @@ def reply_to_claude(
     locks_dir: Path | None = None,
     inbox_root: Path | None = None,
     cto_log_path: Path | None = None,
+    task_id: str | None = None,
     env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """AGY -> Claude reply route across `contabo`, `mac`, and `winbox`."""
-    clean_msg = (message or "").strip()
-    if not clean_msg:
-        raise ValueError("reply message cannot be empty")
-
+    clean_task_id = delegation_audit.validate_task_id(task_id)
     env_map = os.environ if env is None else env
-    if from_box and from_box.strip():
-        resolved_from_box, from_role, from_sid = resolve_sender(from_box, env=env_map)
-    else:
-        conv_id = agy_card_run.detect_conversation_id(env=env_map)
-        if conv_id:
-            resolved_from_box, from_role, from_sid, _ = agy_card_run.resolve_identity(
-                conversation_id=conv_id,
-                env=env_map,
-            )
-            # If a registered session exists for conv_id in sessions_dir, use its box
-            sdir = Path(sessions_dir or agy_card_run.AGY_SESSIONS_DIR)
-            if sdir.is_dir() and not sdir.is_symlink():
-                for f in sorted(sdir.glob("*.json")):
-                    if f.is_symlink():
-                        continue
-                    with contextlib.suppress(OSError, ValueError):
-                        data = json.loads(f.read_text(encoding="utf-8"))
-                        if isinstance(data, dict) and str(data.get("conversation_id") or "").lower() == conv_id.lower():
-                            resolved_from_box = str(data.get("box") or f.stem)
-                            r_p, _, s_p = resolved_from_box.partition("-")
-                            from_role = str(data.get("role") or r_p or "cto")
-                            from_sid = str(data.get("session_id") or s_p or f"agy-{conv_id[:8]}")
-                            break
-        else:
-            resolved_from_box, from_role, from_sid = resolve_sender(None, env=env_map)
-
-    clean_target = (target_box or "").strip()
-    if not clean_target:
-        raise ValueError("target Claude session (<role>-<sid> or <role>) cannot be empty")
-
-    if "-" in clean_target:
-        r_part, _, s_part = clean_target.partition("-")
-        to_role = send_to_cxo.resolve_target_role(r_part.strip().lower())
-        to_sid = s_part.strip()
-    else:
-        to_role = send_to_cxo.resolve_target_role(clean_target.lower())
-        ldir = Path(locks_dir or send_to_cxo.LOCKS_DIR)
-        to_sid = agent_transport._active_session_id(to_role, ldir) or "fresh"
-
-    to_box = f"{to_role}-{to_sid}"
     here = current_host(env_map)
-    target_host = _resolve_claude_target_host(
-        to_role,
-        to_sid,
-        explicit_host=host,
-        from_box=resolved_from_box,
-        sessions_dir=sessions_dir,
-        locks_dir=locks_dir,
-        env=env_map,
-    )
+    resolved_from_box: str | None = from_box
+    audit_target: str | None = target_box
+    audit_host: str | None = str(host or here).lower()
+    try:
+        clean_msg = (message or "").strip()
+        if not clean_msg:
+            raise ValueError("reply message cannot be empty")
 
-    _log_cto_event(
-        f"[send_to_agy:reply] {resolved_from_box} ({here}) -> {to_box} ({target_host}): "
-        f"{' '.join(clean_msg.split())[:120]}",
-        cto_log_path=cto_log_path,
-    )
+        if from_box and from_box.strip():
+            resolved_from_box, from_role, from_sid = resolve_sender(from_box, env=env_map)
+        else:
+            conv_id = agy_card_run.detect_conversation_id(env=env_map)
+            if conv_id:
+                resolved_from_box, from_role, from_sid, _ = agy_card_run.resolve_identity(
+                    conversation_id=conv_id,
+                    env=env_map,
+                )
+                sdir = Path(sessions_dir or agy_card_run.AGY_SESSIONS_DIR)
+                if sdir.is_dir() and not sdir.is_symlink():
+                    for f in sorted(sdir.glob("*.json")):
+                        if f.is_symlink():
+                            continue
+                        with contextlib.suppress(OSError, ValueError):
+                            data = json.loads(f.read_text(encoding="utf-8"))
+                            if isinstance(data, dict) and str(data.get("conversation_id") or "").lower() == conv_id.lower():
+                                resolved_from_box = str(data.get("box") or f.stem)
+                                r_p, _, s_p = resolved_from_box.partition("-")
+                                from_role = str(data.get("role") or r_p or "cto")
+                                from_sid = str(data.get("session_id") or s_p or f"agy-{conv_id[:8]}")
+                                break
+            else:
+                resolved_from_box, from_role, from_sid = resolve_sender(None, env=env_map)
 
-    route = route_for(target_host, here=here, env=env_map)
-    if route == "local":
-        explicit_ext = bool(re.fullmatch(r"(?:codex-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|agy-[0-9a-f]{8})", to_sid, re.IGNORECASE))
-        if not explicit_ext and not _claude_box_live_locally(to_role, to_sid, locks_dir=locks_dir):
+        clean_target = (target_box or "").strip()
+        if not clean_target:
+            raise ValueError("target Claude session (<role>-<sid> or <role>) cannot be empty")
+
+        if "-" in clean_target:
+            r_part, _, s_part = clean_target.partition("-")
+            to_role = send_to_cxo.resolve_target_role(r_part.strip().lower())
+            to_sid = s_part.strip()
+        else:
+            to_role = send_to_cxo.resolve_target_role(clean_target.lower())
             ldir = Path(locks_dir or send_to_cxo.LOCKS_DIR)
-            active_sid = agent_transport._active_session_id(to_role, ldir)
-            if active_sid and active_sid != to_sid and _claude_box_live_locally(to_role, active_sid, locks_dir=ldir):
-                to_sid = active_sid
-                to_box = f"{to_role}-{to_sid}"
-        chain = [f"{from_role}:{from_sid}", f"{to_role}:{to_sid}"]
-        letter_path = mailbox.send(
+            to_sid = agent_transport._active_session_id(to_role, ldir) or "fresh"
+
+        to_box = f"{to_role}-{to_sid}"
+        audit_target = to_box
+        target_host = _resolve_claude_target_host(
             to_role,
             to_sid,
-            message,
-            from_role,
-            from_sid,
-            chain=chain,
-            root=inbox_root,
-            **send_to_cxo._envelope_kw(None),
+            explicit_host=host,
+            from_box=resolved_from_box,
+            sessions_dir=sessions_dir,
+            locks_dir=locks_dir,
+            env=env_map,
         )
-        wake_res = mail_wake.wake(to_box, label=resolved_from_box)
-        return {
+        audit_host = target_host
+
+        _log_cto_event(
+            f"[send_to_agy:reply] {resolved_from_box} ({here}) -> {to_box} ({target_host}): "
+            f"{' '.join(clean_msg.split())[:120]}",
+            cto_log_path=cto_log_path,
+        )
+
+        route = route_for(target_host, here=here, env=env_map)
+        if route == "local":
+            explicit_ext = bool(re.fullmatch(r"(?:codex-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|agy-[0-9a-f]{8})", to_sid, re.IGNORECASE))
+            if not explicit_ext and not _claude_box_live_locally(to_role, to_sid, locks_dir=locks_dir):
+                ldir = Path(locks_dir or send_to_cxo.LOCKS_DIR)
+                active_sid = agent_transport._active_session_id(to_role, ldir)
+                if active_sid and active_sid != to_sid and _claude_box_live_locally(to_role, active_sid, locks_dir=ldir):
+                    to_sid = active_sid
+                    to_box = f"{to_role}-{to_sid}"
+                    audit_target = to_box
+            chain = [f"{from_role}:{from_sid}", f"{to_role}:{to_sid}"]
+            letter_path = mailbox.send(
+                to_role,
+                to_sid,
+                message,
+                from_role,
+                from_sid,
+                chain=chain,
+                root=inbox_root,
+                **send_to_cxo._envelope_kw(None),
+            )
+            wake_res = mail_wake.wake(to_box, label=resolved_from_box)
+            audit_outcome, audit_reason = _audit_agy_wake_outcome(
+                wake_res.get("woke") if isinstance(wake_res, dict) else False,
+                str((wake_res or {}).get("reason") or (wake_res or {}).get("why") or ""),
+            )
+            delegation_audit.record_attempt(
+                action="send_to_agy_reply",
+                outcome=audit_outcome,
+                reason_code=audit_reason,
+                actor=resolved_from_box,
+                target=to_box,
+                host=target_host,
+                task_id=clean_task_id,
+                letter_id=letter_path.stem if isinstance(letter_path, Path) else None,
+            )
+            out_local: dict[str, Any] = {
+                "ok": True,
+                "from_box": resolved_from_box,
+                "to_box": to_box,
+                "host": target_host,
+                "remote": False,
+                "letter_path": str(letter_path),
+                "wake": wake_res,
+            }
+            if clean_task_id:
+                out_local["task_id"] = clean_task_id
+            return out_local
+
+        if route == "mesh":
+            mesh_res = _deliver_mesh_letter(
+                target_host=target_host,
+                to_role=to_role,
+                to_sid=to_sid,
+                from_role=from_role,
+                from_sid=from_sid,
+                from_host=here,
+                message=message,
+                require_agy_box=False,
+            )
+            delivered_to = str((mesh_res.get("result") or {}).get("to") or to_box)
+            out: dict[str, Any] = {
+                "ok": bool(mesh_res.get("ok")),
+                "from_box": resolved_from_box,
+                "to_box": delivered_to,
+                "host": target_host,
+                "remote": True,
+                "letter_id": mesh_res.get("letter_id"),
+                "wake": {"woke": mesh_res.get("woke"), "why": mesh_res.get("why")},
+            }
+            if clean_task_id:
+                out["task_id"] = clean_task_id
+            if not out["ok"]:
+                out["error"] = mesh_res.get("error") or "deliver_letter refused"
+                audit_outcome, audit_reason = "refused", "transport_error"
+            else:
+                audit_outcome, audit_reason = _audit_agy_wake_outcome(
+                    mesh_res.get("woke"), str(mesh_res.get("why") or "")
+                )
+            delegation_audit.record_attempt(
+                action="send_to_agy_reply",
+                outcome=audit_outcome,
+                reason_code=audit_reason,
+                actor=resolved_from_box,
+                target=delivered_to,
+                host=target_host,
+                task_id=clean_task_id,
+                letter_id=str(mesh_res.get("letter_id")) if mesh_res.get("letter_id") is not None else None,
+            )
+            return out
+
+        cfg = HOST_MAP.get(target_host)
+        if not cfg:
+            raise ValueError(f"unknown target host {target_host!r}")
+        payload = {
+            "to_role": to_role,
+            "to_sid": to_sid,
+            "from_role": from_role,
+            "from_sid": from_sid,
+            "from_box": resolved_from_box,
+            "message": message,
+        }
+        b64_payload = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
+        cmd = [
+            "ssh",
+            "-o",
+            "ConnectTimeout=6",
+            "-o",
+            "BatchMode=yes",
+            str(cfg["ssh"]),
+            str(cfg["python"]),
+            "-",
+            "reply",
+            "--to",
+            to_box,
+            "--from",
+            resolved_from_box,
+            "--b64",
+            b64_payload,
+        ]
+        proc = subprocess.run(
+            cmd,
+            input=_REMOTE_AGY_PY,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()[:400]
+            raise RuntimeError(f"remote reply to {to_box} on {target_host} ({cfg['ssh']}) failed: {detail}")
+
+        wake_res = {}
+        delivered_box = to_box
+        out_lines = [ln for ln in (proc.stdout or "").splitlines() if ln.strip()]
+        if out_lines:
+            with contextlib.suppress(ValueError):
+                parsed = json.loads(out_lines[-1])
+                if isinstance(parsed, dict):
+                    wake_res = parsed.get("wake") or {}
+                    if isinstance(parsed.get("to_box"), str) and parsed["to_box"].strip():
+                        delivered_box = parsed["to_box"].strip()
+
+        audit_outcome, audit_reason = _audit_agy_wake_outcome(
+            wake_res.get("woke") if isinstance(wake_res, dict) else False,
+            str((wake_res or {}).get("reason") or (wake_res or {}).get("why") or ""),
+        )
+        delegation_audit.record_attempt(
+            action="send_to_agy_reply",
+            outcome=audit_outcome,
+            reason_code=audit_reason,
+            actor=resolved_from_box,
+            target=delivered_box,
+            host=target_host,
+            task_id=clean_task_id,
+        )
+        out_ssh: dict[str, Any] = {
             "ok": True,
             "from_box": resolved_from_box,
-            "to_box": to_box,
-            "host": target_host,
-            "remote": False,
-            "letter_path": str(letter_path),
-            "wake": wake_res,
-        }
-
-    if route == "mesh":
-        mesh_res = _deliver_mesh_letter(
-            target_host=target_host,
-            to_role=to_role,
-            to_sid=to_sid,
-            from_role=from_role,
-            from_sid=from_sid,
-            from_host=here,
-            message=message,
-            require_agy_box=False,
-        )
-        delivered_to = str((mesh_res.get("result") or {}).get("to") or to_box)
-        out: dict[str, Any] = {
-            "ok": bool(mesh_res.get("ok")),
-            "from_box": resolved_from_box,
-            "to_box": delivered_to,
+            "to_box": delivered_box,
             "host": target_host,
             "remote": True,
-            "letter_id": mesh_res.get("letter_id"),
-            "wake": {"woke": mesh_res.get("woke"), "why": mesh_res.get("why")},
+            "wake": wake_res,
         }
-        if not out["ok"]:
-            out["error"] = mesh_res.get("error") or "deliver_letter refused"
-        return out
-
-    cfg = HOST_MAP.get(target_host)
-    if not cfg:
-        raise ValueError(f"unknown target host {target_host!r}")
-    payload = {
-        "to_role": to_role,
-        "to_sid": to_sid,
-        "from_role": from_role,
-        "from_sid": from_sid,
-        "from_box": resolved_from_box,
-        "message": message,
-    }
-    b64_payload = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
-    cmd = [
-        "ssh",
-        "-o",
-        "ConnectTimeout=6",
-        "-o",
-        "BatchMode=yes",
-        str(cfg["ssh"]),
-        str(cfg["python"]),
-        "-",
-        "reply",
-        "--to",
-        to_box,
-        "--from",
-        resolved_from_box,
-        "--b64",
-        b64_payload,
-    ]
-    proc = subprocess.run(
-        cmd,
-        input=_REMOTE_AGY_PY,
-        capture_output=True,
-        text=True,
-        timeout=20,
-    )
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()[:400]
-        raise RuntimeError(f"remote reply to {to_box} on {target_host} ({cfg['ssh']}) failed: {detail}")
-
-    wake_res = {}
-    delivered_box = to_box
-    out_lines = [ln for ln in (proc.stdout or "").splitlines() if ln.strip()]
-    if out_lines:
-        with contextlib.suppress(ValueError):
-            parsed = json.loads(out_lines[-1])
-            if isinstance(parsed, dict):
-                wake_res = parsed.get("wake") or {}
-                if isinstance(parsed.get("to_box"), str) and parsed["to_box"].strip():
-                    delivered_box = parsed["to_box"].strip()
-
-    return {
-        "ok": True,
-        "from_box": resolved_from_box,
-        "to_box": delivered_box,
-        "host": target_host,
-        "remote": True,
-        "wake": wake_res,
-    }
+        if clean_task_id:
+            out_ssh["task_id"] = clean_task_id
+        return out_ssh
+    except Exception as exc:
+        if isinstance(exc, TargetNotFoundError):
+            outcome, reason = "refused", "target_not_found"
+        elif isinstance(exc, PermissionError):
+            outcome, reason = "refused", "unauthorized_hop_or_owner"
+        elif isinstance(exc, ValueError):
+            outcome, reason = "refused", delegation_audit.classify_exception_reason(exc)
+        else:
+            outcome, reason = "error", delegation_audit.classify_exception_reason(exc)
+        delegation_audit.record_attempt(
+            action="send_to_agy_reply",
+            outcome=outcome,
+            reason_code=reason,
+            actor=resolved_from_box or from_box,
+            target=audit_target,
+            host=audit_host,
+            task_id=clean_task_id,
+        )
+        raise
 
 
 def format_live_agy_line(conv: dict[str, Any]) -> str:
@@ -2244,6 +2393,7 @@ def main(argv: list[str] | None = None) -> int:
     p_send.add_argument("--model", help="AGY model override")
     p_send.add_argument("--mode", help="AGY mode override")
     p_send.add_argument("--cwd", help="Working directory override")
+    p_send.add_argument("--task-id", help="Optional closed task/order/PR id for audit log")
     p_send.add_argument("--json", action="store_true")
 
     p_reply = sub.add_parser(
@@ -2254,6 +2404,7 @@ def main(argv: list[str] | None = None) -> int:
     p_reply.add_argument("message", help="Reply message body")
     p_reply.add_argument("--from", dest="from_box", help="AGY sender box <role>-<sid>")
     p_reply.add_argument("--host", choices=HOSTS, help="Explicit target Claude host override")
+    p_reply.add_argument("--task-id", help="Optional closed task/order/PR id for audit log")
     p_reply.add_argument("--json", action="store_true")
 
     args = parser.parse_args(argv)
@@ -2273,6 +2424,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "send":
+            try:
+                clean_task_id = delegation_audit.validate_task_id(args.task_id)
+            except ValueError as exc:
+                print(str(exc), file=sys.stderr)
+                return 1
             res = send(
                 args.target,
                 args.message,
@@ -2281,6 +2437,7 @@ def main(argv: list[str] | None = None) -> int:
                 model=args.model,
                 mode=args.mode,
                 cwd=args.cwd,
+                task_id=clean_task_id,
             )
             if args.json:
                 print(json.dumps(res, indent=2, ensure_ascii=False))
@@ -2297,11 +2454,17 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "reply":
+            try:
+                clean_task_id = delegation_audit.validate_task_id(args.task_id)
+            except ValueError as exc:
+                print(str(exc), file=sys.stderr)
+                return 1
             res = reply_to_claude(
                 args.to_box,
                 args.message,
                 from_box=args.from_box,
                 host=args.host,
+                task_id=clean_task_id,
             )
             if args.json:
                 print(json.dumps(res, indent=2, ensure_ascii=False))

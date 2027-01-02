@@ -597,80 +597,141 @@ def ready_schedule(kind=None, due=None, cadence=None):
     return {"kind": kind, "due_at": due_at, "cadence_h": cadence}
 
 
+def _record_spawn_audit(
+    action: str,
+    outcome: str,
+    reason_code: str,
+    *,
+    actor: str | None = None,
+    target: str | None = None,
+    host: str | None = None,
+    task_id: str | None = None,
+    project: str | None = None,
+) -> None:
+    from lib import config, delegation_audit  # noqa: PLC0415
+
+    delegation_audit.record_attempt(
+        action=action,
+        outcome=outcome,
+        reason_code=reason_code,
+        actor=actor,
+        target=target,
+        host=host or config.self_host(),
+        task_id=delegation_audit.extract_safe_task_id(task_id, project),
+    )
+
+
 def spawn(project: str, brief: str = "", *, dry_run: bool = False,
           card: list[str] | None = None, tier: str | None = None,
           kind=None, due=None, cadence=None, host: str | None = None,
-          runner: str = "tmux") -> dict:
+          runner: str = "tmux", task_id: str | None = None) -> dict:
     """`card`: the argv of a Run Inbox card run (M13b); project and brief must be
     the ones in it."""
+    from lib import config, delegation_audit, router
     from lib.portfolio import TIERS
-    if runner not in ("tmux", "paseo"):
-        raise Refused(f"unknown runner {runner!r}")
-    if runner == "paseo" and (card is not None or os.name == "nt"):
-        raise Refused("--runner paseo starts a Project Head on this Mac or Linux host only, not by card")
-    schedule = ready_schedule(kind, due, cadence)
-    if tier is not None and tier not in TIERS:
-        raise Refused(f"unknown tier {tier!r}")
-    from lib import config, router
-    if card is None and (host is not None or router.enabled()):
-        lane, sid = _caller()
-        pick = pick_ph_host(project, host)
-        if pick.host is None:
-            raise Refused(pick.line)
-        if pick.host != config.self_host():
-            if runner == "paseo" and _paseo_host_refusal(pick.host):
-                raise Refused(_paseo_host_refusal(pick.host))
-            call = {"host": pick.host, "verb": "spawn_ph",
-                    "args": [lane, sid, project] + (["paseo"] if runner == "paseo" else [])}
-            if dry_run:
-                return {**call, **schedule, "tier": tier, "dry_run": True}
-            reply = _dispatch_ph(pick.host, lane, sid, project, runner)
-            if not reply.get("ok"):
-                raise Refused(f"PH spawn on {pick.host} was refused: "
-                              f"{reply.get('error') or reply.get('reason') or reply}")
-            plan = {**reply["result"], **schedule, "tier": tier, "lane": lane}
-            _register_project(plan)
-            return {**plan, "host": pick.host, "brief_to_send": brief,
-                    "next_step": "Send the brief to the PH, as for spawn_ph mesh."}
-    if card is not None:
-        a = parse_card_args(card)
-        if (a["project"], a["brief"]) != (project, brief):
-            raise Refused("the project and brief must be the card's")
-        if (a["kind"], a["due"], a["cadence"]) != (kind, due, str(cadence) if cadence is not None else None):
-            raise Refused("the schedule must be the card's")
-    if dry_run:
-        return {**_plan(project, brief, card), **schedule, "tier": tier, "dry_run": True,
-                **({"runner": runner} if runner != "tmux" else {})}
-
-    if runner == "paseo":
-        return _spawn_paseo(project, brief, tier, schedule)
-    from tools import tmux_session
-
-    with _claim_lock(LOCKS_DIR):
-        plan = _plan(project, brief, card)
-        plan["tier"] = tier
-        plan.update(schedule)
-        if card is not None:
-            use_nonce(parse_card_args(card)["nonce"])
-        name = plan["tmux_session"]
-        # The registry row is the hub's: a local spawn opens or binds it (a mesh spawn's
-        # node has no hub route). A caller-supplied tier line cannot disagree with it.
-        tier = _register_project(plan)
-        brief_text = brief or f"(no brief given — ask {plan['owner']} for one)\n"
-        brief_text = f"tier: {tier}\n" + re.sub(r"(?m)^tier:.*\n?", "", brief_text)
-        _write_claim(plan, brief_text)
-    cmd = plan.pop("command")
+    caller_actor: str | None = None
+    target_host: str | None = host or config.self_host()
     try:
-        if os.name == "nt":
-            _launch_windows(name, plan)
-            return {**plan, "window": "windows-terminal"}
-        tmux_session.create(name, ROOT, cmd)
-    except Exception as e:  # noqa: BLE001
-        _drop_claim(name)
-        if isinstance(e, Refused):
-            raise
-        raise Refused(f"{'window' if os.name == 'nt' else 'tmux'} spawn failed: {e}") from e
-    return {**plan, "mcp_screen_dismissed": dismiss_mcp_screen(name)}
+        if runner not in ("tmux", "paseo"):
+            raise Refused(f"unknown runner {runner!r}")
+        if runner == "paseo" and (card is not None or os.name == "nt"):
+            raise Refused("--runner paseo starts a Project Head on this Mac or Linux host only, not by card")
+        schedule = ready_schedule(kind, due, cadence)
+        if tier is not None and tier not in TIERS:
+            raise Refused(f"unknown tier {tier!r}")
+        if card is None and (host is not None or router.enabled()):
+            lane, sid = _caller()
+            caller_actor = f"{lane}-{sid}"
+            pick = pick_ph_host(project, host)
+            if pick.host is None:
+                raise Refused(pick.line)
+            target_host = pick.host
+            if pick.host != config.self_host():
+                if runner == "paseo" and _paseo_host_refusal(pick.host):
+                    raise Refused(_paseo_host_refusal(pick.host))
+                call = {"host": pick.host, "verb": "spawn_ph",
+                        "args": [lane, sid, project] + (["paseo"] if runner == "paseo" else [])}
+                if dry_run:
+                    return {**call, **schedule, "tier": tier, "dry_run": True}
+                reply = _dispatch_ph(pick.host, lane, sid, project, runner)
+                if not reply.get("ok"):
+                    raise Refused(f"PH spawn on {pick.host} was refused: "
+                                  f"{reply.get('error') or reply.get('reason') or reply}")
+                plan = {**reply["result"], **schedule, "tier": tier, "lane": lane}
+                _register_project(plan)
+                remote_sid = str(plan.get("session_id") or "").strip()
+                _record_spawn_audit(
+                    "spawn_ph", "ok", "none",
+                    actor=caller_actor,
+                    target=f"project_head-{remote_sid}" if remote_sid else project,
+                    host=pick.host, task_id=task_id, project=project,
+                )
+                return {**plan, "host": pick.host, "brief_to_send": brief,
+                        "next_step": "Send the brief to the PH, as for spawn_ph mesh."}
+        if card is not None:
+            a = parse_card_args(card)
+            if (a["project"], a["brief"]) != (project, brief):
+                raise Refused("the project and brief must be the card's")
+            if (a["kind"], a["due"], a["cadence"]) != (kind, due, str(cadence) if cadence is not None else None):
+                raise Refused("the schedule must be the card's")
+        if dry_run:
+            return {**_plan(project, brief, card), **schedule, "tier": tier, "dry_run": True,
+                    **({"runner": runner} if runner != "tmux" else {})}
+
+        if runner == "paseo":
+            res = _spawn_paseo(project, brief, tier, schedule)
+            res_sid = str(res.get("session_id") or "").strip()
+            _record_spawn_audit(
+                "spawn_ph", "ok", "none",
+                actor=caller_actor or str(res.get("owner") or "") or None,
+                target=f"project_head-{res_sid}" if res_sid else project,
+                host=target_host, task_id=task_id, project=project,
+            )
+            return res
+        from tools import tmux_session
+
+        with _claim_lock(LOCKS_DIR):
+            plan = _plan(project, brief, card)
+            plan["tier"] = tier
+            plan.update(schedule)
+            if card is not None:
+                use_nonce(parse_card_args(card)["nonce"])
+            name = plan["tmux_session"]
+            # The registry row is the hub's: a local spawn opens or binds it (a mesh spawn's
+            # node has no hub route). A caller-supplied tier line cannot disagree with it.
+            tier = _register_project(plan)
+            brief_text = brief or f"(no brief given — ask {plan['owner']} for one)\n"
+            brief_text = f"tier: {tier}\n" + re.sub(r"(?m)^tier:.*\n?", "", brief_text)
+            _write_claim(plan, brief_text)
+        cmd = plan.pop("command")
+        try:
+            if os.name == "nt":
+                _launch_windows(name, plan)
+                out = {**plan, "window": "windows-terminal"}
+            else:
+                tmux_session.create(name, ROOT, cmd)
+                out = {**plan, "mcp_screen_dismissed": dismiss_mcp_screen(name)}
+        except Exception as e:  # noqa: BLE001
+            _drop_claim(name)
+            if isinstance(e, Refused):
+                raise
+            raise Refused(f"{'window' if os.name == 'nt' else 'tmux'} spawn failed: {e}") from e
+        res_sid = str(out.get("session_id") or "").strip()
+        _record_spawn_audit(
+            "spawn_ph", "ok", "none",
+            actor=caller_actor or str(out.get("owner") or "") or None,
+            target=f"project_head-{res_sid}" if res_sid else project,
+            host=target_host, task_id=task_id, project=project,
+        )
+        return out
+    except (Refused, PermissionError, ValueError) as exc:
+        if not dry_run:
+            _record_spawn_audit(
+                "spawn_ph", "refused", delegation_audit.classify_exception_reason(exc),
+                actor=caller_actor, target=project, host=target_host,
+                task_id=task_id, project=project,
+            )
+        raise
 
 
 def _spawn_paseo(project: str, brief: str, tier: str | None, schedule: dict) -> dict:
@@ -1030,20 +1091,38 @@ def _card_main(argv: list[str]) -> int:
     ap.add_argument("--project", required=True)
     ap.add_argument("--brief", default="", help=f"one line, at most {CARD_BRIEF_MAX} characters")
     ap.add_argument("--sha", default=None, help="pushed Agents-Core commit (default: origin/main)")
+    ap.add_argument("--task-id", default=None, help="optional closed task/order/PR id for audit log")
     ap.add_argument("--send", action="store_true", help="raise the card (default: print it)")
     args = ap.parse_args(argv)
     sha = args.sha or _git("rev-parse", "origin/main")
+    actor: str | None = None
     try:
-        _caller()       # only a C-level that may start a session raises one
+        lane, sid = _caller()       # only a C-level that may start a session raises one
+        actor = f"{lane}-{sid}"
         cmd = card_command(args.host, args.project, args.brief, sha,
                            kind=args.kind, due=args.due, cadence=args.cadence)
     except Refused as e:
+        if args.send:
+            from lib import delegation_audit  # noqa: PLC0415
+            _record_spawn_audit(
+                "spawn_ph_card", "refused", delegation_audit.classify_exception_reason(e),
+                actor=actor, target=args.project, host=args.host,
+                task_id=args.task_id, project=args.project,
+            )
         print(f"spawn-ph card: {e}", file=sys.stderr)
         return 1
     if not args.send:
         print(shlex.join(cmd))
         return 0
-    return subprocess.run(cmd).returncode
+    rc = subprocess.run(cmd).returncode
+    _record_spawn_audit(
+        "spawn_ph_card",
+        "ok" if rc == 0 else "error",
+        "none" if rc == 0 else "transport_error",
+        actor=actor, target=args.project, host=args.host,
+        task_id=args.task_id, project=args.project,
+    )
+    return rc
 
 
 def _mesh_main(argv: list[str]) -> int:
@@ -1053,13 +1132,16 @@ def _mesh_main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="python -m tools.spawn_ph mesh")
     ap.add_argument("--host", required=True, choices=MESH_HOSTS)
     ap.add_argument("--project", required=True)
+    ap.add_argument("--task-id", default=None, help="optional closed task/order/PR id for audit log")
     ap.add_argument("--dry-run", action="store_true",
                     help="print the dispatch that would be sent and send nothing")
     ap.add_argument("--runner", choices=("tmux", "paseo"), default="tmux",
                     help="paseo: start it in the Mac's Paseo daemon (scripts/paseo/ORG-ADAPTER.md)")
     args = ap.parse_args(argv)
+    actor: str | None = None
     try:
         lane, sid = _caller()
+        actor = f"{lane}-{sid}"
         why = roles.ph_lane_refusal(lane) or roles.ph_project_refusal(args.project)
         if not why and not _SID_RE.fullmatch(sid):
             why = f"owner session id {sid!r} is not 8 lowercase hex characters, which the mesh verb requires"
@@ -1079,8 +1161,26 @@ def _mesh_main(argv: list[str]) -> int:
             return 0
         reply = _dispatch_ph(args.host, lane, sid, args.project, args.runner)
     except Refused as e:
+        if not args.dry_run:
+            from lib import delegation_audit  # noqa: PLC0415
+            _record_spawn_audit(
+                "spawn_ph_mesh", "refused", delegation_audit.classify_exception_reason(e),
+                actor=actor, target=args.project, host=args.host,
+                task_id=args.task_id, project=args.project,
+            )
         print(f"spawn-ph mesh: {e}", file=sys.stderr)
         return 1
+    remote_sid = str(((reply.get("result") or {}).get("session_id")) or "").strip() if isinstance(reply, dict) else ""
+    _record_spawn_audit(
+        "spawn_ph_mesh",
+        "ok" if reply.get("ok") else "refused",
+        "none" if reply.get("ok") else "transport_error",
+        actor=actor,
+        target=f"project_head-{remote_sid}" if remote_sid else args.project,
+        host=args.host,
+        task_id=args.task_id,
+        project=args.project,
+    )
     print(json.dumps(reply, ensure_ascii=False))
     return 0 if reply.get("ok") else 1
 def resume_command(sid: str, lane: str, project: str, owner: str) -> str:
@@ -1203,6 +1303,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--from-card", default=None,
                     help="run by a Run Inbox card: the card's requester is the owner (M13b)")
     ap.add_argument("--sha", default=None, help="with --from-card: the card's commit")
+    ap.add_argument("--task-id", default=None, help="optional closed task/order/PR id for audit log")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--runner", choices=("tmux", "paseo"), default="tmux",
                     help="paseo: start it in this host's Paseo daemon (scripts/paseo/ORG-ADAPTER.md)")
@@ -1232,6 +1333,7 @@ def main(argv: list[str] | None = None) -> int:
             parse_card_args(card)
         print(json.dumps(spawn(args.project, brief, dry_run=args.dry_run, card=card, tier=args.tier,
                                kind=args.kind, due=args.due, cadence=args.cadence, host=args.host,
+                               task_id=args.task_id,
                                **({"runner": args.runner} if args.runner != "tmux" else {})),
                          ensure_ascii=False, default=str))
     except Refused as e:
