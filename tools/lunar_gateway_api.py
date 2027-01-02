@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import argparse
 import base64
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import functools
 import hashlib
 import hmac
@@ -321,10 +321,33 @@ def _xm_lookup_tier1_api(
     account_id: str,
     *,
     env: Mapping[str, str] | None = None,
-    timeout_s: float = 8.0,
+    timeout_s: float = 25.0,
 ) -> dict[str, Any] | None:
     """Tier-1 (<1s, 24/7, Read-Only) XM Partner lookup via ClaudeFlow localhost Partner API or direct XM API."""
     eff_env = os.environ if env is None else env
+    now_utc = datetime.now(timezone.utc)
+    today_str = now_utc.strftime("%Y-%m-%d")
+    from_31d_str = (now_utc - timedelta(days=30)).strftime("%Y-%m-%d")
+    now_no_z = now_utc.strftime("%Y-%m-%dT%H:%M:%S")
+
+    def _fetch_json(url: str, bearer: str, timeout: float) -> Any | None:
+        req = urllib.request.Request(
+            url,
+            headers={"Authorization": f"Bearer {bearer}", "Accept": "application/json"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if resp.status == 200:
+                    return json.loads(resp.read().decode("utf-8"))
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+            return None
+        return None
+
+    def _extract_rows(raw: Any) -> list[Any] | None:
+        rows = raw if isinstance(raw, list) else (raw.get("data") if isinstance(raw, dict) else None)
+        return rows if isinstance(rows, list) else None
+
     sompong_key = (
         eff_env.get("SOMPONG_INTERNAL_KEY")
         or eff_env.get("SOMPONG_INTERNAL_BEARER")
@@ -332,39 +355,77 @@ def _xm_lookup_tier1_api(
     ).strip()
     partner_base = (eff_env.get("LUNAR_PARTNER_API_URL") or "http://127.0.0.1:3011").strip().rstrip("/")
     if sompong_key:
-        qs = urlencode({"broker": "xm", "account": account_id})
-        req = urllib.request.Request(
-            f"{partner_base}/internal/sompong/partner/lookup?{qs}",
-            headers={"Authorization": f"Bearer {sompong_key}", "Accept": "application/json"},
-            method="GET",
+        # Step A1: fast 31-day partner/accounts probe (<1s on live :3011).
+        fast_hit: dict[str, Any] | None = None
+        qs_fast = urlencode({"broker": "xm", "from": from_31d_str, "to": today_str})
+        fast_payload = _fetch_json(
+            f"{partner_base}/internal/sompong/partner/accounts?{qs_fast}",
+            sompong_key,
+            min(timeout_s, 10.0),
         )
-        try:
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                if resp.status == 200:
-                    payload = json.loads(resp.read().decode("utf-8"))
-                    if isinstance(payload, dict) and isinstance(payload.get("accounts"), list):
-                        return sanitize_xm_api_lookup(account_id, payload["accounts"])
-        except (urllib.error.URLError, TimeoutError, ValueError, OSError):
-            pass
+        if isinstance(fast_payload, dict) and isinstance(fast_payload.get("accounts"), list):
+            fast_res = sanitize_xm_api_lookup(account_id, fast_payload["accounts"])
+            if fast_res.get("found") is True:
+                if fast_res.get("account_type") and fast_res.get("campaign"):
+                    return fast_res
+                fast_hit = fast_res
+
+        # Step A2: full partner/lookup for >31d accounts or missing account_type/campaign enrichment.
+        qs_full = urlencode({"broker": "xm", "account": account_id})
+        full_payload = _fetch_json(
+            f"{partner_base}/internal/sompong/partner/lookup?{qs_full}",
+            sompong_key,
+            timeout_s,
+        )
+        if isinstance(full_payload, dict) and isinstance(full_payload.get("accounts"), list):
+            full_res = sanitize_xm_api_lookup(account_id, full_payload["accounts"])
+            if fast_hit is not None:
+                return full_res if full_res.get("found") is True else fast_hit
+            return full_res
+        if fast_hit is not None:
+            return fast_hit
 
     xm_token = (eff_env.get("XM_API_TOKEN") or "").strip()
     if xm_token:
-        now_no_z = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
-        qs_xm = urlencode({"startTime": "2019-01-01T00:00:00", "endTime": now_no_z})
-        req_xm = urllib.request.Request(
-            f"https://mypartners.xm.com/api/trader-statistics/trader-list/auto-rebate?{qs_xm}",
-            headers={"Authorization": f"Bearer {xm_token}", "Accept": "application/json"},
-            method="GET",
+        # Step B1: fast 31-day direct XM trader-list/auto-rebate query.
+        qs_b1 = urlencode({"startTime": f"{from_31d_str}T00:00:00", "endTime": now_no_z})
+        b1_rows = _extract_rows(
+            _fetch_json(
+                f"https://mypartners.xm.com/api/trader-statistics/trader-list/auto-rebate?{qs_b1}",
+                xm_token,
+                min(max(timeout_s, 10.0), 15.0),
+            )
         )
-        try:
-            with urllib.request.urlopen(req_xm, timeout=max(timeout_s, 15.0)) as resp:
-                if resp.status == 200:
-                    raw = json.loads(resp.read().decode("utf-8"))
-                    rows = raw if isinstance(raw, list) else (raw.get("data") if isinstance(raw, dict) else None)
-                    if isinstance(rows, list):
-                        return sanitize_xm_api_lookup(account_id, rows)
-        except (urllib.error.URLError, TimeoutError, ValueError, OSError):
-            pass
+        if b1_rows is not None:
+            b1_res = sanitize_xm_api_lookup(account_id, b1_rows)
+            if b1_res.get("found") is True:
+                if not (b1_res.get("account_type") and b1_res.get("campaign")):
+                    enr_rows = _extract_rows(
+                        _fetch_json(
+                            f"https://mypartners.xm.com/api/trader-statistics/trader-list?{qs_b1}",
+                            xm_token,
+                            10.0,
+                        )
+                    )
+                    if enr_rows is not None:
+                        enr_res = sanitize_xm_api_lookup(account_id, enr_rows)
+                        if enr_res.get("found") is True:
+                            for field in ("account_type", "campaign", "valid_status"):
+                                if not b1_res.get(field) and enr_res.get(field):
+                                    b1_res[field] = enr_res[field]
+                return b1_res
+
+        # Step B2: full 2019-01-01 direct XM fallback on 31-day miss.
+        qs_b2 = urlencode({"startTime": "2019-01-01T00:00:00", "endTime": now_no_z})
+        b2_rows = _extract_rows(
+            _fetch_json(
+                f"https://mypartners.xm.com/api/trader-statistics/trader-list/auto-rebate?{qs_b2}",
+                xm_token,
+                max(timeout_s, 25.0),
+            )
+        )
+        if b2_rows is not None:
+            return sanitize_xm_api_lookup(account_id, b2_rows)
     return None
 
 
