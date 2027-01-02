@@ -679,8 +679,7 @@ def control_labels(loc: Any) -> list[str]:
         if isinstance(raw, (list, tuple)):
             for item in raw:
                 _add(item)
-            if labels:
-                return labels
+            return labels
 
     readers: list[Callable[[], Any]] = [
         lambda: _fast_call(loc.inner_text, timeout_ms=2500),
@@ -779,21 +778,25 @@ class NetworkCensus:
             return
         if not isinstance(payload, dict):
             return
-        for key in ("status_code", "check_code"):
-            raw_val = payload.get(key)
-            if raw_val is None or isinstance(raw_val, bool):
-                continue
-            try:
-                if int(raw_val) == 0:
+        envelopes = [env for env in (payload, payload.get("data"), payload.get("extra")) if isinstance(env, dict)]
+        msg_keys = ("status_msg", "message", "check_msg", "prompts", "error_msg")
+        code_keys = ("status_code", "check_code", "error_code", "code")
+        all_msgs = " ".join(
+            str(env.get(mk) or "") for env in envelopes for mk in msg_keys
+        )
+        for env in envelopes:
+            for key in code_keys:
+                raw_val = env.get(key)
+                if raw_val is None or isinstance(raw_val, bool):
                     continue
-            except (TypeError, ValueError):
-                continue
-            msg = " ".join(
-                str(payload.get(mk) or "") for mk in ("status_msg", "message", "check_msg")
-            )
-            code = "dm_privacy_blocked" if _PRIVACY_BLOCK_RE.search(msg) else "send_failure_detected"
-            self._record_send_api_error(code)
-            return
+                try:
+                    if int(raw_val) == 0:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+                code = "dm_privacy_blocked" if _PRIVACY_BLOCK_RE.search(all_msgs) else "send_failure_detected"
+                self._record_send_api_error(code)
+                return
 
     def note(self, response: Any) -> None:
         """A Playwright `response` event handler. Never raises: a probe must not die on a response."""
@@ -971,6 +974,7 @@ class BlDmBrowser:
         self._chat_frame_selector = ""
         self.network = NetworkCensus()
         self._net_attached = False
+        self._net_attached_page_id: int | None = None
         self._pumped_urls: set[str] = set()
         self._last_blocked_bubbles: list[str] = []
         self._last_send_failure: tuple[str, str] | None = None
@@ -1033,6 +1037,7 @@ class BlDmBrowser:
         """Connect to the Browser Home and pick the tab: the messages page when it is already open,
         else any tiktok.com tab, else the first. NEVER blind `pages[0]` (a stray tab would be driven)."""
         if self.page is not None:
+            self._attach_network()
             self._bring_to_front_safe(self.page)
             return self.page
         self._acquire_home_lock()
@@ -1048,6 +1053,7 @@ class BlDmBrowser:
                 self.page = ctx.new_page()
                 self._own_page = True
                 self._bound_page_timeouts(self.page)
+                self._attach_network()
                 self._bring_to_front_safe(self.page)
                 return self.page
             pages = list(getattr(ctx, "pages", None) or [])
@@ -1057,6 +1063,7 @@ class BlDmBrowser:
                         if want in (page.url or ""):
                             self.page = page
                             self._bound_page_timeouts(self.page)
+                            self._attach_network()
                             self._bring_to_front_safe(page)
                             return page
                     except Exception:
@@ -1068,11 +1075,13 @@ class BlDmBrowser:
             if non_studio:
                 self.page = non_studio[0]
                 self._bound_page_timeouts(self.page)
+                self._attach_network()
                 self._bring_to_front_safe(self.page)
                 return self.page
             self.page = ctx.new_page()
             self._own_page = True
             self._bound_page_timeouts(self.page)
+            self._attach_network()
             self._bring_to_front_safe(self.page)
             return self.page
         except Exception:
@@ -1116,6 +1125,7 @@ class BlDmBrowser:
         self._own_page = False
         self._did_live_send = False
         self._net_attached = False
+        self._net_attached_page_id = None
         timeout_s = float(getattr(self, "_close_timeout_s", 4.0) or 4.0)
 
         def _teardown() -> None:
@@ -1323,7 +1333,7 @@ class BlDmBrowser:
         "const tag = (el.tagName || '').toLowerCase(); "
         "if (tag === 'svg' || tag === 'path') { "
         "let cur = el.parentElement; "
-        "for (let depth = 0; depth < 2 && cur; depth++) { "
+        "for (let depth = 0; depth < 4 && cur; depth++) { "
         "if (cur.closest && !cur.closest(\"[data-e2e='message-input-area'], [data-e2e='dm-new-chat-bottom']\")) break; "
         "const ctag = (cur.tagName || '').toLowerCase(); "
         "if (ctag === 'div' || ctag === 'span') { "
@@ -1347,32 +1357,79 @@ class BlDmBrowser:
         """Prefer the clickable `<button>`, `[role='button']`, or pointer/onClick ancestor rect for `<svg>`."""
         evaluate = getattr(send_btn, "evaluate", None)
         if callable(evaluate):
-            try:
-                rect = evaluate(
-                    "el => { " + cls._SEND_TARGET_RESOLVER_JS +
-                    "const t = resolveSendTarget(el); "
-                    "const r = t.getBoundingClientRect(); "
-                    "return {x: r.x, y: r.y, width: r.width, height: r.height}; }"
-                )
-                if isinstance(rect, dict) and rect.get("width", 0) > 0 and rect.get("height", 0) > 0:
-                    return rect
-            except Exception:
-                pass
+            rect = _fast_call(
+                evaluate,
+                "el => { " + cls._SEND_TARGET_RESOLVER_JS +
+                "const t = resolveSendTarget(el); "
+                "const r = t.getBoundingClientRect(); "
+                "return {x: r.x, y: r.y, width: r.width, height: r.height}; }",
+                timeout_ms=1500,
+                default=None,
+            )
+            if isinstance(rect, dict) and rect.get("width", 0) > 0 and rect.get("height", 0) > 0:
+                return rect
         bbox_fn = getattr(send_btn, "bounding_box", None)
         if callable(bbox_fn):
-            try:
-                rect = bbox_fn()
-                if isinstance(rect, dict) and rect.get("width", 0) > 0 and rect.get("height", 0) > 0:
-                    return rect
-            except Exception:
-                pass
+            rect = _fast_call(bbox_fn, timeout_ms=1500, default=None)
+            if isinstance(rect, dict) and rect.get("width", 0) > 0 and rect.get("height", 0) > 0:
+                return rect
         return None
 
     def _click_send(self, send_btn: Any) -> None:
         """Click the DM Send control (`<svg data-e2e='dm-new-send-btn'>` live, `<button>` in fixtures).
-        Enforces `refuse_never_click` first, tries bounded Playwright click, and falls back to full
-        pointer/mouse events on the closest button/[role='button']/pointer ancestor or Enter."""
+        Enforces `refuse_never_click` on both control and resolved ancestor first; for `<svg>`/`<path>`
+        clicks the resolved pointer/onClick ancestor via bounding-box mouse click before falling back."""
         refuse_never_click(*control_labels(send_btn))
+        evaluate = getattr(send_btn, "evaluate", None)
+        tag = ""
+        if callable(evaluate):
+            raw_tag = _fast_call(evaluate, "el => (el.tagName || '').toLowerCase()", timeout_ms=1500, default="")
+            if isinstance(raw_tag, str):
+                tag = raw_tag.strip().lower()
+
+        if tag in ("svg", "path") and callable(evaluate):
+            parent_labels = _fast_call(
+                evaluate,
+                "el => { " + self._SEND_TARGET_RESOLVER_JS +
+                "const t = resolveSendTarget(el); "
+                "return [t.innerText || '', t.textContent || '', "
+                "(t.getAttribute && t.getAttribute('aria-label')) || '', "
+                "(t.getAttribute && t.getAttribute('title')) || '']; }",
+                timeout_ms=1500,
+                default=None,
+            )
+            if isinstance(parent_labels, (list, tuple)):
+                refuse_never_click(*(str(x) for x in parent_labels if x and str(x).strip()))
+            mouse = getattr(self.page, "mouse", None)
+            rect = self._send_target_bounding_box(send_btn)
+            if rect is not None and mouse is not None and callable(getattr(mouse, "click", None)):
+                try:
+                    cx = float(rect["x"]) + float(rect["width"]) / 2.0
+                    cy = float(rect["y"]) + float(rect["height"]) / 2.0
+                    mouse.click(cx, cy)
+                    return
+                except Exception:
+                    pass
+            try:
+                _fast_call(
+                    evaluate,
+                    "el => { " + self._SEND_TARGET_RESOLVER_JS +
+                    "const t = resolveSendTarget(el); "
+                    "const opts = {bubbles: true, cancelable: true, composed: true}; "
+                    "for (const ev of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) { "
+                    "try { t.dispatchEvent(new (ev.startsWith('pointer') ? PointerEvent : MouseEvent)(ev, opts)); } "
+                    "catch (_) { t.dispatchEvent(new MouseEvent(ev, opts)); } } }",
+                    timeout_ms=1500,
+                )
+                return
+            except Exception:
+                pass
+            keyboard = getattr(self.page, "keyboard", None)
+            if keyboard is not None and getattr(keyboard, "press", None) is not None:
+                keyboard.press("Enter")
+                return
+            raise StepFailed("click on the dm_send control did not happen (SVG ancestor fallback exhausted)")
+
         try:
             self._click(send_btn, "dm_send", timeout=ROW_CLICK_TIMEOUT_MS)
             return
@@ -1381,16 +1438,17 @@ class BlDmBrowser:
         except (StepFailed, TimeoutError):
             pass
 
-        evaluate = getattr(send_btn, "evaluate", None)
-        if evaluate is not None:
+        if callable(evaluate):
             try:
-                evaluate(
+                _fast_call(
+                    evaluate,
                     "el => { " + self._SEND_TARGET_RESOLVER_JS +
                     "const t = resolveSendTarget(el); "
                     "const opts = {bubbles: true, cancelable: true, composed: true}; "
                     "for (const ev of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) { "
                     "try { t.dispatchEvent(new (ev.startsWith('pointer') ? PointerEvent : MouseEvent)(ev, opts)); } "
-                    "catch (_) { t.dispatchEvent(new MouseEvent(ev, opts)); } } }"
+                    "catch (_) { t.dispatchEvent(new MouseEvent(ev, opts)); } } }",
+                    timeout_ms=1500,
                 )
                 return
             except Exception:
@@ -1413,15 +1471,20 @@ class BlDmBrowser:
 
     # ── pumping: the wait that lets events and XHR handlers run ───────────────────────────────
     def _attach_network(self) -> None:
-        """Start recording the chat calls. Attached BEFORE the navigation, so the call that fills
-        the inbox is caught; without it an empty frame cannot be told from a call still in flight."""
-        if self._net_attached or getattr(self.page, "on", None) is None:
+        """Start recording the chat calls on the CURRENT page (re-attaches across tab switches)."""
+        page = self.page
+        if page is None or getattr(page, "on", None) is None:
+            return
+        page_id = id(page)
+        attached_id = getattr(self, "_net_attached_page_id", None)
+        if getattr(self, "_net_attached", False) and attached_id == page_id:
             return
         try:
-            self.page.on("response", self.network.note)
+            page.on("response", self.network.note)
         except Exception:
             return
         self._net_attached = True
+        self._net_attached_page_id = page_id
 
     def _pump(self, seconds: float = PUMP_TOTAL_S, *, stop_when: Any = None) -> float:
         """Pump the page for up to `seconds` in slices, so its event handlers actually run.
@@ -1946,6 +2009,7 @@ class BlDmBrowser:
                     self.page = np
                     self._chat = {}
                     self._bound_page_timeouts(np)
+                    self._attach_network()
                     self._bring_to_front_safe(np)
                     return True
         return False
@@ -2016,7 +2080,7 @@ class BlDmBrowser:
                 continue
             try:
                 if loc.count() > 0:
-                    txt = " ".join(str(loc.first.inner_text() or "").split())
+                    txt = " ".join(_fast_inner_text(loc.first, timeout_ms=1500).split())
                     if txt:
                         return txt[:600]
             except Exception:
@@ -2064,7 +2128,7 @@ class BlDmBrowser:
         for target in (scope, root):
             try:
                 if hasattr(target, "inner_text"):
-                    txt = " ".join(str(target.inner_text() or "").split())[:1200]
+                    txt = " ".join(_fast_inner_text(target, timeout_ms=1500).split())[:1200]
                     if txt and _PRIVACY_BLOCK_RE.search(txt):
                         return ("dm_privacy_blocked", "privacy_settings_block_dm")
             except Exception:
@@ -2767,18 +2831,18 @@ class BlDmBrowser:
 
     def _composer_text(self, field: Any) -> str:
         """Current text still sitting inside DraftJS `dm_composer` ('' when empty or synthetic)."""
-        for reader in (
-            lambda: _fast_call(field.inner_text, timeout_ms=1200),
-            lambda: _fast_call(field.input_value, timeout_ms=1200),
-        ):
-            try:
-                val = reader()
-            except Exception:
-                continue
-            if val is not None:
-                cleaned = " ".join(str(val).replace("\u200b", "").split()).strip()
-                if cleaned:
-                    return cleaned
+        try:
+            val = _fast_call(field.inner_text, timeout_ms=1200)
+        except Exception:
+            val = None
+        if isinstance(val, str):
+            return " ".join(val.replace("\u200b", "").split()).strip()
+        try:
+            val2 = _fast_call(field.input_value, timeout_ms=1200)
+        except Exception:
+            val2 = None
+        if isinstance(val2, str):
+            return " ".join(val2.replace("\u200b", "").split()).strip()
         return ""
 
     def _clear_composer(self, field: Any) -> None:
@@ -3296,7 +3360,7 @@ class BlDmBrowser:
         try:
             box_txt = ""
             if hasattr(scope, "inner_text"):
-                box_txt = " ".join(str(scope.inner_text() or "").split())[:2000]
+                box_txt = " ".join(_fast_inner_text(scope, timeout_ms=1500).split())[:2000]
             m = _SEND_FAILURE_TEXT_RE.search(box_txt)
             if m:
                 return f"send_failure_banner:{m.group(0)}"
@@ -3363,6 +3427,7 @@ class BlDmBrowser:
                         popup_page = np
                         self.page = popup_page
                         self._chat = {}
+                        self._attach_network()
                         break
 
             # On live Playwright CDP, pump up to ~10s until the chat composer, closed notice, or bubbles render,
@@ -3513,6 +3578,7 @@ class BlDmBrowser:
                     pass
                 self.page = orig_page
                 self._chat = {}
+                self._attach_network()
 
     def reply_conversation(
         self,

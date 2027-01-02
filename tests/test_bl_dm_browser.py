@@ -520,6 +520,8 @@ def test_trusted_focus_react_insert_fallback_and_send_ancestor_click() -> None:
         def evaluate(self, js: str):
             if "el.textContent" in js:
                 return ["", "", "", ""]
+            if js.strip() == "el => (el.tagName || '').toLowerCase()":
+                return "button"
             send_evals.append(js)
             if "getBoundingClientRect" in js:
                 return {"x": 200.0, "y": 500.0, "width": 30.0, "height": 20.0}
@@ -1075,6 +1077,8 @@ def test_send_target_resolver_walks_to_pointer_or_react_onclick_ancestor() -> No
         def evaluate(self, js: str):
             if "el.textContent" in js:
                 return ["", "", "", ""]
+            if js.strip() == "el => (el.tagName || '').toLowerCase()":
+                return "button"
             captured.append(js)
             if "getBoundingClientRect" in js:
                 return {"x": 100.0, "y": 200.0, "width": 24.0, "height": 24.0}
@@ -1093,7 +1097,7 @@ def test_send_target_resolver_walks_to_pointer_or_react_onclick_ancestor() -> No
         assert "cursor === 'pointer'" in js
         assert "__reactProps$" in js
         assert "__reactEventHandlers$" in js
-        assert "depth < 2" in js
+        assert "depth < 4" in js
         assert "onClick" in js
 
 
@@ -1253,3 +1257,243 @@ def test_post_send_polls_4x450_and_maps_api_error_or_transient_toast_to_dm_refus
             b._ensure_parts_transmitted(sent2, 1, root=b.page)
     assert exc_api.value.kind == "send_blocked_by_tiktok"
     assert exc_api.value.detail == "send_failure_detected"
+
+
+def test_ensure_page_and_popup_switch_attach_network_and_catch_nested_send_api_error(tmp_path: Path) -> None:
+    """PR #1502+ / :9273 regression: _ensure_page & _switch_to_new_messages_page attach network.note,
+    and NetworkCensus catches nested data/extra TikTok IM send error envelopes."""
+
+    class _FakeResp:
+        def __init__(self, url: str, status: int, body: Any) -> None:
+            self.url = url
+            self.status = status
+            self.headers = {"content-type": "application/json"}
+            self.request = type("_Req", (), {"method": "POST"})()
+            self._body = body
+
+        def header_value(self, name: str) -> str:
+            return self.headers.get(name.lower(), "")
+
+        def json(self) -> Any:
+            return self._body
+
+    class _StubPage:
+        def __init__(self, url: str) -> None:
+            self.url = url
+            self.listeners: list[tuple[str, Any]] = []
+
+        def on(self, event: str, fn: Any) -> None:
+            self.listeners.append((event, fn))
+
+        def remove_listener(self, event: str, fn: Any) -> None:
+            self.listeners = [pair for pair in self.listeners if pair != (event, fn)]
+
+        def bring_to_front(self) -> None:
+            return None
+
+        def set_default_timeout(self, _ms: int) -> None:
+            return None
+
+        def set_default_navigation_timeout(self, _ms: int) -> None:
+            return None
+
+        def emit_response(self, resp: _FakeResp) -> None:
+            for ev, fn in list(self.listeners):
+                if ev == "response":
+                    fn(resp)
+
+    first_page = _StubPage("https://www.tiktok.com/messages")
+    popup_page = _StubPage("https://www.tiktok.com/messages?u=999")
+    fake_ctx = type("_Ctx", (), {"pages": [first_page], "new_page": lambda _s: first_page})()
+    fake_browser = type("_Br", (), {"contexts": [fake_ctx], "new_context": lambda _s: fake_ctx})()
+    fake_pw = type("_Pw", (), {"stop": lambda _s: None})()
+    fake_pw_cm = type("_SyncPw", (), {"start": lambda _s: fake_pw})()
+
+    b = dm_browser.BlDmBrowser(
+        channel=type("_Ch", (), {"slug": "black_liquidity", "handle": "synth_viewer", "self_handle": "synth_viewer", "state_dir": tmp_path, "lock_purpose_prefix": "dm_test"})(),
+        cdp_url="http://127.0.0.1:9273",
+        home_lock_key="home:contabo:9273",
+        lock_purpose="dm_test",
+        state_dir=tmp_path,
+        dry_run=False,
+        own_tab=False,
+    )
+    b._acquire_home_lock = lambda: None  # type: ignore[method-assign]
+    b._release_home_lock = lambda: None  # type: ignore[method-assign]
+
+    import sys
+    import types
+
+    fake_pw_pkg = types.ModuleType("playwright")
+    fake_sync_api = types.ModuleType("playwright.sync_api")
+    fake_sync_api.sync_playwright = lambda: fake_pw_cm  # type: ignore[attr-defined]
+    fake_pw_pkg.sync_api = fake_sync_api  # type: ignore[attr-defined]
+    with patch.dict(sys.modules, {"playwright": fake_pw_pkg, "playwright.sync_api": fake_sync_api}), patch(
+        "lib.care.browser_sender.connect_over_cdp_resilient", return_value=fake_browser
+    ):
+        got = b._ensure_page()
+    assert got is first_page
+    assert ("response", b.network.note) in first_page.listeners
+
+    # Switch to a popup /messages tab -> network.note must attach to popup_page too!
+    pages_before = {first_page}
+    fake_ctx.pages.append(popup_page)
+    assert b._switch_to_new_messages_page(pages_before) is True
+    assert b.page is popup_page
+    assert ("response", b.network.note) in popup_page.listeners
+
+    # Nested data envelope with status_code 7105 -> dm_privacy_blocked!
+    b._clear_send_latches()
+    popup_page.emit_response(
+        _FakeResp(
+            "https://www.tiktok.com/tiktok/v1/im/message/send/",
+            200,
+            {"data": {"status_code": 7105, "status_msg": "Unable to send message due to receiver's privacy settings"}},
+        )
+    )
+    assert b.network.last_send_api_error == "dm_privacy_blocked"
+    with pytest.raises(dm_browser.DmRefused) as exc_priv:
+        b._ensure_parts_transmitted(0, 1, root=popup_page)
+    assert exc_priv.value.kind == "dm_privacy_blocked"
+    assert exc_priv.value.detail == "dm_privacy_blocked"
+
+    # Nested extra envelope with error_code/prompts -> send_failure_detected!
+    b._clear_send_latches()
+    popup_page.emit_response(
+        _FakeResp(
+            "https://www.tiktok.com/tiktok/v1/im/message/send/",
+            200,
+            {"extra": {"error_code": 5001, "prompts": "Message failed to send"}},
+        )
+    )
+    assert b.network.last_send_api_error == "send_failure_detected"
+
+
+def test_click_send_svg_clicks_resolved_react_ancestor_on_first_attempt() -> None:
+    """When dm-new-send-btn is an <svg>, raw click() can succeed as a no-op without firing the
+    ancestor <div> React onClick; _click_send must resolve and mouse-click the ancestor first."""
+    events: list[tuple[str, Any]] = []
+    state = {"text": "สเปรด01"}
+
+    class _SvgBtn:
+        def __init__(self) -> None:
+            self.last = self
+
+        def count(self) -> int:
+            return 1
+
+        def click(self, timeout=None) -> None:
+            events.append(("raw_svg_click", timeout))
+
+        def evaluate(self, script: str, timeout=None):
+            if "el.innerText" in script:
+                return ["", "", "", ""]
+            if "dispatchEvent" in script:
+                events.append(("js_dispatch", script))
+                state["text"] = ""
+                return None
+            if "getBoundingClientRect" in script:
+                return {"x": 100.0, "y": 200.0, "width": 40.0, "height": 30.0}
+            if script.strip() == "el => (el.tagName || '').toLowerCase()":
+                return "svg"
+            return None
+
+    class _Mouse:
+        def click(self, x: float, y: float) -> None:
+            events.append(("mouse_click", (x, y)))
+            state["text"] = ""
+
+    b = dm_browser.BlDmBrowser.__new__(dm_browser.BlDmBrowser)
+    b.page = type("_P", (), {"mouse": _Mouse(), "wait_for_timeout": lambda _s, _ms: None})()
+    b.pace = 1.0
+    svg_btn = _SvgBtn()
+
+    b._click_send(svg_btn)
+    assert ("mouse_click", (120.0, 215.0)) in events
+    assert not any(ev[0] == "raw_svg_click" for ev in events)
+    assert state["text"] == ""
+
+    # Fallback when page.mouse is unavailable: dispatches pointer/mouse events on resolved ancestor.
+    events.clear()
+    state["text"] = "สเปรด01"
+    b.page = type("_PNoMouse", (), {"wait_for_timeout": lambda _s, _ms: None})()
+    b._click_send(svg_btn)
+    assert any(ev[0] == "js_dispatch" for ev in events)
+    assert not any(ev[0] == "raw_svg_click" for ev in events)
+
+
+def test_control_labels_empty_svg_and_empty_contenteditable_avoid_fallback_rpcs() -> None:
+    calls = {"inner_text": 0, "text_content": 0, "get_attribute": 0, "input_value": 0}
+
+    class _EmptySvg:
+        def evaluate(self, _script: str, timeout=None):
+            return ["", "", "", ""]
+
+        def inner_text(self, timeout=None):
+            calls["inner_text"] += 1
+            return ""
+
+        def text_content(self, timeout=None):
+            calls["text_content"] += 1
+            return ""
+
+        def get_attribute(self, _name: str, timeout=None):
+            calls["get_attribute"] += 1
+            return None
+
+    assert dm_browser.control_labels(_EmptySvg()) == []
+    assert calls["inner_text"] == 0
+    assert calls["text_content"] == 0
+    assert calls["get_attribute"] == 0
+
+    class _EmptyContentEditable:
+        def inner_text(self, timeout=None) -> str:
+            calls["inner_text"] += 1
+            return "\n"
+
+        def input_value(self, timeout=None) -> str:
+            calls["input_value"] += 1
+            raise AssertionError("input_value must not be called when inner_text returned str")
+
+    b = dm_browser.BlDmBrowser.__new__(dm_browser.BlDmBrowser)
+    assert b._composer_text(_EmptyContentEditable()) == ""
+    assert calls["inner_text"] == 1
+    assert calls["input_value"] == 0
+
+
+def test_svg_send_never_click_veto_still_blocks_destructive_label() -> None:
+    clicked: list[str] = []
+
+    class _BadSvg:
+        def click(self, timeout=None) -> None:
+            clicked.append("raw")
+
+        def evaluate(self, script: str, timeout=None):
+            if "el.innerText" in script:
+                return ["", "", "Delete conversation", ""]
+            return "svg"
+
+    class _Mouse:
+        def click(self, _x: float, _y: float) -> None:
+            clicked.append("mouse")
+
+    b = dm_browser.BlDmBrowser.__new__(dm_browser.BlDmBrowser)
+    b.page = type("_P", (), {"mouse": _Mouse()})()
+    with pytest.raises(dm_browser.NeverClick):
+        b._click_send(_BadSvg())
+    assert clicked == []
+
+    class _SafeSvgDestructiveParent:
+        def click(self, timeout=None) -> None:
+            clicked.append("raw_parent")
+
+        def evaluate(self, script: str, timeout=None):
+            if "resolveSendTarget" in script and "innerText" in script:
+                return ["Block user", "", "", ""]
+            if "el.innerText" in script:
+                return ["", "", "", ""]
+            return "svg"
+
+    with pytest.raises(dm_browser.NeverClick):
+        b._click_send(_SafeSvgDestructiveParent())
+    assert clicked == []

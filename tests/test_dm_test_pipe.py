@@ -559,3 +559,95 @@ def test_step_failed_and_dm_refused_stage_allowlist_and_send_log_status(tmp_path
         assert rc == want_rc
         assert body == want_body
         assert "@secret" not in json.dumps(body)
+
+
+def test_run_send_passes_own_tab_true_and_supports_legacy_factory(tmp_path: Path) -> None:
+    cfg = _make_viewer_cfg(tmp_path)
+    sd = _make_state_dir(tmp_path / "own_tab")
+    kw = _make_keywords_yaml(tmp_path)
+    clk = _FakeClock()
+    seen_kwargs: dict[str, Any] = {}
+
+    def _modern_factory(**kw_args: Any) -> _FakeBrowser:
+        seen_kwargs.update(kw_args)
+        return _FakeBrowser(
+            polls=[
+                _ThreadState(True, []),
+                _ThreadState(True, [_Msg("peer", "บับเบิลหนึ่งครับ"), _Msg("peer", "บับเบิลสองครับ")]),
+            ],
+            **kw_args,
+        )
+
+    rc, res = pipe.run_send(
+        channel="black_liquidity",
+        text="สเปรด01",
+        live=True,
+        viewer_config=cfg,
+        state_dir=sd,
+        keywords_yaml=kw,
+        env={"BL_DM_LIVE": "1"},
+        viewer_handle_reader=lambda _b: "synth_test_viewer",
+        wait_timeout_s=120.0,
+        settle_s=12.0,
+        poll_s=4.0,
+        sleep_fn=clk.sleep,
+        now_fn=clk.now,
+        monotonic_fn=clk.now,
+        browser_factory=_modern_factory,
+    )
+    assert rc == pipe.EXIT_OK and res["reply_bubbles"] == ["บับเบิลหนึ่งครับ", "บับเบิลสองครับ"]
+    assert seen_kwargs.get("own_tab") is True
+
+    # Legacy custom factory without own_tab parameter still works via TypeError fallback.
+    sd2 = _make_state_dir(tmp_path / "legacy")
+    clk2 = _FakeClock()
+    legacy_called = {"ok": False}
+
+    def _legacy_factory(
+        *,
+        channel: Any,
+        cdp_url: str,
+        home_lock_key: str,
+        state_dir: Path,
+        dry_run: bool,
+        env: dict[str, str],
+        lock_owner: str,
+        lock_purpose: str,
+        lock_wait_s: float,
+    ) -> _FakeBrowser:
+        legacy_called["ok"] = True
+        return _FakeBrowser(
+            polls=[
+                _ThreadState(True, []),
+                _ThreadState(True, [_Msg("peer", "บับเบิลหนึ่งครับ"), _Msg("peer", "บับเบิลสองครับ")]),
+            ],
+            channel=channel,
+            cdp_url=cdp_url,
+            home_lock_key=home_lock_key,
+            state_dir=state_dir,
+            dry_run=dry_run,
+            env=env,
+            lock_owner=lock_owner,
+            lock_purpose=lock_purpose,
+            lock_wait_s=lock_wait_s,
+        )
+
+    rc2, res2 = pipe.run_send(
+        channel="black_liquidity",
+        text="สเปรด01",
+        live=True,
+        viewer_config=cfg,
+        state_dir=sd2,
+        keywords_yaml=kw,
+        env={"BL_DM_LIVE": "1"},
+        viewer_handle_reader=lambda _b: "synth_test_viewer",
+        wait_timeout_s=120.0,
+        settle_s=12.0,
+        poll_s=4.0,
+        sleep_fn=clk2.sleep,
+        now_fn=clk2.now,
+        monotonic_fn=clk2.now,
+        browser_factory=_legacy_factory,
+    )
+    assert rc2 == pipe.EXIT_OK and res2["reply_bubbles"] == ["บับเบิลหนึ่งครับ", "บับเบิลสองครับ"]
+    assert legacy_called["ok"] is True
