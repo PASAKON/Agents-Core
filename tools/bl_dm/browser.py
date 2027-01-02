@@ -2957,7 +2957,7 @@ class BlDmBrowser:
             return net_err
         return None
 
-    def _transient_privacy_toast(self, scope: Any, root: Any) -> bool:
+    def _transient_send_toast(self, scope: Any, root: Any) -> tuple[str, str] | None:
         for check_scope in (scope, root, getattr(self, "page", None)):
             if check_scope is None:
                 continue
@@ -2966,11 +2966,17 @@ class BlDmBrowser:
             except Exception:
                 continue
             joined = " ".join(" ".join(str(t).split()) for t in alert_texts)[:500]
-            if joined and _PRIVACY_BLOCK_RE.search(joined):
-                return True
-        return False
+            if not joined:
+                continue
+            if _PRIVACY_BLOCK_RE.search(joined):
+                return ("dm_privacy_blocked", "dm_privacy_blocked")
+            if _SEND_FAILURE_TEXT_RE.search(joined):
+                return ("send_blocked_by_tiktok", "send_failure_detected")
+        return None
 
-    def _latch_send_failure(self, scope: Any, root: Any) -> tuple[str, str] | None:
+    def _latch_send_failure(
+        self, scope: Any, root: Any, *, include_dom_failed: bool = True
+    ) -> tuple[str, str] | None:
         existing = getattr(self, "_last_send_failure", None)
         if existing is not None:
             return existing
@@ -2981,9 +2987,12 @@ class BlDmBrowser:
         if api_err == "send_failure_detected":
             self._last_send_failure = ("send_blocked_by_tiktok", "send_failure_detected")
             return self._last_send_failure
-        if self._transient_privacy_toast(scope, root):
-            self._last_send_failure = ("dm_privacy_blocked", "dm_privacy_blocked")
+        toast = self._transient_send_toast(scope, root)
+        if toast is not None:
+            self._last_send_failure = toast
             return self._last_send_failure
+        if not include_dom_failed:
+            return None
         try:
             fail_reason = self.detect_send_failure(root)
         except Exception:
@@ -3012,9 +3021,11 @@ class BlDmBrowser:
     ) -> None:
         for _ in range(max(1, int(polls))):
             self._pump_ms(slice_ms)
-            if self._latch_send_failure(scope, root) is not None:
+            if self._latch_send_failure(scope, root, include_dom_failed=False) is not None:
                 return
             if not self._composer_has_unsent_text(field, baseline_txt):
+                return
+            if self._latch_send_failure(scope, root, include_dom_failed=True) is not None:
                 return
 
     def _ensure_parts_transmitted(self, sent_parts: int, total_parts: int = 0, root: Any | None = None) -> None:
