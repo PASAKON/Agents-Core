@@ -634,32 +634,70 @@ def pick(scope: Any, key: str) -> Any:
     return last if last is not None else scope.locator(SEL[key][0])
 
 
-def _fast_call(fn: Callable[..., Any], *args: Any, timeout_ms: int = 1200) -> Any:
+_NO_DEFAULT = object()
+
+
+def _fast_call(fn: Callable[..., Any], *args: Any, timeout_ms: int = 1200, default: Any = _NO_DEFAULT) -> Any:
     try:
-        return fn(*args, timeout=timeout_ms)
-    except TypeError:
-        return fn(*args)
+        try:
+            return fn(*args, timeout=timeout_ms)
+        except TypeError:
+            return fn(*args)
+    except Exception:
+        if default is not _NO_DEFAULT:
+            return default
+        raise
 
 
 def control_labels(loc: Any) -> list[str]:
-    """EVERY label a control carries: its text, its aria-label and its title.
+    """EVERY label a control carries: its text, textContent, aria-label and title.
 
-    All three, not the first one found: a control can read "Send" while its aria-label says
+    All four, not the first one found: a control can read "Send" while its aria-label says
     "Delete", and the veto must see the one that describes what the click really does (found by
     test_a_send_control_that_reads_destructive_stops_the_run, 2026-12-17).
+    Prefers a single fast JS evaluate to avoid multiple IPC/reflow stalls under load, then falls
+    back to inner_text, reflow-free text_content, aria-label and title.
     """
     labels: list[str] = []
-    for read in (
-        lambda: _fast_call(loc.inner_text, timeout_ms=1200),
-        lambda: _fast_call(loc.get_attribute, "aria-label", timeout_ms=1200),
-        lambda: _fast_call(loc.get_attribute, "title", timeout_ms=1200),
-    ):
+
+    def _add(text: Any) -> None:
+        if text and str(text).strip():
+            norm = " ".join(str(text).split())[:60]
+            if norm not in labels:
+                labels.append(norm)
+
+    eval_fn = getattr(loc, "evaluate", None)
+    if callable(eval_fn):
         try:
-            text = read()
+            raw = _fast_call(
+                eval_fn,
+                "el => [el.innerText || '', el.textContent || '', el.getAttribute('aria-label') || '', el.getAttribute('title') || '']",
+                timeout_ms=2500,
+            )
+        except Exception:
+            raw = None
+        if isinstance(raw, (list, tuple)):
+            for item in raw:
+                _add(item)
+            if labels:
+                return labels
+
+    readers: list[Callable[[], Any]] = [
+        lambda: _fast_call(loc.inner_text, timeout_ms=2500),
+    ]
+    if callable(getattr(loc, "text_content", None)):
+        readers.append(lambda: _fast_call(loc.text_content, timeout_ms=2500))
+    readers.extend(
+        [
+            lambda: _fast_call(loc.get_attribute, "aria-label", timeout_ms=2500),
+            lambda: _fast_call(loc.get_attribute, "title", timeout_ms=2500),
+        ]
+    )
+    for read in readers:
+        try:
+            _add(read())
         except Exception:
             continue
-        if text and str(text).strip():
-            labels.append(" ".join(str(text).split())[:60])
     return labels
 
 
@@ -2051,17 +2089,25 @@ class BlDmBrowser:
                 )
         first = btn.first
         labels = control_labels(first)
-        try:
-            btn_e2e = str(first.get_attribute("data-e2e") or "")
-        except Exception:
-            btn_e2e = ""
+        if not labels:
+            for _ in range(4):
+                self._pump_ms(400.0)
+                btn = pick(self.page, "profile_message_btn")
+                if btn.count():
+                    first = btn.first
+                labels = control_labels(first)
+                if labels:
+                    break
+        btn_e2e = str(_fast_call(first.get_attribute, "data-e2e", default="", timeout_ms=2000) or "")
         # 0 Follow Iron Rule: NEVER click Follow / ติดตาม under any circumstance!
         if any(_FOLLOW_CONTROL_RE.search(lbl or "") for lbl in labels) or "follow" in btn_e2e.lower():
             raise DmRefused("follow_forbidden", f"0 Follow rule: refusing to click Follow control {labels or [btn_e2e]}")
-        # Lenient here on purpose (any label may say Message) while the destructive veto is strict:
-        # an unclear control is a refusal, never a guess.
+        refuse_never_click(*labels)
+        # Distinguish unreadable/timed-out labels under load from a wrong non-Message control.
+        if not labels:
+            raise StepFailed("page_slow_msg_btn: Message button labels unreadable while page busy")
         if not any(_DM_OPEN_OK_RE.search(label or "") for label in labels):
-            raise DmRefused("blocked", f"refusing to click {labels or ['?']}: not the Message control")
+            raise DmRefused("blocked", f"refusing to click {labels}: not the Message control")
         self._dismiss_overlays()
         ctx = getattr(self, "_ctx", None)
         pages_before = set(getattr(ctx, "pages", None) or []) if ctx is not None else set()
