@@ -14,6 +14,7 @@ import json
 import os
 import re
 import stat
+import unicodedata
 from pathlib import Path
 from typing import Any, Callable, Collection
 
@@ -106,8 +107,20 @@ _ISO_TS_RE = re.compile(
 _ISO_DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 _RUNCARD_ID_RE = re.compile(
     r"\b(?:Q|QG|RUN|O)-(?:SYNTH-\d{4}-[A-Za-z0-9]{4}|\d{8}-\d{4}-[0-9a-fA-F]{4})\b"
+    r"|\b(?:PM|CO)-\d{8}-\d{3,4}\b"
+    r"|\b[DT]\d{3,4}\b"
+    r"|#\d{1,5}\b"
 )
 _THAI_DIGIT_TRANS = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
+_FULLWIDTH_PUNCT_TRANS = str.maketrans({
+    "\uff20": "@",
+    "\ufe6b": "@",
+    "\uff0e": ".",
+    "\u3002": ".",
+    "\uff61": ".",
+})
+_FULLWIDTH_OBF_RE = re.compile(r"[\uff01-\uff5e\u3002\uff61\ufe6b]")
+_SSN_RAW_RE = re.compile(r"(?<!\d)\d{3}-\d{2}-\d{4}(?!\d)")
 _DIGIT_SEP_RE = re.compile(r"(?<=\d)[ .\-]+(?=\d)")
 _GROUPED_ID_RE = re.compile(
     r"(?<!\d)(?:\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{4}|\d[ -]\d{4}[ -]\d{5}[ -]\d{2}[ -]\d|\d{3}[ -]\d[ -]\d{5}[ -]\d)(?!\d)"
@@ -124,9 +137,15 @@ _COMMENT_ALLOWED_RE = re.compile(r"^[ก-๙A-Za-z0-9.,;:!?()/\-_ '\" \t\n]+$")
 _COMMENT_BASE64_RUN_RE = re.compile(r"[A-Za-z0-9+/=]{24,}")
 _COMMENT_MAX_CHARS = MAX_DRAFT_COMMENT_CHARS
 _COMMENT_MAX_DIGITS = 5
+_PROJECTED_MAX_CHARS = 1000
+_PROJECTED_MAX_DIGITS = 6
+_PROJECTED_ALLOWED_RE = re.compile(
+    r"^[\u0e00-\u0e7fA-Za-z0-9 \t\n.,;:!?()\[\]/\\\-_'\"`+=<>%*#&|~$\u00b7\u2014\u2013\u2605]+$"
+)
 
 _PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("pem_header", re.compile(r"-----BEGIN [A-Z0-9 ]+-----", re.IGNORECASE)),
+    ("pem_header", re.compile(r"-{3,}\s*BEGIN\s+[A-Z0-9 ]+?\s*-{3,}", re.IGNORECASE)),
+    ("auth_header", re.compile(r"\bAuthorization\s*[:=]\s*(?:Basic|Bearer|Digest|Token|AWS4-HMAC-SHA256)\s+\S+", re.IGNORECASE)),
     ("bearer_token", re.compile(r"\bBearer\s+\S+", re.IGNORECASE)),
     ("openai_style_key", re.compile(r"\bsk-[A-Za-z0-9_-]{12,}")),
     ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}")),
@@ -136,6 +155,10 @@ _PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("run_inbox_token", re.compile(r"RUN_INBOX_TOKEN")),
     ("sha256_hex64", re.compile(r"(?<![A-Za-z0-9])[0-9a-fA-F]{64}(?![A-Za-z0-9])")),
     ("sha1_hex40", re.compile(r"(?<![A-Za-z0-9])[0-9a-fA-F]{40}(?![A-Za-z0-9])")),
+    (
+        "url_userinfo_creds",
+        re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s/@\"'<>]+:[^\s/@\"'<>]+@", re.IGNORECASE),
+    ),
     (
         "url_query_token",
         re.compile(r"https?://[^\s\"'<>]+\?[^\s\"'<>]*(?:token|key|sig|secret|auth|code|jwt)=", re.IGNORECASE),
@@ -151,7 +174,10 @@ _PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "phone_th",
-        re.compile(r"(?:\+66[\s.\-]*(?:\(0\)[\s.\-]*)?|(?<!\d)0)[2689](?:[\s.\-]*\d){7,8}(?!\d)"),
+        re.compile(
+            r"(?:tel:\s*)?(?:\+66[\s.\-]*(?:\(0\)[\s.\-]*)?[2689](?:[\s.\-]*\d){7,8}|\(0[2689]\d\)[\s.\-]*\d{3}[\s.\-]*\d{3,4}|\(02\)[\s.\-]*\d{3}[\s.\-]*\d{4}|(?<!\d)0[2689](?:[\s.\-]*\d){7,8})(?!\d)",
+            re.IGNORECASE,
+        ),
     ),
     ("handle", re.compile(r"(?<![A-Za-z0-9._%+-])@[A-Za-z0-9_.]{3,}")),
     (
@@ -159,9 +185,31 @@ _PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"\bline\s*(?:id\s*[:=]?\s*|[:=]\s*)@?[A-Za-z0-9._-]{3,}\b", re.IGNORECASE),
     ),
     (
+        "dob_date",
+        re.compile(
+            r"\b(?:DOB|D\.O\.B\.|date\s+of\s+birth|birth\s*date|born)\b[\s:=,.-]*(?:\d{1,4}[/.-]\d{1,2}[/.-]\d{1,4}|\d{1,2}\s+[A-Za-zก-๙.]+\s+\d{2,4})|(?:วันเกิด|เกิดวันที่)\s*[:=-]?\s*(?:\d{1,4}[/.-]\d{1,2}[/.-]\d{1,4}|\d{1,2}\s+[ก-๙A-Za-z.]+\s+\d{2,4})",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "passport_no",
+        re.compile(
+            r"\b(?:passport(?:\s*(?:no\.?|number|#))?|พาสปอร์ต|หนังสือเดินทาง)\s*[:=#-]?\s*[A-Z0-9]{6,12}\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "iban",
+        re.compile(r"\bIBAN\s*[:=#-]?\s*[A-Z]{2}\d{2}[\sA-Z0-9]{10,34}|\b[A-Z]{2}\d{2}(?:\s+[A-Z0-9]{4}){3,7}\b"),
+    ),
+    (
+        "ssn_like",
+        re.compile(r"\bSSN\b[\s:=#-]*\d{3}[-\s]?\d{2}[-\s]?\d{4}\b", re.IGNORECASE),
+    ),
+    (
         "kv_secret",
         re.compile(
-            r"\b(?:password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|token|key)\s*[:=]\s*['\"]?[^\s'\",;]{4,}",
+            r"(?:\b|x[-_])(?:password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|token|key)\s*[:=]\s*['\"]?[^\s'\",;]{4,}",
             re.IGNORECASE,
         ),
     ),
@@ -237,17 +285,27 @@ def _contains_ipv6(scrubbed: str) -> bool:
     return False
 
 
+def _normalize_for_scan(text: str) -> str:
+    """Normalize full-width/ideographic punctuation, NFKC, and Thai digits before scanning."""
+    translated = text.translate(_FULLWIDTH_PUNCT_TRANS)
+    nfkc = unicodedata.normalize("NFKC", translated)
+    return nfkc.translate(_THAI_DIGIT_TRANS)
+
+
 def scan_pii_or_secret(text: str) -> list[str]:
     """Return matched rule tags (never matched values). Empty list means clean."""
     if not text:
         return []
-    # Normalize Thai digits to ASCII before running phone, grouped-ID, IPv6, and long-digit checks.
-    norm = text.translate(_THAI_DIGIT_TRANS)
     hits: list[str] = []
+    if _FULLWIDTH_OBF_RE.search(text):
+        hits.append("fullwidth_obfuscation")
+    norm = _normalize_for_scan(text)
     for name, pat in _PII_PATTERNS:
         if pat.search(norm):
             hits.append(name)
     scrubbed = _strip_safe_tokens(norm)
+    if _SSN_RAW_RE.search(scrubbed):
+        hits.append("ssn_like")
     if _contains_ipv6(scrubbed):
         hits.append("ipv6_address")
     if _GROUPED_ID_RE.search(scrubbed):
@@ -269,15 +327,42 @@ def validate_comment_allowlist(text: Any) -> tuple[bool, list[str]]:
         reasons.append("comment_too_long")
     if any((ord(ch) < 32 and ch not in ("\n", "\t")) or ord(ch) in _INVISIBLE_CHARS for ch in text):
         reasons.append("control_or_invisible_char")
+    if _FULLWIDTH_OBF_RE.search(text):
+        reasons.append("fullwidth_obfuscation")
     if not _COMMENT_ALLOWED_RE.fullmatch(text):
         reasons.append("disallowed_charset")
-    norm = text.translate(_THAI_DIGIT_TRANS)
+    norm = _normalize_for_scan(text)
     scrubbed = _strip_safe_tokens(norm)
     collapsed = _DIGIT_SEP_RE.sub("", scrubbed)
     if re.search(rf"\d{{{_COMMENT_MAX_DIGITS + 1},}}", collapsed):
         reasons.append("too_many_digits")
     if _COMMENT_BASE64_RUN_RE.search(scrubbed):
         reasons.append("base64_run")
+    for tag in scan_pii_or_secret(text):
+        reasons.append(f"pii:{tag}")
+    return (len(reasons) == 0), sorted(set(reasons))
+
+
+def validate_projected_text_allowlist(text: Any) -> tuple[bool, list[str]]:
+    """Fail-closed allow-pattern gate for projected RunCard free-text fields (CAWO Phase 1A R2)."""
+    if not isinstance(text, str):
+        return False, ["invalid_type"]
+    if not text.strip() or text.strip() == "not_specified":
+        return True, []
+    reasons: list[str] = []
+    if len(text) > _PROJECTED_MAX_CHARS:
+        reasons.append("field_too_long")
+    if any((ord(ch) < 32 and ch not in ("\n", "\t")) or ord(ch) in _INVISIBLE_CHARS for ch in text):
+        reasons.append("control_or_invisible_char")
+    if _FULLWIDTH_OBF_RE.search(text):
+        reasons.append("fullwidth_obfuscation")
+    if not _PROJECTED_ALLOWED_RE.fullmatch(text):
+        reasons.append("disallowed_charset")
+    norm = _normalize_for_scan(text)
+    scrubbed = _strip_safe_tokens(norm)
+    collapsed = _DIGIT_SEP_RE.sub("", scrubbed)
+    if re.search(rf"\d{{{_PROJECTED_MAX_DIGITS + 1},}}", collapsed):
+        reasons.append("too_many_digits")
     for tag in scan_pii_or_secret(text):
         reasons.append(f"pii:{tag}")
     return (len(reasons) == 0), sorted(set(reasons))
@@ -875,6 +960,40 @@ def project_card(
             "fields_view": fields_view,
             "field_meanings": {k: FIELD_MEANINGS[k] for k in meanings_keys},
             "attachments_view": attachments_view,
+        }
+
+    # Allow-pattern gate on every projected non-sentinel free-text field (CAWO Phase 1A R2).
+    field_gate_hits: list[str] = []
+    text_candidates: list[Any] = [projection.get("lane_owner")]
+    if projection.get("customer_card"):
+        text_candidates.append(projection.get("channel"))
+    else:
+        sender_d = projection.get("sender") or {}
+        text_candidates.extend([sender_d.get("role"), sender_d.get("host")])
+        fv = projection.get("fields_view") or {}
+        for k in ("title", "what", "does", "impact", "round", "duration", "eta"):
+            text_candidates.append(fv.get(k))
+        if isinstance(fv.get("options"), list):
+            text_candidates.extend(opt.get("label") for opt in fv["options"] if isinstance(opt, dict))
+        if isinstance(fv.get("checks"), dict):
+            text_candidates.extend(fv["checks"].get("labels") or [])
+        for att in projection.get("attachments_view") or []:
+            if isinstance(att, dict) and att.get("summary"):
+                text_candidates.append(att["summary"])
+    for val in text_candidates:
+        if isinstance(val, str) and val.strip() and val.strip() != "not_specified":
+            ok_field, f_reasons = validate_projected_text_allowlist(val)
+            if not ok_field:
+                field_gate_hits.extend(f_reasons)
+
+    if field_gate_hits:
+        _audit(card_id, card_version, "refused", "pii_pattern")
+        return {
+            "ok": False,
+            "reason_code": "pii_pattern",
+            "projection": None,
+            "markdown": None,
+            "pii_hits": sorted(set(field_gate_hits)),
         }
 
     markdown = render_projection_md(projection)

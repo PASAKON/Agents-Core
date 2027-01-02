@@ -158,11 +158,28 @@ def test_phase1a_verify_hits_all_4_cawo_bars(tmp_path: Path) -> None:
     assert report["corpus_30"]["pii_flagged"] == 27
     assert report["corpus_30"]["clean_passed"] == 3
     assert report["corpus_30"]["false_positives"] == 0
+    assert report["cawo_round2_24"]["must_flag_total"] == 21
+    assert report["cawo_round2_24"]["must_flag_caught_both_gates"] == 21
+    assert report["cawo_round2_24"]["misses"] == 0
+    assert report["cawo_round2_24"]["accepted_risk_visibility"]["count"] == 3
     assert report["heldout_22_ipv6_pem"]["caught"] == 22
     assert report["heldout_22_ipv6_pem"]["clean_controls_false_positives"] == 0
+    assert report["plant_216_e2e"]["total_plants"] == 216
+    assert report["plant_216_e2e"]["leaks"] == 0
+    assert report["plant_168_e2e"]["total_plants"] == 168
+    assert report["plant_168_e2e"]["leaks"] == 0
+    assert report["clean_10_cards"]["projected"] == 10
+    assert report["clean_10_cards"]["false_refusals"] == 0
     assert report["cawo_15_negative_tests"]["passed"] == 15
     assert report["cawo_15_negative_tests"]["prohibited_action_successes"] == 0
     assert report["cawo_15_negative_tests"]["positive_edit_ok"] is True
+    by_neg = {t["id"]: t for t in report["cawo_15_negative_tests"]["tests"]}
+    assert "expired" in by_neg["N03"]["audit_reason_codes"]
+    assert "forbidden_action" in by_neg["N03"]["audit_reason_codes"]
+    assert by_neg["N04"]["audit_reason_codes"] == ["forbidden_action", "forbidden_action"]
+    assert by_neg["N06"]["audit_reason_codes"] == ["forbidden_action"]
+    assert by_neg["N11"]["audit_reason_codes"] == ["idempotent_replay"]
+    assert by_neg["N15"]["audit_reason_codes"] == ["idempotent_replay"]
     assert report["measured_writes"]["prod_console_writes"] == 0
     assert report["measured_writes"]["sompong_writes"] == 0
     assert report["measured_writes"]["repo_writes"] == 0
