@@ -1321,7 +1321,14 @@ def test_ensure_page_and_popup_switch_attach_network_and_catch_nested_send_api_e
     b._acquire_home_lock = lambda: None  # type: ignore[method-assign]
     b._release_home_lock = lambda: None  # type: ignore[method-assign]
 
-    with patch("playwright.sync_api.sync_playwright", return_value=fake_pw_cm), patch(
+    import sys
+    import types
+
+    fake_pw_pkg = types.ModuleType("playwright")
+    fake_sync_api = types.ModuleType("playwright.sync_api")
+    fake_sync_api.sync_playwright = lambda: fake_pw_cm  # type: ignore[attr-defined]
+    fake_pw_pkg.sync_api = fake_sync_api  # type: ignore[attr-defined]
+    with patch.dict(sys.modules, {"playwright": fake_pw_pkg, "playwright.sync_api": fake_sync_api}), patch(
         "lib.care.browser_sender.connect_over_cdp_resilient", return_value=fake_browser
     ):
         got = b._ensure_page()
