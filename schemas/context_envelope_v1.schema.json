@@ -1,0 +1,151 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mooniex.local/schemas/context_envelope_v1.schema.json",
+  "title": "ContextEnvelopeV1",
+  "description": "Deterministic canonical session-start context envelope across Claude, Codex, AGY ACP, and external web surfaces (D012 P1).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "envelope_version",
+    "role_identity",
+    "org_policy_pointers",
+    "checkpoint_ref",
+    "memory_knowledge_refs",
+    "task_approval_state",
+    "tool_permission_contract",
+    "lifecycle_contract",
+    "lessons_top20"
+  ],
+  "properties": {
+    "envelope_version": {
+      "const": "1.0"
+    },
+    "role_identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "role_key",
+        "ui_label",
+        "persona",
+        "reports_to",
+        "duties",
+        "authority_limits",
+        "card_text"
+      ],
+      "properties": {
+        "role_key": { "type": "string", "minLength": 1 },
+        "ui_label": { "type": "string", "minLength": 1 },
+        "persona": { "type": "string" },
+        "reports_to": { "type": "string" },
+        "duties": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "authority_limits": { "type": "string" },
+        "card_text": { "type": "string", "minLength": 1 }
+      }
+    },
+    "org_policy_pointers": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "role_charter_path",
+        "handoff_state_path",
+        "universal_rules_path"
+      ],
+      "properties": {
+        "role_charter_path": { "type": "string", "minLength": 1 },
+        "handoff_state_path": { "type": "string" },
+        "universal_rules_path": { "type": "string", "minLength": 1 }
+      }
+    },
+    "checkpoint_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "checkpoint_id",
+        "from_harness",
+        "head_sha",
+        "pending_run_cards",
+        "completed_card_ids_do_not_replay"
+      ],
+      "properties": {
+        "checkpoint_id": { "type": "string" },
+        "from_harness": { "type": "string" },
+        "head_sha": { "type": "string" },
+        "pending_run_cards": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "completed_card_ids_do_not_replay": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "memory_knowledge_refs": {
+      "type": "array",
+      "maxItems": 100,
+      "items": { "type": "string" }
+    },
+    "task_approval_state": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "task_id",
+        "state",
+        "pending_approvals"
+      ],
+      "properties": {
+        "task_id": { "type": "string" },
+        "state": { "type": "string", "minLength": 1 },
+        "pending_approvals": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "tool_permission_contract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "harness_mode",
+        "allowed_tools_or_cli_replacements",
+        "box_rule"
+      ],
+      "properties": {
+        "harness_mode": { "type": "string", "minLength": 1 },
+        "allowed_tools_or_cli_replacements": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "box_rule": { "type": "string" }
+      }
+    },
+    "lifecycle_contract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "compaction_survivors",
+        "wake_delivery_rules"
+      ],
+      "properties": {
+        "compaction_survivors": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "wake_delivery_rules": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "lessons_top20": {
+      "type": "string",
+      "maxLength": 2400
+    },
+    "optional_extensions": {
+      "type": "object"
+    }
+  }
+}
