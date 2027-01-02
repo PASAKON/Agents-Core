@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import fcntl
+import http.client
 import json
 import os
+import socket
 import sqlite3
 import stat
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -503,6 +506,7 @@ def test_wave2_systemd_units_and_lifecycle_map_path() -> None:
     poll_unit = (ROOT / "scripts" / "systemd" / "org-advisor-bridge-poll-loop.service").read_text(encoding="utf-8")
     assert "ADVISOR_FALLBACK_POLL_S=300" in poll_unit
     assert "poll-loop --interval 300" in poll_unit
+    assert "--listen-host auto-docker --listen-port 8649" in poll_unit
 
     watch_svc = (ROOT / "scripts" / "systemd" / "org-advisor-drive-watch.service").read_text(encoding="utf-8")
     assert "Type=oneshot" in watch_svc and "watch-renew" in watch_svc
@@ -513,3 +517,222 @@ def test_wave2_systemd_units_and_lifecycle_map_path() -> None:
     life_unit = (ROOT / "deploy" / "systemd" / "org-room-lifecycle-map.service").read_text(encoding="utf-8")
     assert "Environment=PATH=/opt/node-v22/bin:" in life_unit
     assert "MemoryMax=256M" in life_unit
+
+
+def test_default_webhook_url_and_resolve_safe_bind_hosts(monkeypatch) -> None:
+    monkeypatch.delenv("ADVISOR_WEBHOOK_URL", raising=False)
+    assert ab.DEFAULT_WEBHOOK_URL == "https://webhook.mooniex.com/webhooks/advisor-drive"
+    assert ab.resolve_safe_webhook_bind_hosts("") == []
+    assert ab.resolve_safe_webhook_bind_hosts("127.0.0.1,172.18.0.1") == ["127.0.0.1", "172.18.0.1"]
+    assert ab.resolve_safe_webhook_bind_hosts("127.0.0.1, 172.18.0.1, 127.0.0.1") == ["127.0.0.1", "172.18.0.1"]
+
+    for bad in ("0.0.0.0", "194.233.80.26", "100.118.171.23", "8.8.8.8", "::", "example.com", "192.168.1.1", "10.0.0.1"):
+        with pytest.raises(ab.BridgeError):
+            ab.resolve_safe_webhook_bind_hosts(bad)
+
+    fake_addrs = {
+        "lo": [SimpleNamespace(family=socket.AF_INET, address="127.0.0.1")],
+        "eth0": [
+            SimpleNamespace(family=socket.AF_INET, address="194.233.80.26"),
+            SimpleNamespace(family=socket.AF_INET6, address="fe80::1"),
+        ],
+        "tailscale0": [SimpleNamespace(family=socket.AF_INET, address="100.118.171.23")],
+        "br-abcd": [
+            SimpleNamespace(family=socket.AF_INET, address="172.18.0.1"),
+            SimpleNamespace(family=socket.AF_INET6, address="fd00::1"),
+        ],
+        "docker0": [SimpleNamespace(family=socket.AF_INET, address="172.18.0.1")],
+    }
+    monkeypatch.setattr(ab, "psutil", SimpleNamespace(net_if_addrs=lambda: fake_addrs))
+    assert ab.resolve_safe_webhook_bind_hosts("auto-docker") == ["127.0.0.1", "172.18.0.1"]
+
+    # Stdlib SIOCGIFCONF fallback works cleanly even when psutil is absent from venv.
+    monkeypatch.setattr(ab, "psutil", None)
+    fallback_hosts = ab.resolve_safe_webhook_bind_hosts("auto-docker")
+    assert fallback_hosts[0] == "127.0.0.1"
+    assert all(ab._is_safe_webhook_ipv4(h) for h in fallback_hosts)
+
+
+def _http_req(port: int, method: str, path: str, headers: dict[str, str] | None = None, body: bytes = b""):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
+    try:
+        conn.request(method, path, body=body, headers=headers or {})
+        resp = conn.getresponse()
+        data = resp.read()
+        return resp.status, dict(resp.getheaders()), data
+    finally:
+        conn.close()
+
+
+def test_webhook_http_receiver_security_and_poll_loop_fast_wake(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(ab, "_WARM_TICK_DONE", False)
+    secret_path = tmp_path / "webhook" / "webhook-secret.json"
+    secret_path.parent.mkdir(parents=True, mode=0o700)
+    chan_id = "chan-d007w2-test"
+    tok_val = "v" * 40
+    now_ms = int(time.time() * 1000.0)
+    secret_path.write_text(
+        json.dumps(
+            {
+                "channel_id": chan_id,
+                "token": tok_val,
+                "expiration_ms": now_ms + 3600_000,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    os.chmod(secret_path, 0o600)
+    wake_stamp = tmp_path / "wake-dir" / "wake.stamp"
+    wakes: list[float] = []
+
+    servers = ab.start_advisor_webhook_servers(
+        bind_hosts=["127.0.0.1"],
+        port=0,
+        secret_path=secret_path,
+        wake_stamp_path=wake_stamp,
+        on_wake=lambda: wakes.append(time.monotonic()),
+        now_ms_fn=lambda: now_ms,
+    )
+    try:
+        port = servers[0].server_address[1]
+        # GET -> 405, wrong path -> 404
+        st, hdrs, _ = _http_req(port, "GET", ab.WEBHOOK_ROUTE_PATH)
+        assert st == 405 and hdrs.get("Allow") == "POST"
+        assert hdrs.get("Cache-Control") == "no-store"
+        assert hdrs.get("X-Content-Type-Options") == "nosniff"
+        st_404, _, _ = _http_req(port, "POST", "/webhooks/other")
+        assert st_404 == 404
+
+        # Bad/missing token -> 403
+        st_miss, _, _ = _http_req(
+            port, "POST", ab.WEBHOOK_ROUTE_PATH,
+            headers={"X-Goog-Channel-ID": chan_id, "X-Goog-Resource-State": "change"},
+        )
+        assert st_miss == 403
+        st_bad, _, _ = _http_req(
+            port, "POST", ab.WEBHOOK_ROUTE_PATH,
+            headers={
+                "X-Goog-Channel-ID": chan_id,
+                "X-Goog-Channel-Token": "x" * 40,
+                "X-Goog-Resource-State": "change",
+            },
+        )
+        assert st_bad == 403
+
+        # Content-Length: 5000 -> 413
+        st_big, _, _ = _http_req(
+            port, "POST", ab.WEBHOOK_ROUTE_PATH,
+            headers={
+                "X-Goog-Channel-ID": chan_id,
+                "X-Goog-Channel-Token": tok_val,
+                "X-Goog-Resource-State": "change",
+                "Content-Length": "5000",
+            },
+            body=b"",
+        )
+        assert st_big == 413
+
+        # Valid sync -> 204, wake.stamp NOT created/touched
+        st_sync, _, _ = _http_req(
+            port, "POST", ab.WEBHOOK_ROUTE_PATH,
+            headers={
+                "X-Goog-Channel-ID": chan_id,
+                "X-Goog-Channel-Token": tok_val,
+                "X-Goog-Resource-State": "sync",
+            },
+        )
+        assert st_sync == 204 and not wake_stamp.exists() and wakes == []
+
+        # Valid change -> 204, wake.stamp created 0600, on_wake fired
+        st_chg, _, _ = _http_req(
+            port, "POST", ab.WEBHOOK_ROUTE_PATH,
+            headers={
+                "X-Goog-Channel-ID": chan_id,
+                "X-Goog-Channel-Token": tok_val,
+                "X-Goog-Resource-State": "change",
+            },
+        )
+        assert st_chg == 204 and wake_stamp.exists() and len(wakes) == 1
+        assert stat.S_IMODE(wake_stamp.stat().st_mode) == 0o600
+        assert wake_stamp.read_text(encoding="utf-8").strip() == str(now_ms)
+    finally:
+        for srv in servers:
+            srv.shutdown()
+            srv.server_close()
+
+    # Live cmd_poll_loop(..., interval_s=300, listen_host="127.0.0.1", listen_port=0) wakes and ingests in < 0.5s!
+    bound_ports: list[int] = []
+    ready_evt = threading.Event()
+    orig_cls = ab._AdvisorWebhookHTTPServer
+
+    class _ProbeServer(orig_cls):
+        def __init__(self, *a, **kw) -> None:
+            super().__init__(*a, **kw)
+            bound_ports.append(self.server_address[1])
+            ready_evt.set()
+
+    monkeypatch.setattr(ab, "_AdvisorWebhookHTTPServer", _ProbeServer)
+
+    first_tick_done = threading.Event()
+    tick_count = {"n": 0}
+    drv = FakeDrive()
+    doc_meta = _owner_meta("whdoc001", name="SILENT_webhook_ping.md", mime=ab.GDOC_MIME)
+    orig_api = drv.api
+
+    def _dynamic_api(*a, **kw):
+        if kw.get("method", "GET") == "GET" and a[0] == drv.DRIVE_FILES:
+            tick_count["n"] += 1
+            if tick_count["n"] == 1:
+                first_tick_done.set()
+                return {"files": []}
+            return {"files": [doc_meta]}
+        return orig_api(*a, **kw)
+
+    drv.metas["whdoc001"] = doc_meta
+    drv.blobs["whdoc001"] = b"webhook wake test body"
+    monkeypatch.setattr(drv, "api", _dynamic_api)
+
+    t_sent: list[float] = []
+    wake_stamp2 = tmp_path / "wake2" / "wake.stamp"
+
+    def _send_webhook():
+        assert ready_evt.wait(timeout=5.0)
+        assert first_tick_done.wait(timeout=5.0)
+        time.sleep(0.05)
+        t_sent.append(time.monotonic())
+        st_post, _, _ = _http_req(
+            bound_ports[0], "POST", ab.WEBHOOK_ROUTE_PATH,
+            headers={
+                "X-Goog-Channel-ID": chan_id,
+                "X-Goog-Channel-Token": tok_val,
+                "X-Goog-Resource-State": "change",
+            },
+        )
+        assert st_post == 204
+
+    poster = threading.Thread(target=_send_webhook, daemon=True)
+    poster.start()
+    ok_loop, rep_loop = ab.cmd_poll_loop(
+        drive=drv,
+        interval_s=300.0,
+        max_iterations=2,
+        inbox_dir=tmp_path / "inbox-wh",
+        state_path=tmp_path / "state-wh.json",
+        latency_log_path=tmp_path / "latency-wh.jsonl",
+        tick_lock_path=tmp_path / "bridge-wh.lock",
+        loop_lock_path=tmp_path / "loop-wh.lock",
+        wake_stamp_path=wake_stamp2,
+        runcard_stamp_path=tmp_path / "rc-wh.stamp",
+        listen_host="127.0.0.1",
+        listen_port=0,
+        webhook_secret_path=secret_path,
+        install_signals=False,
+    )
+    elapsed = time.monotonic() - (t_sent[0] if t_sent else time.monotonic())
+    poster.join(timeout=2.0)
+    assert ok_loop is True
+    assert rep_loop["iterations"] == 2
+    assert rep_loop["wake_stamp_triggers"] == 1
+    assert rep_loop["ingested_total"] == 1
+    assert t_sent and elapsed < 0.5
