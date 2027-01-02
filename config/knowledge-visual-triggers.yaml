@@ -25,3 +25,32 @@ merge_window_s: 10.0
 
 # Hard cap on total extracted frames per video.
 max_frames_per_video: 6
+
+# YouTube-only 2-stage slide extraction config (#205).
+youtube_slides:
+  allowed_hosts:
+    - "youtube.com"
+    - "youtu.be"
+  probe_fractions:
+    - 0.15
+    - 0.40
+    - 0.65
+    - 0.85
+  min_duration_s: 20.0
+  probe_width: 320
+  probe_min_flat_block_ratio: 0.40
+  probe_min_sharp_edge_ratio: 0.022
+  probe_min_matching_frames: 2
+  sample_fps: 0.5
+  scene_threshold: 0.08
+  min_slide_gap_s: 4.0
+  # Crop ROI for 64-bit dHash to ignore bottom-right / top-right corner talking-head webcam PiP overlays.
+  dhash_roi_x_frac:
+    - 0.04
+    - 0.78
+  dhash_roi_y_frac:
+    - 0.04
+    - 0.88
+  dhash_min_hamming: 7
+  dhash_history_window: 3
+  max_slides_per_video: 20
