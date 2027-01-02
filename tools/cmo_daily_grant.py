@@ -96,6 +96,7 @@ GUARDED_FILES = (
     "lib/org_flags.py",
     "lib/config.py",
     "lib/org_identity.py",
+    "lib/delegation_audit.py",
     "lib/decision_ledger.py",
     "lib/session_names.py",
     "lib/db.py",
