@@ -222,9 +222,9 @@ def test_report_reads_rotated_logs_dedupes_and_flags_cos(tmp_path: Path) -> None
     paseo_home = tmp_path / "home"
     paseo_home.mkdir()
     (paseo_home / "org-coo.json").write_text(json.dumps({"agent": COS_AID}), encoding="utf-8")
-    now = datetime(2026, 12, 31, 13, 0, tzinfo=timezone.utc).timestamp()
-    t_recent = int((now - 3600) * 1000)
-    t_old = int((now - 30 * 3600) * 1000)
+    now = datetime.now(timezone.utc).timestamp()
+    t_recent = int((now - 12 * 3600) * 1000)
+    t_old = int((now - 96 * 3600) * 1000)
 
     ev_desk = json.dumps({
         "level": 30, "time": t_recent, "agentId": DESK_AID, "provider": "antigravity",
