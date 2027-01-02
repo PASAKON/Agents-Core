@@ -66,10 +66,21 @@ def test_role_alias_canonicalizes_cos_sompong_to_single_coo_holder() -> None:
 def test_format_identity_card_budget_and_peer_roster() -> None:
     c_levels = ("coo", "cto", "cmo", "cgo", "cfo", "cawo")
     peer_labels = ("COS", "CTO", "CMO", "CGO", "CFO", "CAWO")
+    expected_personas = {
+        "coo": "persona=SomPong",
+        "cto": "persona=Kavin",
+        "cmo": "persona=Ging",
+        "cgo": "persona=Hoo Lee Sheet",
+        "cfo": "persona=Luca",
+    }
 
     for role in c_levels:
         card = org_identity.format_identity_card(role, "abc12345")
         assert card.startswith(f"[Role Identity v2] key={role} |"), role
+        if role in expected_personas:
+            assert expected_personas[role] in card, f"{role} card missing {expected_personas[role]}"
+        else:
+            assert "persona=" not in card, f"{role} should omit redundant persona="
         assert org_identity.role_title_en(role) in card, role
         assert org_identity.role_title_th(role) in card, role
         assert "reports_to=CEO" in card, role
@@ -78,7 +89,23 @@ def test_format_identity_card_budget_and_peer_roster() -> None:
         assert "coo/COS=1 holder" in card, role
         for lbl in peer_labels:
             assert lbl in card, f"{role} card missing peer {lbl}"
-        assert len(card) <= 750, f"{role} card too long: {len(card)} chars\n{card}"
+        assert len(card) <= 680, f"{role} card too long: {len(card)} chars\n{card}"
+
+
+def test_format_identity_card_hides_persona_when_use_personas_false(monkeypatch, tmp_path: Path) -> None:
+    flipped = dict(IDENTITY)
+    flipped_org = dict(IDENTITY["org"])
+    flipped_org["use_personas"] = False
+    flipped["org"] = flipped_org
+    cfg_path = tmp_path / "org-identity.yaml"
+    cfg_path.write_text(yaml.safe_dump(flipped, allow_unicode=True), encoding="utf-8")
+
+    monkeypatch.setattr(org_identity, "ORG_IDENTITY_CONFIG", cfg_path)
+    org_identity.clear_cache()
+
+    for role in ("coo", "cto", "cmo", "cgo", "cfo", "cawo"):
+        card = org_identity.format_identity_card(role, "abc12345")
+        assert "persona=" not in card, f"{role} leaked persona= when use_personas is False"
 
 
 def test_rollback_switch_disables_injection_and_paseo_pointer(monkeypatch, tmp_path: Path) -> None:
