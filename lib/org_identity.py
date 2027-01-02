@@ -284,9 +284,13 @@ def format_identity_card(role_name: str | None, session_id: str = "") -> str:
     if not title_en:
         return ""
     ui = str(entry.get("ui_label") or "").strip() or _fallback_ui_label(canon)
+    persona = persona_for(canon).strip()
     title_th = str(entry.get("title_th") or "").strip()
     reports_to = str(entry.get("reports_to") or "").strip().upper()
-    parts = [f"[Role Identity v2] key={canon}", f"UI={ui}", f"EN={title_en}"]
+    parts = [f"[Role Identity v2] key={canon}", f"UI={ui}"]
+    if persona and persona.casefold() != ui.casefold():
+        parts.append(f"persona={persona}")
+    parts.append(f"EN={title_en}")
     if title_th:
         parts.append(f"TH={title_th}")
     if reports_to:
