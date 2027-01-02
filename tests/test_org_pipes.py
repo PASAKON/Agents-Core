@@ -30,6 +30,7 @@ def test_org_pipes_yaml_is_valid_and_all_local_files_exist():
         assert want in ids
     # Every non-missing, non-external row MUST name a file that exists in this repo.
     for row in pipes:
+        assert row["execution_surface"] in org_pipes.VALID_EXECUTION_SURFACES
         if row["status"] == "missing" or row.get("external"):
             continue
         assert row["tool"], f"{row['id']} missing tool path"
@@ -41,7 +42,7 @@ def test_org_pipes_yaml_is_valid_and_all_local_files_exist():
     assert not re.search(r"[\w.+-]+@[\w-]+\.[\w.-]+", text)
 
 
-def test_invalid_owner_lane_and_string_probe_rejected(tmp_path: Path):
+def test_invalid_owner_lane_string_probe_and_surface_rejected(tmp_path: Path):
     bad = tmp_path / "bad.yaml"
     bad.write_text(
         "pipes:\n  - id: x\n    name: X\n    owner_lane: invalid\n    tool: a.py\n    status: working\n",
@@ -57,6 +58,14 @@ def test_invalid_owner_lane_and_string_probe_rejected(tmp_path: Path):
     )
     with pytest.raises(org_pipes.RegistryError, match="probe"):
         org_pipes.load_registry(bad_probe)
+
+    bad_surface = tmp_path / "bad_surface.yaml"
+    bad_surface.write_text(
+        "pipes:\n  - id: x\n    name: X\n    owner_lane: cto\n    tool: a.py\n    status: working\n    execution_surface: ssh\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(org_pipes.RegistryError, match="execution_surface"):
+        org_pipes.load_registry(bad_surface)
 
 
 def test_check_pipes_states_and_probe_exit(tmp_path: Path):
@@ -74,7 +83,7 @@ def test_check_pipes_states_and_probe_exit(tmp_path: Path):
         {"id": "p4", "name": "Ext", "owner_lane": "coo", "tool": "other_repo", "external": True, "status": "working", "probe": None, "known_faults": ""},
         {"id": "p5", "name": "Missing", "owner_lane": "cmo", "tool": "", "external": False, "status": "missing", "probe": None, "known_faults": "not built"},
     ]
-    report = org_pipes.check_pipes(pipes, root=tmp_path)
+    report = org_pipes.check_pipes(pipes, root=tmp_path, permit_checker=lambda *_a: None)
     assert report["total"] == 5 and report["probe_ok"] == 1
     by_id = {p["id"]: p for p in report["pipes"]}
     assert "ok" not in by_id["p1"]
@@ -89,3 +98,77 @@ def test_check_pipes_states_and_probe_exit(tmp_path: Path):
     out.write_text(json.dumps(report), encoding="utf-8")
     loaded = json.loads(out.read_text(encoding="utf-8"))
     assert loaded["probe_ok"] == 1
+
+
+def test_owner_lane_permission_real_agy_permit_cawo_bar():
+    pipes = org_pipes.load_registry(ROOT / "config" / "org-pipes.yaml")
+    # Real tools.agy_permit.refusal check: coo-bl-dm-approved-reply is blocked_for_owner today.
+    report = org_pipes.check_pipes(pipes, root=ROOT, run_probes=False)
+    by_id = {p["id"]: p for p in report["pipes"]}
+
+    bldm = by_id["coo-bl-dm-approved-reply"]
+    assert bldm["state"] == "blocked_for_owner"
+    assert bldm["owner_permitted"] is False
+    assert "bl_dm" in bldm["detail"]
+
+    # Healthy owner-lane pipes must stay present_not_probed / owner_permitted True.
+    for ok_id in (
+        "coo-care-approved-reply",
+        "coo-pm-pipe",
+        "coo-line-group-post",
+        "cmo-send-to-agy",
+        "cmo-ask-run",
+        "cmo-episode-kit",
+        "cmo-capture-operator",
+        "client-copy-card",
+        "cmo-lead-magnet-bind",
+        "cgo-daily",
+        "cgo-experiments",
+        "cto-ph-fresh",
+        "cto-video-transcribe",
+        "cto-send-image",
+    ):
+        row = by_id[ok_id]
+        assert row["owner_permitted"] is True, f"{ok_id} unexpectedly blocked: {row['detail']}"
+        assert row["state"] == "present_not_probed", f"{ok_id}: {row}"
+
+    # When permission PR lands (permit_checker returns None), coo-bl-dm-approved-reply transitions cleanly.
+    post_fix = org_pipes.check_pipes(
+        [p for p in pipes if p["id"] == "coo-bl-dm-approved-reply"],
+        root=ROOT,
+        run_probes=False,
+        permit_checker=lambda *_a: None,
+    )
+    assert post_fix["pipes"][0]["state"] == "present_not_probed"
+    assert post_fix["pipes"][0]["owner_permitted"] is True
+
+
+def test_open_fault_pr_honesty_check(tmp_path: Path):
+    (tmp_path / "tools" / "bl_dm").mkdir(parents=True)
+    (tmp_path / "tools" / "dm_test_pipe.py").write_text("", encoding="utf-8")
+    (tmp_path / "tools" / "bl_dm" / "cli.py").write_text("", encoding="utf-8")
+    (tmp_path / "tools" / "clean_pipe.py").write_text("", encoding="utf-8")
+
+    pipes = [
+        {"id": "exact-undeclared", "name": "E", "owner_lane": "cmo", "tool": "tools/dm_test_pipe.py", "external": False, "execution_surface": "runcard", "status": "working", "probe": None, "known_faults": ""},
+        {"id": "sibling-undeclared", "name": "S", "owner_lane": "coo", "tool": "tools/bl_dm/cli.py", "external": False, "execution_surface": "room", "status": "working", "probe": None, "known_faults": ""},
+        {"id": "declared", "name": "D", "owner_lane": "cmo", "tool": "tools/dm_test_pipe.py", "external": False, "execution_surface": "runcard", "status": "working", "probe": None, "known_faults": "fix PR open"},
+        {"id": "feat-only", "name": "F", "owner_lane": "cmo", "tool": "tools/clean_pipe.py", "external": False, "execution_surface": "runcard", "status": "working", "probe": None, "known_faults": ""},
+    ]
+    open_prs = [
+        {"number": 1500, "title": "fix: dm_test_pipe zero parts", "files": ["tools/dm_test_pipe.py"]},
+        {"number": 1502, "title": "bugfix: bl_dm browser selector", "files": [{"path": "tools/bl_dm/browser.py"}]},
+        {"number": 1509, "title": "feat: add clean_pipe banner", "files": ["tools/clean_pipe.py"]},
+    ]
+    report = org_pipes.check_pipes(pipes, root=tmp_path, run_probes=False, permit_checker=lambda *_a: None, open_prs=open_prs)
+    assert report["fault_declared_missing_count"] == 2
+    by_id = {p["id"]: p for p in report["pipes"]}
+    assert by_id["exact-undeclared"]["fault_declared_missing"] is True
+    assert by_id["exact-undeclared"]["fault_status"] == "fault declared missing"
+    assert by_id["exact-undeclared"]["matching_open_fault_prs"] == [1500]
+    assert by_id["sibling-undeclared"]["fault_declared_missing"] is True
+    assert by_id["sibling-undeclared"]["matching_open_fault_prs"] == [1502]
+    assert by_id["declared"]["fault_declared_missing"] is False
+    assert by_id["declared"]["fault_status"] == ""
+    assert by_id["feat-only"]["fault_declared_missing"] is False
+    assert by_id["feat-only"]["matching_open_fault_prs"] == []

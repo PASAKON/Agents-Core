@@ -1,8 +1,10 @@
 # Org-wide pipes registry (public repo: no customer data, IPs, IDs, or URLs).
-# owner_lane: coo (COS) | cmo | cgo | cto | cfo
-# status:     working | in_repair | missing
-# external:   true when the tool lives outside this repo (reported as not_checked)
-# probe:      optional argv list for a safe read-only check (no shell, never sends/spends/takes winbox)
+# owner_lane:        coo (COS) | cmo | cgo | cto | cfo
+# status:            working | building | in_repair | missing
+# external:          true when the tool lives outside this repo (reported as not_checked)
+# execution_surface: room | runcard | timer | external (defaults to external if external: true, else room)
+# owner_probe:       optional canonical room command checked against tools/agy_permit.py
+# probe:             optional argv list for a safe read-only check (no shell, never sends/spends/takes winbox)
 
 pipes:
   # --- CMO pipes ---
@@ -11,6 +13,7 @@ pipes:
     owner_lane: cmo
     tool: scripts/gdrive-bridge/ilag_sync.py
     card: update
+    execution_surface: runcard
     status: working
     probe: ["python3", "scripts/gdrive-bridge/ilag_sync.py", "--help"]
     known_faults: ""
@@ -20,6 +23,8 @@ pipes:
     owner_lane: cmo
     tool: tools/send_to_agy.py
     card: readonly
+    execution_surface: room
+    owner_probe: "bash scripts/hub/org-python.sh tools/send_to_agy.py list"
     status: working
     probe: ["python3", "tools/send_to_agy.py", "--help"]
     known_faults: ""
@@ -29,6 +34,8 @@ pipes:
     owner_lane: cmo
     tool: tools/ask_run.py
     card: ask
+    execution_surface: room
+    owner_probe: "bash scripts/hub/org-python.sh tools/ask_run.py list"
     status: working
     probe: ["python3", "tools/ask_run.py", "--help"]
     known_faults: ""
@@ -38,6 +45,7 @@ pipes:
     owner_lane: cmo
     tool: tools/fal_lipsync.py
     card: spend
+    execution_surface: runcard
     args_note: "--max-usd"
     status: working
     probe: ["python3", "tools/fal_lipsync.py", "--help"]
@@ -48,6 +56,7 @@ pipes:
     owner_lane: cmo
     tool: scripts/winbox-line-send.sh
     card: post
+    execution_surface: runcard
     status: working
     probe: ["bash", "-n", "scripts/winbox-line-send.sh"]
     known_faults: ""
@@ -57,6 +66,7 @@ pipes:
     owner_lane: cmo
     tool: tools/flow_edit_card.py
     card: custom
+    execution_surface: runcard
     status: working
     probe: ["python3", "tools/flow_edit_card.py", "--help"]
     known_faults: "10 of 12 cards failed on 25 Dec before the fixes; the last one finished. Dry-run first"
@@ -66,6 +76,7 @@ pipes:
     owner_lane: cmo
     tool: tools/fal_tts.py
     card: spend
+    execution_surface: runcard
     args_note: "--max-usd"
     status: working
     probe: ["python3", "tools/fal_tts.py", "--help"]
@@ -76,6 +87,7 @@ pipes:
     owner_lane: cmo
     tool: tools/tiktok_post.py
     card: post
+    execution_surface: runcard
     args_note: "post --draft only; the CEO publishes in the app"
     status: working
     probe: ["python3", "tools/tiktok_post.py", "--help"]
@@ -86,6 +98,8 @@ pipes:
     owner_lane: cmo
     tool: tools/episode_kit.py
     card: update
+    execution_surface: room
+    owner_probe: "bash scripts/hub/org-python.sh -m tools.episode_kit env"
     status: working
     probe: ["python3", "tools/episode_kit.py", "--help"]
     known_faults: ""
@@ -95,6 +109,7 @@ pipes:
     owner_lane: cmo
     tool: tools/video_env_doctor.py
     card: readonly
+    execution_surface: runcard
     status: working
     probe: ["python3", "tools/video_env_doctor.py", "--help"]
     known_faults: ""
@@ -104,6 +119,7 @@ pipes:
     owner_lane: cmo
     tool: tools/video_preflight.py
     card: readonly
+    execution_surface: runcard
     status: working
     probe: ["python3", "tools/video_preflight.py", "--help"]
     known_faults: ""
@@ -113,6 +129,7 @@ pipes:
     owner_lane: cmo
     tool: tools/mypasakon_engine.py
     card: update
+    execution_surface: runcard
     status: working
     probe: ["python3", "tools/mypasakon_engine.py", "--help"]
     known_faults: ""
@@ -122,6 +139,8 @@ pipes:
     owner_lane: cmo
     tool: tools/capture_operator.py
     card: update
+    execution_surface: room
+    owner_probe: "bash scripts/hub/org-python.sh -m tools.capture_operator status"
     args_note: "pack | censor | archive | pull | run (writes inside Work/ or worktrees/)"
     status: working
     probe: ["python3", "tools/capture_operator.py", "--help"]
@@ -132,6 +151,7 @@ pipes:
     owner_lane: cmo
     tool: tools/ui_callout.py
     card: readonly
+    execution_surface: runcard
     args_note: "measure | render | verify (4x supersampled PNG + SVG overlay + callout_manifest.v1 QC)"
     status: working
     probe: ["python3", "tools/ui_callout.py", "--help"]
@@ -142,6 +162,8 @@ pipes:
     owner_lane: cmo
     tool: tools/client_copy_card.py
     card: client_copy
+    execution_surface: room
+    owner_probe: "bash scripts/hub/org-python.sh -m tools.client_copy_card --help"
     status: working
     probe: ["python3", "tools/client_copy_card.py", "--help"]
     known_faults: ""
@@ -152,6 +174,8 @@ pipes:
     operator: coo
     tool: tools/lead_magnet_bind.py
     card: update
+    execution_surface: room
+    owner_probe: "bash scripts/hub/org-python.sh -m tools.lead_magnet_bind list"
     args_note: "list | check | bind (validated drive_file_id, md5, Q-id; zero CTO handoff)"
     status: working
     probe: ["python3", "tools/lead_magnet_bind.py", "--help"]
@@ -162,16 +186,18 @@ pipes:
     owner_lane: cmo
     tool: tools/dm_test_pipe.py
     card: custom
+    execution_surface: runcard
     args_note: "send | suite --channel black_liquidity|mypasakon [--live] (requires BL_DM_LIVE=1, state/LIVE_APPROVED, 0600 viewer file; 45s gap, 20/hr cap)"
     status: working
     probe: ["python3", "tools/dm_test_pipe.py", "--help"]
-    known_faults: "Full 10-pattern live suite with separators exceeds 20/hr cap and pauses at pacing boundary"
+    known_faults: "Full 10-pattern live suite with separators exceeds 20/hr cap; :9273 zero_parts_transmitted fix PR in flight"
 
   - id: cmo-telegram-cover-push
     name: Telegram cover and description push from Contabo
     owner_lane: cmo
     tool: ""
     card: post
+    execution_surface: runcard
     status: missing
     known_faults: "Retired by O-20261226-1936-a1a1; use Stage 3 /run copy_post card"
 
@@ -181,6 +207,8 @@ pipes:
     owner_lane: coo
     tool: tools/care_approved_reply.py
     card: reply
+    execution_surface: room
+    owner_probe: "bash scripts/hub/org-python.sh -m tools.care_approved_reply card --help"
     status: working
     probe: ["python3", "tools/care_approved_reply.py", "--help"]
     known_faults: ""
@@ -190,10 +218,12 @@ pipes:
     owner_lane: coo
     tool: tools/bl_dm/cli.py
     card: reply
+    execution_surface: room
+    owner_probe: "bash scripts/hub/org-python.sh -m tools.bl_dm card-reply --help"
     args_note: "card-reply prints/raises /run card; send-reply --live requires --from-run-card + BL_DM_LIVE=1 + LIVE_APPROVED"
     status: working
     probe: ["python3", "-m", "tools.bl_dm", "send-reply", "--help"]
-    known_faults: ""
+    known_faults: "#215: COS room lacks bl_dm card-reply in agy_permit until permission PR lands"
 
   - id: coo-partner-client
     name: Broker partner client lookup
@@ -201,6 +231,7 @@ pipes:
     tool: partner_client
     card: partner
     external: true
+    execution_surface: external
     status: working
     known_faults: ""
 
@@ -209,6 +240,7 @@ pipes:
     owner_lane: coo
     tool: tools/tiktok_story.py
     card: post
+    execution_surface: runcard
     args_note: "--go runs only from a Run card; cap 3/day TH/account"
     status: working
     probe: ["python3", "tools/tiktok_story.py", "--help"]
@@ -219,6 +251,7 @@ pipes:
     owner_lane: coo
     tool: tools/lunar_daily_audit_card.py
     card: review
+    execution_surface: timer
     args_note: "08:35 TH timer; --quiet /run v2 review card + ingest-review + --weekly-summary"
     status: working
     probe: ["python3", "tools/lunar_daily_audit_card.py", "--help"]
@@ -229,6 +262,8 @@ pipes:
     owner_lane: coo
     tool: tools/pm_pipe.py
     card: update
+    execution_surface: room
+    owner_probe: "bash scripts/hub/org-python.sh -m tools.pm_pipe list"
     status: working
     probe: ["python3", "tools/pm_pipe.py", "--help"]
     known_faults: ""
@@ -239,6 +274,8 @@ pipes:
     operator: cmo
     tool: tools/line_group_post.py
     card: post
+    execution_surface: room
+    owner_probe: "bash scripts/hub/org-python.sh -m tools.line_group_post posts"
     args_note: "preflight | card | raise | card-unsend | raise-unsend | posts | queue in rooms; send | unsend run only on /run card"
     status: working
     probe: ["python3", "tools/line_group_post.py", "--help"]
@@ -250,6 +287,8 @@ pipes:
     owner_lane: cgo
     tool: tools/cgo_daily.py
     card: readonly
+    execution_surface: room
+    owner_probe: "bash scripts/hub/org-python.sh -m tools.cgo_daily digest"
     args_note: "digest | pull --dry-run | wake --dry-run in rooms; live runs on org-cgo-daily.timer"
     status: working
     probe: ["python3", "tools/cgo_daily.py", "--help"]
@@ -260,6 +299,8 @@ pipes:
     owner_lane: cgo
     tool: tools/cgo_experiments.py
     card: update
+    execution_surface: room
+    owner_probe: "bash scripts/hub/org-python.sh -m tools.cgo_experiments list"
     status: working
     probe: ["python3", "tools/cgo_experiments.py", "--help"]
     known_faults: ""
@@ -269,6 +310,7 @@ pipes:
     owner_lane: cgo
     tool: tools/cgo_intel_store.py
     card: update
+    execution_surface: runcard
     status: working
     probe: ["python3", "tools/cgo_intel_store.py", "--help"]
     known_faults: ""
@@ -278,6 +320,7 @@ pipes:
     owner_lane: cgo
     tool: tools/competitor_fetch.py
     card: readonly
+    execution_surface: runcard
     status: working
     probe: ["python3", "tools/competitor_fetch.py", "--help"]
     known_faults: ""
@@ -288,6 +331,7 @@ pipes:
     owner_lane: cto
     tool: tools/runcard_friction_audit.py
     card: readonly
+    execution_surface: timer
     args_note: "06:20 TH timer; silent on 0 candidates, wakes CTO only on findings"
     status: working
     probe: ["python3", "tools/runcard_friction_audit.py", "--help"]
@@ -298,6 +342,8 @@ pipes:
     owner_lane: cto
     tool: tools/ph_fresh.py
     card: update
+    execution_surface: room
+    owner_probe: "bash scripts/hub/org-python.sh -m tools.ph_fresh --help"
     status: working
     probe: ["python3", "tools/ph_fresh.py", "--help"]
     known_faults: ""
@@ -308,6 +354,7 @@ pipes:
     operator: coo
     tool: tools/bl_dm/cli.py
     card: readonly
+    execution_surface: runcard
     status: working
     probe: ["python3", "-m", "tools.bl_dm", "--help"]
     known_faults: ""
@@ -318,6 +365,8 @@ pipes:
     operator: coo
     tool: tools/g2_queue.py
     card: readonly
+    execution_surface: room
+    owner_probe: "bash scripts/hub/org-python.sh -m tools.g2_queue status"
     args_note: "add --by <role> --url <https youtube|tiktok> (queue-only for non-root rooms; host runner downloads, transcribes, uploads Drive, verifies md5 before deleting mp4)"
     status: building
     probe: ["python3", "tools/g2_queue.py", "--help"]
@@ -329,6 +378,7 @@ pipes:
     operator: coo
     tool: tools/advisor_bridge.py
     card: readonly
+    execution_surface: timer
     args_note: "verify | poll | push-outbox | sync-brief (owner_only + O_NOFOLLOW + data-only advisor guardrail)"
     status: working
     probe: ["python3", "tools/advisor_bridge.py", "--help"]
@@ -339,6 +389,8 @@ pipes:
     owner_lane: cto
     tool: tools/send_image_card.py
     card: ask
+    execution_surface: room
+    owner_probe: "bash scripts/hub/org-python.sh -m tools.send_image_card --help"
     status: working
     probe: ["python3", "tools/send_image_card.py", "--help"]
     known_faults: ""
@@ -349,6 +401,7 @@ pipes:
     owner_lane: cfo
     tool: tools/credit_ledger.py
     card: readonly
+    execution_surface: runcard
     status: working
     probe: ["python3", "tools/credit_ledger.py", "--help"]
     known_faults: ""
@@ -358,6 +411,7 @@ pipes:
     owner_lane: cfo
     tool: tools/broker_revenue.py
     card: readonly
+    execution_surface: runcard
     args_note: "--month YYYY-MM (runs on Contabo, tunnels to winbox CDP; JSON only, exit 3 on login_needed)"
     status: building
     probe: ["python3", "tools/broker_revenue.py", "--help"]
