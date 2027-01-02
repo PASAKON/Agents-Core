@@ -425,6 +425,9 @@ def test_trusted_focus_react_insert_fallback_and_send_ancestor_click() -> None:
             return ""
 
         def evaluate(self, js: str, arg=None):
+            if "el.textContent" in js:
+                calls.append("label_eval")
+                return ["", "", "", ""]
             self.evals.append(js)
             calls.append("js_eval")
 
@@ -451,13 +454,15 @@ def test_trusted_focus_react_insert_fallback_and_send_ancestor_click() -> None:
 
     f_ok = _Field()
     b._focus_composer(f_ok)
-    assert calls == [f"click:{dm_browser.ROW_CLICK_TIMEOUT_MS}"]
+    assert f"click:{dm_browser.ROW_CLICK_TIMEOUT_MS}" in calls
+    assert "js_eval" not in calls
     assert f_ok.evals == []
 
     calls.clear()
     f_bbox = _Field(fail_click=True, rect={"x": 10.0, "y": 20.0, "width": 100.0, "height": 40.0})
     b._focus_composer(f_bbox)
     assert mouse_clicks == [(60.0, 40.0)]
+    assert "js_eval" not in calls
     assert f_bbox.evals == []
 
     calls.clear()
@@ -513,6 +518,8 @@ def test_trusted_focus_react_insert_fallback_and_send_ancestor_click() -> None:
             raise TimeoutError("svg hit-test timeout")
 
         def evaluate(self, js: str):
+            if "el.textContent" in js:
+                return ["", "", "", ""]
             send_evals.append(js)
             if "getBoundingClientRect" in js:
                 return {"x": 200.0, "y": 500.0, "width": 30.0, "height": 20.0}
@@ -670,7 +677,8 @@ def test_clear_composer_never_uses_exec_command_and_uses_keyboard() -> None:
     )()
 
     b._clear_composer(_Field())
-    assert eval_calls == []
+    assert not any("execCommand" in js for js in eval_calls)
+    assert all("el.textContent" in js for js in eval_calls)
     assert pressed == ["Control+A", "Backspace", "Meta+A", "Backspace"]
     assert 150 in pumps  # _focus_composer 150ms pump
     assert pumps.count(100) == 2
@@ -687,7 +695,8 @@ def test_clear_composer_never_uses_exec_command_and_uses_keyboard() -> None:
 
     b.page.keyboard = type("_K2", (), {"press": lambda _s, k: _press_first(k)})()
     b._clear_composer(_Field())
-    assert eval_calls == []
+    assert not any("execCommand" in js for js in eval_calls)
+    assert all("el.textContent" in js for js in eval_calls)
     assert pressed == ["Control+A", "Backspace"]
 
 
@@ -719,7 +728,7 @@ def test_control_labels_and_composer_text_pass_fast_timeout_with_stub_fallback()
 
     labels = dm_browser.control_labels(_ModernLoc())
     assert labels == ["Draft text", "Send", "Tip"]
-    assert seen_timeouts == [("inner_text", 1200), ("aria-label", 1200), ("title", 1200)]
+    assert seen_timeouts == [("inner_text", 2500), ("aria-label", 2500), ("title", 2500)]
 
     b = dm_browser.BlDmBrowser.__new__(dm_browser.BlDmBrowser)
     seen_timeouts.clear()
@@ -786,3 +795,151 @@ def test_insert_bubble_skips_poll_when_paste_evaluate_raises() -> None:
     b._insert_bubble_verified(b.page, b.page, _Field(), "สเปรด01")
     assert "insert:สเปรด01" in calls
     assert calls.index("insert:สเปรด01") < calls.index("poll_send_btn")
+
+
+def test_control_labels_recovers_via_evaluate_and_text_content_preserving_all_labels() -> None:
+    eval_calls: list[tuple[str, int | None]] = []
+    inner_calls: list[int] = []
+
+    class _EvalLoc:
+        def evaluate(self, js: str, timeout=None):
+            eval_calls.append((js, timeout))
+            return ["Message", "Message", "Delete", ""]
+
+        def inner_text(self, timeout=None) -> str:
+            inner_calls.append(1)
+            raise AssertionError("inner_text should not be called when evaluate returns labels")
+
+        def get_attribute(self, _name: str, timeout=None):
+            return None
+
+    assert dm_browser.control_labels(_EvalLoc()) == ["Message", "Delete"]
+    assert len(eval_calls) == 1 and eval_calls[0][1] == 2500
+    assert "textContent" in eval_calls[0][0]
+    assert inner_calls == []
+
+    # Fallback when evaluate is absent and inner_text times out on layout reflow.
+    seen: list[tuple[str, int | None]] = []
+
+    class _SlowInnerLoc:
+        def inner_text(self, timeout=None) -> str:
+            seen.append(("inner_text", timeout))
+            raise TimeoutError("reflow timeout")
+
+        def text_content(self, timeout=None) -> str:
+            seen.append(("text_content", timeout))
+            return "  Message  "
+
+        def get_attribute(self, name: str, timeout=None):
+            seen.append((name, timeout))
+            return "Delete" if name == "aria-label" else "Open DM"
+
+    assert dm_browser.control_labels(_SlowInnerLoc()) == ["Message", "Delete", "Open DM"]
+    assert seen == [
+        ("inner_text", 2500),
+        ("text_content", 2500),
+        ("aria-label", 2500),
+        ("title", 2500),
+    ]
+
+
+def test_open_thread_label_hydration_retry_and_vetoes() -> None:
+    def _make_browser(pumps: list[int], clicks: list[str], *, url: str = "https://www.tiktok.com/@synth_user"):
+        b = dm_browser.BlDmBrowser.__new__(dm_browser.BlDmBrowser)
+        b.pace = 1.0
+        b._ctx = None
+        b._open_thread_handle = ""
+        b._pumped_urls = set()
+        b._chat = {}
+        b.page = type(
+            "_P",
+            (),
+            {
+                "url": url,
+                "wait_for_timeout": lambda _s, ms: pumps.append(ms),
+            },
+        )()
+        b._goto = lambda _u: None
+        b._wait = lambda *_a, **_kw: None
+        b._dismiss_overlays = lambda: False
+        b._resolve_chat_root = lambda: b.page
+        b._chat_ui_mounted = lambda _r: True
+        b._click = lambda _loc, name, **_kw: clicks.append(name)
+        return b
+
+    class _Btn:
+        def __init__(self, e2e: str = "message-button") -> None:
+            self._e2e = e2e
+            self.first = self
+
+        def count(self) -> int:
+            return 1
+
+        def get_attribute(self, name: str, timeout=None):
+            if name == "data-e2e":
+                return self._e2e
+            return None
+
+    # 1. Empty on first read -> ["Message"] after 1 hydration pump -> succeeds and clicks dm_open.
+    pumps1: list[int] = []
+    clicks1: list[str] = []
+    b1 = _make_browser(pumps1, clicks1)
+    seq1 = iter([[], ["Message"]])
+    with (
+        patch.object(dm_browser, "pick", return_value=_Btn()),
+        patch.object(dm_browser, "control_labels", side_effect=lambda _loc: next(seq1)),
+    ):
+        b1._open_thread("synth_user")
+    assert clicks1 == ["dm_open"]
+    assert pumps1 == [400]
+
+    # 2. Stays empty across all 4 hydration pumps -> StepFailed("page_slow_msg_btn: ..."), NOT DmRefused.
+    pumps2: list[int] = []
+    clicks2: list[str] = []
+    b2 = _make_browser(pumps2, clicks2)
+    with (
+        patch.object(dm_browser, "pick", return_value=_Btn()),
+        patch.object(dm_browser, "control_labels", return_value=[]),
+        pytest.raises(dm_browser.StepFailed, match="page_slow_msg_btn"),
+    ):
+        b2._open_thread("synth_user")
+    assert pumps2 == [400, 400, 400, 400]
+    assert clicks2 == []
+
+    # 3. Non-Message label ["Share"] -> DmRefused("blocked", "not the Message control").
+    b3 = _make_browser([], [])
+    with (
+        patch.object(dm_browser, "pick", return_value=_Btn()),
+        patch.object(dm_browser, "control_labels", return_value=["Share"]),
+        pytest.raises(dm_browser.DmRefused) as exc_share,
+    ):
+        b3._open_thread("synth_user")
+    assert exc_share.value.kind == "blocked" and "not the Message control" in str(exc_share.value)
+
+    # 4. Follow label or follow data-e2e -> DmRefused("follow_forbidden").
+    b4 = _make_browser([], [])
+    with (
+        patch.object(dm_browser, "pick", return_value=_Btn()),
+        patch.object(dm_browser, "control_labels", return_value=["Follow"]),
+        pytest.raises(dm_browser.DmRefused) as exc_fol,
+    ):
+        b4._open_thread("synth_user")
+    assert exc_fol.value.kind == "follow_forbidden"
+
+    b5 = _make_browser([], [])
+    with (
+        patch.object(dm_browser, "pick", return_value=_Btn(e2e="follow-button")),
+        patch.object(dm_browser, "control_labels", return_value=["Message"]),
+        pytest.raises(dm_browser.DmRefused) as exc_fol2,
+    ):
+        b5._open_thread("synth_user")
+    assert exc_fol2.value.kind == "follow_forbidden"
+
+    # 5. Destructive label on Message control -> NeverClick immediately.
+    b6 = _make_browser([], [])
+    with (
+        patch.object(dm_browser, "pick", return_value=_Btn()),
+        patch.object(dm_browser, "control_labels", return_value=["Message", "Delete"]),
+        pytest.raises(dm_browser.NeverClick),
+    ):
+        b6._open_thread("synth_user")
